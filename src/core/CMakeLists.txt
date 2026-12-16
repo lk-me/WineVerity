@@ -21,10 +21,14 @@ add_library(wineverity-core STATIC
     monitor/telemetry_monitor.cpp
     sandbox/l1_sandbox.h
     sandbox/l1_sandbox.cpp
+    engine/display_driver_base.cpp
+    engine/test_runner.h
+    engine/test_runner.cpp
 )
 
 target_include_directories(wineverity-core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src/drivers
 )
 
 target_link_libraries(wineverity-core PUBLIC

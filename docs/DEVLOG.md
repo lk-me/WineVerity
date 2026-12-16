@@ -65,3 +65,13 @@
   - `src/core/monitor/telemetry_monitor.{h,cpp}`：扫描 `/proc/<pid>/environ` 按 `WV_TASK_RUN_ID` 分组区分业务进程、Wine 基础设施进程与包装器，分别采集 RSS 与 `smaps_rollup` PSS（缺 PSS 时保留 `null` 不以 RSS 替补）、单核 100% CPU% 与 `State: Z` 僵尸进程数；提供分段线性回归内存趋势评估与安全任务级进程回收。
   - `tests/unit/test_telemetry_and_display.cpp`：覆盖 A04 白屏/黑屏像素判定、A06 幂等清理、A10 内存三种趋势（样本不足/稳态/疑似增长）与真机 Xvfb 启动截屏验证。
 - **验证结果**：`ctest` 3/3 套件全绿通过，零编译警告。
+
+### M1a-4：`TestRunner` 十步生命周期编排引擎与 `wineverity-cli run`
+- **实现文件**：
+  - `src/core/engine/{display_driver_base.cpp,test_runner.{h,cpp}}`：实现完整十步状态机（`解析 → 预检 → 准备环境 → 启动 → 等待就绪 → 执行 → 正常退出检查 → 保存证据 → 回收资源 → 发布结果`）。
+  - `src/core/sandbox/l1_sandbox.cpp` 增强：采用 `bwrap` 内存根 + 选择性宿主机系统目录 `--ro-bind` + 非特权 `--ro-overlay /usr/bin`（不支持时自动平滑降级），100% 保留 `.desktop` 原入口路径且同时支持 `/opt/exeharbor-apps`、自定义绝对根（如 `/data/wv-apps`）与 `$HOME`/XDG 三种容器释放模式，宿主机零污染。
+  - `src/drivers/display/xvfb_display_driver.cpp` 与 `src/core/monitor/telemetry_monitor.cpp` 增强：当 EWMH 窗口管理器就绪时严格信任 `_NET_CLIENT_LIST`，并自动过滤 Wine 首次初始化配置窗口（`wineboot`/`rundll32`/`Wine` 配置提示窗）与闪屏窗口，避免误判首屏就绪。
+  - `src/cli/main.cpp`：实现 `wineverity-cli run` 全部参数选项、信号取消钩子（`SIGINT`/`SIGTERM`）与 `--json` 输出。
+- **首次端到端真机实测（`wv-fixture-gui_default_1.0.0_amd64.deb`）**：
+  - `verdict=PASS`，固定计划执行通过率 `9/9 (100.0%)`，覆盖率 `9/9 (100.0%)`；
+  - 遥测：模板释放 `207 ms`、首次就绪 `3802 ms`、复用 Prefix 二次就绪 `649 ms`、按回车优雅退出 `140 ms`、峰值 PSS `13.9 MiB` / RSS `25.0 MiB`、回收前残留 `0` / 僵尸 `0`、`cleanup_status=OK`。

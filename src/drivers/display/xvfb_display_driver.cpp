@@ -23,65 +23,6 @@
 
 namespace wv {
 
-FrameBlankAnalysis IDisplayDriver::analyzeBlankness(const QImage &image) {
-    FrameBlankAnalysis out;
-    if (image.isNull() || image.width() <= 0 || image.height() <= 0) {
-        return out;
-    }
-    const QImage rgb = image.convertToFormat(QImage::Format_RGB32);
-    const int w = rgb.width();
-    const int h = rgb.height();
-    // Sample grid to keep fast even at 1080p
-    const int stepX = std::max(1, w / 160);
-    const int stepY = std::max(1, h / 120);
-
-    QHash<quint32, int> hist;
-    int total = 0;
-    int whiteCount = 0;
-    int blackCount = 0;
-    double sumLuma = 0.0;
-    double sumLumaSq = 0.0;
-
-    for (int y = 0; y < h; y += stepY) {
-        const QRgb *line = reinterpret_cast<const QRgb *>(rgb.constScanLine(y));
-        for (int x = 0; x < w; x += stepX) {
-            const QRgb px = line[x];
-            const int r = qRed(px);
-            const int g = qGreen(px);
-            const int b = qBlue(px);
-            if (r >= 245 && g >= 245 && b >= 245) whiteCount += 1;
-            if (r <= 10 && g <= 10 && b <= 10) blackCount += 1;
-            const double luma = 0.299 * r + 0.587 * g + 0.114 * b;
-            sumLuma += luma;
-            sumLumaSq += luma * luma;
-            // Quantize to 4 bits per channel to measure dominant flat color
-            const quint32 bucket = ((static_cast<quint32>(r) >> 4) << 8)
-                                   | ((static_cast<quint32>(g) >> 4) << 4)
-                                   | (static_cast<quint32>(b) >> 4);
-            hist[bucket] += 1;
-            total += 1;
-        }
-    }
-
-    if (total <= 0) return out;
-
-    int maxBucket = 0;
-    for (auto it = hist.constBegin(); it != hist.constEnd(); ++it) {
-        if (it.value() > maxBucket) maxBucket = it.value();
-    }
-
-    const double mean = sumLuma / static_cast<double>(total);
-    const double var = std::max(0.0, (sumLumaSq / static_cast<double>(total)) - mean * mean);
-
-    out.valid = true;
-    out.dominantColorRatio = static_cast<double>(maxBucket) / static_cast<double>(total);
-    out.lumaStdDev = std::sqrt(var);
-    out.mostlyWhite = (static_cast<double>(whiteCount) / static_cast<double>(total)) >= 0.985;
-    out.mostlyBlack = (static_cast<double>(blackCount) / static_cast<double>(total)) >= 0.985;
-    out.isBlank = (out.dominantColorRatio >= 0.985 && out.lumaStdDev < 4.0) || out.mostlyWhite || out.mostlyBlack;
-    return out;
-}
-
 XvfbDisplayDriver::XvfbDisplayDriver(QString workDir)
     : m_workDir(std::move(workDir)) {}
 
@@ -430,6 +371,14 @@ QList<WindowInfo> XvfbDisplayDriver::listWindows() {
 
     auto *ewmh = static_cast<xcb_ewmh_connection_t *>(m_ewmh);
     QList<xcb_window_t> ids;
+    bool wmActive = false;
+    xcb_window_t wmWin = XCB_NONE;
+    if (xcb_ewmh_get_supporting_wm_check_reply(
+            ewmh, xcb_ewmh_get_supporting_wm_check(ewmh, m_rootWin), &wmWin, nullptr)
+        && wmWin != XCB_NONE) {
+        wmActive = true;
+    }
+
     xcb_ewmh_get_windows_reply_t listRep{};
     if (xcb_ewmh_get_client_list_reply(ewmh, xcb_ewmh_get_client_list(ewmh, 0), &listRep, nullptr)) {
         for (uint32_t i = 0; i < listRep.windows_len; ++i) {
@@ -438,8 +387,8 @@ QList<WindowInfo> XvfbDisplayDriver::listWindows() {
         xcb_ewmh_get_windows_reply_wipe(&listRep);
     }
 
-    // Fallback: query root children if WM has not yet populated _NET_CLIENT_LIST
-    if (ids.isEmpty()) {
+    // Only fall back to root children when no EWMH window manager is running
+    if (ids.isEmpty() && !wmActive) {
         xcb_query_tree_cookie_t tck = xcb_query_tree(m_conn, m_rootWin);
         xcb_query_tree_reply_t *trep = xcb_query_tree_reply(m_conn, tck, nullptr);
         if (trep) {
@@ -449,7 +398,7 @@ QList<WindowInfo> XvfbDisplayDriver::listWindows() {
                 xcb_get_window_attributes_reply_t *attr =
                     xcb_get_window_attributes_reply(m_conn, xcb_get_window_attributes(m_conn, ch[i]), nullptr);
                 if (attr) {
-                    if (attr->map_state == XCB_MAP_STATE_VIEWABLE) {
+                    if (attr->map_state == XCB_MAP_STATE_VIEWABLE && !attr->override_redirect) {
                         ids.append(ch[i]);
                     }
                     std::free(attr);

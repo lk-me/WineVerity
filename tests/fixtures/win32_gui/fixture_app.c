@@ -215,7 +215,7 @@ static LRESULT CALLBACK fixture_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         break;
 
     case WM_KEYDOWN:
-        if (wparam == VK_RETURN || wparam == VK_ESCAPE) {
+        if (wparam == VK_RETURN) {
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
         }
@@ -366,7 +366,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
-        if (msg.message == WM_KEYDOWN && (msg.wParam == VK_RETURN || msg.wParam == VK_ESCAPE)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
             continue;
         }

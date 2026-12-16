@@ -4,6 +4,11 @@ add_executable(wineverity-cli
 
 target_link_libraries(wineverity-cli PRIVATE
     wineverity-core
+    wineverity-drivers
+)
+
+target_compile_definitions(wineverity-cli PRIVATE
+    WV_DEFAULT_PROFILES_DIR="${CMAKE_SOURCE_DIR}/profiles"
 )
 
 target_compile_options(wineverity-cli PRIVATE -Wall -Wextra)

@@ -36,6 +36,9 @@ ProcessRole classifyProcess(const QString &comm, const QString &cmdline) {
         QStringLiteral("tabtip.exe"),
         QStringLiteral("start.exe"),
         QStringLiteral("wineboot.exe"),
+        QStringLiteral("winemenubuilder.exe"),
+        QStringLiteral("rundll32.exe"),
+        QStringLiteral("winedbg.exe"),
     };
     if (kWineInfra.contains(c)) {
         return ProcessRole::WineInfra;

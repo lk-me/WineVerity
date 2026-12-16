@@ -1,13 +1,26 @@
 #include "analyzer/package_analyzer.h"
 #include "arch/arch_probe.h"
+#include "display/xvfb_display_driver.h"
+#include "engine/test_runner.h"
+#include "report/report_writer.h"
 
 #include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 
+#include <atomic>
+#include <csignal>
 #include <cstdio>
 
 namespace {
+
+std::atomic<bool> g_cancelFlag{false};
+
+void handleSignal(int) {
+    g_cancelFlag.store(true);
+}
 
 void printUsage() {
     std::fputs(
@@ -15,7 +28,21 @@ void printUsage() {
         "Usage:\n"
         "  wineverity-cli --version\n"
         "  wineverity-cli probe-host\n"
-        "  wineverity-cli analyze <path-to-deb|desktop|sh|exe>\n",
+        "  wineverity-cli analyze <path-to-deb|desktop|sh|exe>\n"
+        "  wineverity-cli run <input> [options]\n"
+        "    --entry <entry_id>          Select candidate entry when package has multiple entries\n"
+        "    --profile <profile_id>      Override domain profile (e.g. PROFILE_UTILITY_TOOL)\n"
+        "    --profiles-dir <dir>        Directory containing profile JSON templates\n"
+        "    --report-dir <dir>          Base directory for output run reports\n"
+        "    --intensity <low|high>      Test intensity (default: low; high requires --ai)\n"
+        "    --ai                        Enable AI mode (M2+)\n"
+        "    --keep-sandbox              Retain temporary sandbox after teardown\n"
+        "    --verify-second-launch      Re-launch once reusing same task prefix\n"
+        "    --exit-action <wm_close|return_key>\n"
+        "    --ready-timeout-ms <N>      Override readiness timeout\n"
+        "    --exit-timeout-ms <N>       Override graceful exit timeout\n"
+        "    --file-arg <arg>            Pass file argument for %f/%F (repeatable)\n"
+        "    --json                      Print full JSON summary to stdout\n",
         stdout);
 }
 
@@ -24,12 +51,30 @@ void printJson(const QJsonObject &obj) {
     std::fwrite(bytes.constData(), 1, static_cast<size_t>(bytes.size()), stdout);
 }
 
+QString resolveDefaultProfilesDir() {
+    const QString exeDir = QCoreApplication::applicationDirPath();
+    const QStringList candidates = {
+        exeDir + QStringLiteral("/../share/wineverity/profiles"),
+        QDir::currentPath() + QStringLiteral("/profiles"),
+        QStringLiteral(WV_DEFAULT_PROFILES_DIR),
+    };
+    for (const QString &c : candidates) {
+        if (QFileInfo(c + QStringLiteral("/baseline_l0.json")).isFile()) {
+            return c;
+        }
+    }
+    return QStringLiteral(WV_DEFAULT_PROFILES_DIR);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("WineVerity"));
     app.setApplicationVersion(QStringLiteral("0.2.0"));
+
+    std::signal(SIGINT, handleSignal);
+    std::signal(SIGTERM, handleSignal);
 
     const QStringList args = app.arguments();
     if (args.size() < 2 || args[1] == QLatin1String("-h") || args[1] == QLatin1String("--help")) {
@@ -63,6 +108,109 @@ int main(int argc, char **argv) {
         out.insert(QStringLiteral("ok"), true);
         printJson(out);
         return 0;
+    }
+
+    if (args[1] == QLatin1String("run")) {
+        if (args.size() < 3) {
+            std::fputs("ERROR: run requires an input path\n", stderr);
+            return 2;
+        }
+        wv::RunOptions opts;
+        opts.inputPath = args[2];
+        opts.profilesDir = resolveDefaultProfilesDir();
+        opts.cancelFlag = &g_cancelFlag;
+        bool jsonMode = false;
+
+        for (int i = 3; i < args.size(); ++i) {
+            const QString &a = args[i];
+            auto nextVal = [&](QString *dst) -> bool {
+                if (i + 1 >= args.size()) {
+                    std::fprintf(stderr, "ERROR: missing value for %s\n", qPrintable(a));
+                    return false;
+                }
+                *dst = args[++i];
+                return true;
+            };
+
+            if (a == QLatin1String("--entry")) {
+                if (!nextVal(&opts.entryId)) return 2;
+            } else if (a == QLatin1String("--profile")) {
+                if (!nextVal(&opts.explicitProfileId)) return 2;
+            } else if (a == QLatin1String("--profiles-dir")) {
+                if (!nextVal(&opts.profilesDir)) return 2;
+            } else if (a == QLatin1String("--report-dir")) {
+                if (!nextVal(&opts.reportBaseDir)) return 2;
+            } else if (a == QLatin1String("--intensity")) {
+                QString v;
+                if (!nextVal(&v) || !wv::parseIntensity(v, &opts.intensity)) {
+                    std::fputs("ERROR: --intensity must be low or high\n", stderr);
+                    return 2;
+                }
+            } else if (a == QLatin1String("--ai")) {
+                opts.aiEnabled = true;
+            } else if (a == QLatin1String("--keep-sandbox")) {
+                opts.retainSandbox = true;
+            } else if (a == QLatin1String("--verify-second-launch")) {
+                opts.verifySecondLaunch = true;
+            } else if (a == QLatin1String("--exit-action")) {
+                if (!nextVal(&opts.exitAction)) return 2;
+            } else if (a == QLatin1String("--ready-timeout-ms")) {
+                QString v;
+                if (!nextVal(&v)) return 2;
+                opts.readyTimeoutMsOverride = v.toInt();
+            } else if (a == QLatin1String("--exit-timeout-ms")) {
+                QString v;
+                if (!nextVal(&v)) return 2;
+                opts.gracefulExitTimeoutMsOverride = v.toInt();
+            } else if (a == QLatin1String("--file-arg")) {
+                QString v;
+                if (!nextVal(&v)) return 2;
+                opts.fileArgs.append(v);
+            } else if (a == QLatin1String("--json")) {
+                jsonMode = true;
+            } else {
+                std::fprintf(stderr, "ERROR: unknown option '%s'\n", qPrintable(a));
+                return 2;
+            }
+        }
+
+        wv::TestRunner runner([](const QString &workDir) -> wv::IDisplayDriver * {
+            return new wv::XvfbDisplayDriver(workDir);
+        });
+        const wv::RunOutcome outcome = runner.run(opts);
+
+        if (jsonMode) {
+            QJsonObject out{
+                {"run_id", outcome.result.runId},
+                {"entry_id", outcome.result.entryId},
+                {"verdict", wv::toString(outcome.result.summary.verdict)},
+                {"run_status", wv::toString(outcome.result.runStatus)},
+                {"cleanup_status", wv::toString(outcome.result.cleanupStatus)},
+                {"report_dir", outcome.reportDir},
+                {"published", outcome.published},
+                {"summary", outcome.result.summary.toJson()},
+                {"telemetry", outcome.result.telemetry.toJson()},
+            };
+            printJson(out);
+        } else {
+            std::printf("Run ID        : %s\n", qPrintable(outcome.result.runId));
+            std::printf("Verdict       : %s (%s)\n",
+                        qPrintable(wv::toString(outcome.result.summary.verdict)),
+                        qPrintable(outcome.result.summary.verdictReason));
+            std::printf("Run / Cleanup : %s / %s\n",
+                        qPrintable(wv::toString(outcome.result.runStatus)),
+                        qPrintable(wv::toString(outcome.result.cleanupStatus)));
+            std::printf("Pass / Cover  : %s | %s\n",
+                        qPrintable(outcome.result.summary.fixedExecPassRateText),
+                        qPrintable(outcome.result.summary.fixedCoverageRateText));
+            std::printf("Report Dir    : %s\n", qPrintable(outcome.reportDir));
+        }
+
+        if (outcome.result.summary.verdict == wv::Verdict::Pass
+            || outcome.result.summary.verdict == wv::Verdict::ConditionalPass) {
+            return 0;
+        }
+        return 1;
     }
 
     std::fprintf(stderr, "ERROR: unknown subcommand '%s'\n", qPrintable(args[1]));

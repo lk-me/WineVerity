@@ -9,11 +9,88 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
+#include <QSet>
 #include <QStandardPaths>
+
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace wv {
 
 namespace {
+
+bool probeBwrapRoOverlaySupport(const QString &bwrapPath) {
+    static int cached = -1;
+    if (cached >= 0) return cached == 1;
+    QProcess p;
+    p.start(bwrapPath, {
+        QStringLiteral("--overlay-src"), QStringLiteral("/usr/bin"),
+        QStringLiteral("--overlay-src"), QStringLiteral("/usr/bin"),
+        QStringLiteral("--ro-overlay"), QStringLiteral("/usr/bin"),
+        QStringLiteral("--ro-bind"), QStringLiteral("/usr/lib"), QStringLiteral("/usr/lib"),
+        QStringLiteral("--ro-bind-try"), QStringLiteral("/usr/lib64"), QStringLiteral("/usr/lib64"),
+        QStringLiteral("--ro-bind-try"), QStringLiteral("/lib"), QStringLiteral("/lib"),
+        QStringLiteral("--ro-bind-try"), QStringLiteral("/lib64"), QStringLiteral("/lib64"),
+        QStringLiteral("--ro-bind"), QStringLiteral("/etc"), QStringLiteral("/etc"),
+        QStringLiteral("/usr/bin/true")
+    });
+    if (p.waitForStarted(3000) && p.waitForFinished(3000) && p.exitCode() == 0) {
+        cached = 1;
+    } else {
+        cached = 0;
+    }
+    return cached == 1;
+}
+
+void appendHostRootMounts(QStringList &bwrapArgs, const QString &skipTopDir) {
+    // Build a clean memory root (/) and selectively ro-bind host system top-level dirs/symlinks
+    // so custom absolute roots like /data/wv-apps or /opt/exeharbor-apps can always be created.
+    static const QSet<QString> kVirtualOrExcluded = {
+        QStringLiteral("proc"), QStringLiteral("sys"), QStringLiteral("dev"),
+        QStringLiteral("tmp"), QStringLiteral("run"), QStringLiteral("home"),
+        QStringLiteral("root"), QStringLiteral("mnt"), QStringLiteral("media"),
+        QStringLiteral("lost+found"),
+    };
+
+    const QDir rootDir(QStringLiteral("/"));
+    const QFileInfoList entries = rootDir.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::System);
+    for (const QFileInfo &fi : entries) {
+        const QString name = fi.fileName();
+        if (kVirtualOrExcluded.contains(name)) continue;
+        if (!skipTopDir.isEmpty() && name == skipTopDir) continue;
+
+        const QString absPath = QLatin1Char('/') + name;
+        struct stat st{};
+        const QByteArray native = QFile::encodeName(absPath);
+        if (::lstat(native.constData(), &st) != 0) continue;
+
+        if (S_ISLNK(st.st_mode)) {
+            char buf[4096];
+            const ssize_t len = ::readlink(native.constData(), buf, sizeof(buf) - 1);
+            if (len > 0) {
+                buf[len] = '\0';
+                bwrapArgs << QStringLiteral("--symlink")
+                          << QFile::decodeName(QByteArray(buf, static_cast<int>(len)))
+                          << absPath;
+            }
+        } else if (S_ISDIR(st.st_mode)) {
+            bwrapArgs << QStringLiteral("--ro-bind") << absPath << absPath;
+        }
+    }
+
+    // If skipTopDir exists on host (e.g. /opt), mirror non-conflicting sibling entries under it
+    if (!skipTopDir.isEmpty()) {
+        const QString hostSkip = QLatin1Char('/') + skipTopDir;
+        if (QFileInfo(hostSkip).isDir()) {
+            bwrapArgs << QStringLiteral("--dir") << hostSkip;
+            const QDir d(hostSkip);
+            for (const QFileInfo &sub : d.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+                const QString subAbs = hostSkip + QLatin1Char('/') + sub.fileName();
+                bwrapArgs << QStringLiteral("--ro-bind-try") << subAbs << subAbs;
+            }
+        }
+    }
+}
 
 QString hashDirectoryListing(const QString &dirPath) {
     if (!QFileInfo(dirPath).isDir()) return {};
@@ -139,6 +216,12 @@ bool L1Sandbox::prepare(const AppManifest &manifest,
         if (!entry.templatePath.isEmpty()) {
             m_templateSnapshotHash = hashDirectoryListing(m_paths.rootfsDir + entry.templatePath);
         }
+        // Pre-create mountpoint directory inside read-only appRoot so bwrap can --bind writable containers over it
+        if (entry.layoutType == QLatin1String("exeharbor")
+            && entry.releaseMode != QLatin1String("home_xdg")
+            && !entry.appRoot.isEmpty()) {
+            QDir().mkpath(m_paths.rootfsDir + entry.appRoot + QStringLiteral("/containers"));
+        }
     }
 
     m_prepared = true;
@@ -187,9 +270,14 @@ bool L1Sandbox::buildLaunchCommand(const AppManifest &manifest,
         return false;
     }
 
+    QString skipTopDir;
+    if (manifest.inputType == QLatin1String("deb") && entry.appRoot.startsWith('/')) {
+        skipTopDir = entry.appRoot.mid(1).section('/', 0, 0);
+    }
+
     QStringList bwrapArgs;
-    bwrapArgs << QStringLiteral("--ro-bind") << QStringLiteral("/") << QStringLiteral("/")
-              << QStringLiteral("--dev") << QStringLiteral("/dev")
+    appendHostRootMounts(bwrapArgs, skipTopDir);
+    bwrapArgs << QStringLiteral("--dev") << QStringLiteral("/dev")
               << QStringLiteral("--proc") << QStringLiteral("/proc")
               << QStringLiteral("--tmpfs") << QStringLiteral("/tmp")
               << QStringLiteral("--bind") << m_paths.sandboxRoot << m_paths.sandboxRoot;
@@ -220,12 +308,17 @@ bool L1Sandbox::buildLaunchCommand(const AppManifest &manifest,
                           << (entry.appRoot + QStringLiteral("/containers"));
             }
         }
-        // Preserve in-package /usr/bin symlinks/entries referenced by desktop Exec
-        const QDir stageUsrBin(m_paths.rootfsDir + QStringLiteral("/usr/bin"));
-        if (stageUsrBin.exists()) {
-            for (const QFileInfo &fi : stageUsrBin.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::System)) {
-                const QString dst = QStringLiteral("/usr/bin/") + fi.fileName();
-                bwrapArgs << QStringLiteral("--ro-bind") << fi.filePath() << dst;
+        // Preserve in-package /usr/bin symlinks/entries using unprivileged ro-overlay when supported
+        const QString stageUsrBin = m_paths.rootfsDir + QStringLiteral("/usr/bin");
+        if (QFileInfo(stageUsrBin).isDir()) {
+            if (probeBwrapRoOverlaySupport(bwrap)) {
+                bwrapArgs << QStringLiteral("--overlay-src") << stageUsrBin
+                          << QStringLiteral("--overlay-src") << QStringLiteral("/usr/bin")
+                          << QStringLiteral("--ro-overlay") << QStringLiteral("/usr/bin");
+            } else if (!innerArgv.isEmpty() && innerArgv.first().startsWith(QLatin1String("/usr/bin/"))
+                       && !entry.resolvedLauncher.isEmpty()) {
+                // Fallback for older bwrap without --ro-overlay: invoke verified resolved launcher path directly
+                innerArgv[0] = entry.resolvedLauncher;
             }
         }
     }
