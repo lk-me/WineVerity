@@ -1,0 +1,67 @@
+{
+  "schema_version": "0.2",
+  "profile_id": "PROFILE_IM_COLLAB",
+  "display_name": "即时通讯与协同登录类",
+  "description": "适用于微信、QQ、企业微信、钉钉、飞书等强账号协同软件（默认跳过登录并保护隐私）",
+  "default_lifecycle": "TRAY",
+  "login_gate_hint": "REQUIRED",
+  "match_rules": {
+    "desktop_categories": ["InstantMessaging", "Chat"],
+    "exe_keywords": ["wechat", "weixin", "qq", "tim", "wxwork", "dingtalk", "feishu", "lark", "telegram", "teams"],
+    "pe_imports_any": ["ws2_32.dll", "winhttp.dll", "ole32.dll"],
+    "min_score": 25
+  },
+  "cases": [
+    {
+      "case_id": "TC-IM-001",
+      "name": "登录前主界面可用性与非空白渲染验证",
+      "category_id": "CAT_RENDER",
+      "severity": "P0",
+      "required": true,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["BASE-02"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["display_capture", "window_match"],
+      "preconditions": ["APP_BUSINESS_READY"],
+      "steps": [
+        { "id": "s1", "action": "capture_frame", "tag": "im_prelogin_view", "redact_sensitive": true, "timeout_ms": 5000 },
+        { "id": "s2", "action": "assert_frame_not_blank", "timeout_ms": 3000 }
+      ]
+    },
+    {
+      "case_id": "TC-IM-002",
+      "name": "人工接管登录后本地草稿输入与切换（依赖登录，默认跳过）",
+      "category_id": "CAT_INTERACTION",
+      "severity": "P1",
+      "required": false,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["TC-IM-001"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["login_session", "keyboard", "window_ping"],
+      "preconditions": ["LOGIN_COMPLETED"],
+      "steps": [
+        { "id": "s1", "action": "type_text", "text": "WineVerity 本地草稿不发送测试", "timeout_ms": 5000 },
+        { "id": "s2", "action": "assert_window_responsive", "timeout_ms": 5000 }
+      ]
+    },
+    {
+      "case_id": "TC-IM-003",
+      "name": "头像与界面边缘显示细节校验",
+      "category_id": "CAT_RENDER",
+      "severity": "P3",
+      "required": false,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["TC-IM-001"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["display_capture", "visual_match"],
+      "preconditions": ["APP_BUSINESS_READY"],
+      "steps": [
+        { "id": "s1", "action": "capture_frame", "tag": "im_ui_detail", "redact_sensitive": true, "timeout_ms": 5000 },
+        { "id": "s2", "action": "assert_frame_not_blank", "timeout_ms": 3000 }
+      ]
+    }
+  ]
+}

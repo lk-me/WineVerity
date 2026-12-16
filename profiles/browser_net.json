@@ -1,0 +1,115 @@
+{
+  "schema_version": "0.2",
+  "profile_id": "PROFILE_BROWSER_NET",
+  "display_name": "网络浏览器与联网客户端类",
+  "description": "适用于 Windows 浏览器及依赖 HTTP/HTTPS/WebSocket 的联网桌面客户端",
+  "default_lifecycle": "GUI",
+  "login_gate_hint": "OPTIONAL",
+  "match_rules": {
+    "desktop_categories": ["Network", "WebBrowser"],
+    "exe_keywords": ["chrome", "msedge", "firefox", "360se", "qqbrowser", "opera", "brave", "browser"],
+    "pe_imports_any": ["ws2_32.dll", "winhttp.dll", "wininet.dll", "crypt32.dll"],
+    "min_score": 20
+  },
+  "cases": [
+    {
+      "case_id": "TC-NET-001",
+      "name": "访问本地可控 Mock HTTP 服务并验证请求到达与非空白渲染",
+      "category_id": "CAT_NETWORK",
+      "severity": "P0",
+      "required": true,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["BASE-02"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["mock_http_server", "keyboard", "display_capture"],
+      "preconditions": ["APP_BUSINESS_READY"],
+      "steps": [
+        { "id": "s1", "action": "start_mock_http_server", "route": "/wv-health", "body": "<h1>WineVerity OK</h1>", "timeout_ms": 5000 },
+        { "id": "s2", "action": "hotkey", "keys": ["Ctrl", "L"], "timeout_ms": 3000 },
+        { "id": "s3", "action": "type_text", "text": "${MOCK_HTTP_URL}/wv-health", "timeout_ms": 5000 },
+        { "id": "s4", "action": "hotkey", "keys": ["Return"], "timeout_ms": 3000 },
+        { "id": "s5", "action": "assert_mock_http_hit", "route": "/wv-health", "timeout_ms": 15000 },
+        { "id": "s6", "action": "assert_frame_not_blank", "timeout_ms": 5000 }
+      ]
+    },
+    {
+      "case_id": "TC-NET-002",
+      "name": "本地 Mock 服务文件下载落盘与摘要核对",
+      "category_id": "CAT_NETWORK",
+      "severity": "P1",
+      "required": false,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["TC-NET-001"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["mock_http_server", "task_filesystem"],
+      "preconditions": ["APP_BUSINESS_READY"],
+      "steps": [
+        { "id": "s1", "action": "trigger_mock_download", "route": "/wv-sample.bin", "timeout_ms": 15000 },
+        { "id": "s2", "action": "assert_download_sha256", "route": "/wv-sample.bin", "timeout_ms": 15000 }
+      ]
+    },
+    {
+      "case_id": "TC-NET-003",
+      "name": "多标签页新建、切换、关闭及异常地址容错",
+      "category_id": "CAT_INTERACTION",
+      "severity": "P1",
+      "required": true,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["BASE-02"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["keyboard", "process_monitor", "window_ping"],
+      "preconditions": ["APP_BUSINESS_READY"],
+      "steps": [
+        { "id": "s1", "action": "hotkey", "keys": ["Ctrl", "T"], "timeout_ms": 3000 },
+        { "id": "s2", "action": "hotkey", "keys": ["Ctrl", "W"], "timeout_ms": 3000 },
+        { "id": "s3", "action": "assert_business_process_alive", "timeout_ms": 3000 },
+        { "id": "s4", "action": "assert_window_responsive", "timeout_ms": 5000 }
+      ]
+    },
+    {
+      "case_id": "TC-NET-004",
+      "name": "标签图标与地址栏渲染显示对齐检查",
+      "category_id": "CAT_RENDER",
+      "severity": "P3",
+      "required": false,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["BASE-02"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["display_capture", "visual_match"],
+      "preconditions": ["APP_BUSINESS_READY"],
+      "steps": [
+        { "id": "s1", "action": "capture_frame", "tag": "browser_chrome_render", "timeout_ms": 5000 },
+        { "id": "s2", "action": "assert_frame_not_blank", "timeout_ms": 3000 }
+      ]
+    },
+    {
+      "case_id": "TC-NET-005",
+      "name": "限时高频新建与关闭标签页压力测试",
+      "category_id": "CAT_STRESS",
+      "severity": "P0",
+      "required": false,
+      "intensity": "HIGH",
+      "source": "FIXED",
+      "depends_on": ["BASE-02"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["keyboard", "process_monitor", "window_ping"],
+      "preconditions": ["APP_BUSINESS_READY"],
+      "stress_profile": {
+        "target_scope": "browser_tabs",
+        "rate_hz": 10,
+        "duration_ms": 3000,
+        "cooldown_observe_ms": 5000,
+        "stop_on_focus_loss": true
+      },
+      "steps": [
+        { "id": "s1", "action": "stress_hotkey_burst", "combos": [["Ctrl", "T"], ["Ctrl", "W"]], "timeout_ms": 10000 },
+        { "id": "s2", "action": "assert_business_process_alive", "timeout_ms": 3000 },
+        { "id": "s3", "action": "assert_window_responsive", "timeout_ms": 5000 }
+      ]
+    }
+  ]
+}

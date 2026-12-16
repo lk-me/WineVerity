@@ -1,0 +1,114 @@
+{
+  "schema_version": "0.2",
+  "profile_id": "PROFILE_OFFICE",
+  "display_name": "办公文档类",
+  "description": "适用于 WPS Office、MS Office、Foxit PDF 等文字/表格/演示/PDF 办公套件",
+  "default_lifecycle": "GUI",
+  "login_gate_hint": "OPTIONAL",
+  "match_rules": {
+    "desktop_categories": ["Office", "WordProcessor", "Spreadsheet", "Presentation"],
+    "exe_keywords": ["wps", "et", "wpp", "wpspdf", "winword", "excel", "powerpnt", "foxit", "acrobat", "sumatrapdf"],
+    "pe_imports_any": ["comdlg32.dll", "winspool.drv", "riched20.dll", "usp10.dll"],
+    "min_score": 20
+  },
+  "cases": [
+    {
+      "case_id": "TC-OFF-001",
+      "name": "新建文档输入唯一中文文本、另存任务目录并重开回读校验",
+      "category_id": "CAT_INTERACTION",
+      "severity": "P0",
+      "required": true,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["BASE-02"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["window_match", "keyboard", "task_filesystem"],
+      "preconditions": ["APP_BUSINESS_READY", "OFFLINE_OR_LOGGED_IN"],
+      "steps": [
+        { "id": "s1", "action": "hotkey", "keys": ["Ctrl", "N"], "timeout_ms": 5000 },
+        { "id": "s2", "action": "type_unique_token", "prefix": "WineVerity中文验证-", "bind": "doc_token", "timeout_ms": 5000 },
+        { "id": "s3", "action": "save_document_to_task_dir", "filename": "wv_roundtrip.docx", "timeout_ms": 15000 },
+        { "id": "s4", "action": "close_and_reopen_document", "filename": "wv_roundtrip.docx", "timeout_ms": 15000 },
+        { "id": "s5", "action": "assert_document_contains_token", "token_ref": "doc_token", "timeout_ms": 10000 }
+      ]
+    },
+    {
+      "case_id": "TC-OFF-002",
+      "name": "中文输入、撤销（Ctrl+Z）与重做（Ctrl+Y）交互响应",
+      "category_id": "CAT_INTERACTION",
+      "severity": "P1",
+      "required": true,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["BASE-02"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["window_match", "keyboard", "visual_match"],
+      "preconditions": ["NEW_DOC_OPENED"],
+      "steps": [
+        { "id": "s1", "action": "type_text", "text": "自动化撤销重做测试", "timeout_ms": 5000 },
+        { "id": "s2", "action": "hotkey", "keys": ["Ctrl", "Z"], "timeout_ms": 3000 },
+        { "id": "s3", "action": "hotkey", "keys": ["Ctrl", "Y"], "timeout_ms": 3000 },
+        { "id": "s4", "action": "assert_window_responsive", "timeout_ms": 5000 }
+      ]
+    },
+    {
+      "case_id": "TC-OFF-003",
+      "name": "低频格式（PDF/RTF）导出文件与产物完整性检查",
+      "category_id": "CAT_INTERACTION",
+      "severity": "P2",
+      "required": false,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["TC-OFF-001"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["window_match", "keyboard", "task_filesystem"],
+      "preconditions": ["NEW_DOC_OPENED"],
+      "steps": [
+        { "id": "s1", "action": "export_secondary_format", "format": "pdf", "output_name": "wv_export.pdf", "timeout_ms": 20000 },
+        { "id": "s2", "action": "assert_file_nonempty", "filename": "wv_export.pdf", "min_bytes": 128, "timeout_ms": 5000 }
+      ]
+    },
+    {
+      "case_id": "TC-OFF-004",
+      "name": "固定 DPI 样本图表的图例与工具栏显示对齐校验",
+      "category_id": "CAT_RENDER",
+      "severity": "P3",
+      "required": false,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["BASE-02"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["display_capture", "visual_match"],
+      "preconditions": ["APP_BUSINESS_READY"],
+      "steps": [
+        { "id": "s1", "action": "capture_frame", "tag": "office_render_baseline", "timeout_ms": 5000 },
+        { "id": "s2", "action": "assert_frame_not_blank", "timeout_ms": 3000 }
+      ]
+    },
+    {
+      "case_id": "TC-OFF-005",
+      "name": "限时功能区快捷键高频压力与停压后响应恢复",
+      "category_id": "CAT_STRESS",
+      "severity": "P0",
+      "required": false,
+      "intensity": "HIGH",
+      "source": "FIXED",
+      "depends_on": ["BASE-02"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["window_match", "keyboard", "process_monitor", "window_ping"],
+      "preconditions": ["NEW_DOC_OPENED"],
+      "stress_profile": {
+        "target_scope": "active_document_shortcuts",
+        "rate_hz": 15,
+        "duration_ms": 3000,
+        "cooldown_observe_ms": 5000,
+        "stop_on_focus_loss": true
+      },
+      "steps": [
+        { "id": "s1", "action": "stress_hotkey_burst", "combos": [["Ctrl", "B"], ["Ctrl", "I"], ["Ctrl", "U"], ["Ctrl", "Z"]], "timeout_ms": 10000 },
+        { "id": "s2", "action": "assert_business_process_alive", "timeout_ms": 3000 },
+        { "id": "s3", "action": "assert_window_responsive", "timeout_ms": 5000 }
+      ]
+    }
+  ]
+}

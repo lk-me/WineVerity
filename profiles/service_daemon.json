@@ -1,0 +1,84 @@
+{
+  "schema_version": "0.2",
+  "profile_id": "PROFILE_SERVICE_DAEMON",
+  "display_name": "后台服务与托盘驻留类",
+  "description": "适用于驱动助手、同步盘守护、代理客户端、硬件管理等托盘/服务型应用",
+  "default_lifecycle": "TRAY",
+  "login_gate_hint": "OPTIONAL",
+  "match_rules": {
+    "desktop_categories": ["System", "Settings"],
+    "exe_keywords": ["service", "daemon", "agent", "helper", "tray", "sync", "server", "guard", "print"],
+    "pe_imports_any": ["advapi32.dll", "ws2_32.dll", "shell32.dll"],
+    "min_score": 20
+  },
+  "cases": [
+    {
+      "case_id": "TC-SVC-001",
+      "name": "核心后台服务进程启动及健康探活",
+      "category_id": "CAT_SERVICE",
+      "severity": "P0",
+      "required": true,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["BASE-02"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["process_monitor"],
+      "preconditions": ["APP_BUSINESS_READY"],
+      "steps": [
+        { "id": "s1", "action": "snapshot_process_tree", "timeout_ms": 3000 },
+        { "id": "s2", "action": "assert_business_process_alive", "timeout_ms": 3000 }
+      ]
+    },
+    {
+      "case_id": "TC-SVC-002",
+      "name": "本地监听端口与 IPC 端点扫描校验",
+      "category_id": "CAT_NETWORK",
+      "severity": "P1",
+      "required": false,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["TC-SVC-001"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["process_monitor", "port_monitor"],
+      "preconditions": ["APP_BUSINESS_READY"],
+      "steps": [
+        { "id": "s1", "action": "scan_task_listening_ports", "timeout_ms": 5000 },
+        { "id": "s2", "action": "assert_business_process_alive", "timeout_ms": 3000 }
+      ]
+    },
+    {
+      "case_id": "TC-SVC-003",
+      "name": "低频诊断面板或日志导出功能检查",
+      "category_id": "CAT_SERVICE",
+      "severity": "P2",
+      "required": false,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["TC-SVC-001"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["window_match", "task_filesystem"],
+      "preconditions": ["APP_BUSINESS_READY"],
+      "steps": [
+        { "id": "s1", "action": "capture_frame", "tag": "service_diag_view", "timeout_ms": 5000 },
+        { "id": "s2", "action": "assert_business_process_alive", "timeout_ms": 3000 }
+      ]
+    },
+    {
+      "case_id": "TC-SVC-004",
+      "name": "托盘图标清晰度与缩放显示检查",
+      "category_id": "CAT_RENDER",
+      "severity": "P3",
+      "required": false,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["BASE-02"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["display_capture"],
+      "preconditions": ["APP_BUSINESS_READY"],
+      "steps": [
+        { "id": "s1", "action": "capture_frame", "tag": "service_tray_icon", "timeout_ms": 5000 },
+        { "id": "s2", "action": "assert_frame_not_blank", "timeout_ms": 3000 }
+      ]
+    }
+  ]
+}

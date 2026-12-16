@@ -1,0 +1,127 @@
+{
+  "schema_version": "0.2",
+  "profile_id": "BASELINE_L0",
+  "display_name": "L0 通用强制基线框架",
+  "description": "统一基线要素校验：初始化与原入口、业务就绪、进程存活、内存增长、高负载/响应、正常退出与残留（按 lifecycle 选择判据）",
+  "default_lifecycle": "GUI",
+  "login_gate_hint": "NONE",
+  "thresholds": {
+    "ready_timeout_ms": 30000,
+    "cross_arch_ready_timeout_ms": 60000,
+    "graceful_exit_timeout_ms": 15000,
+    "anr_timeout_ms": 10000,
+    "idle_cpu_warn_percent": 90.0,
+    "idle_cpu_warn_duration_ms": 15000,
+    "telemetry_interval_ms": 1000,
+    "stress_telemetry_interval_ms": 200,
+    "memory_warmup_ms": 5000,
+    "memory_min_samples": 10
+  },
+  "cases": [
+    {
+      "case_id": "BASE-01",
+      "name": "环境初始化与原入口可用性检查",
+      "category_id": "CAT_LIFECYCLE",
+      "severity": "P0",
+      "required": true,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": [],
+      "platforms": ["WINE"],
+      "requires": ["sandbox_l1", "package_manifest"],
+      "preconditions": ["PREFLIGHT_PASSED"],
+      "steps": [
+        { "id": "s1", "action": "prepare_sandbox", "timeout_ms": 60000 },
+        { "id": "s2", "action": "verify_original_entry", "timeout_ms": 10000 },
+        { "id": "s3", "action": "assert_runtime_ready", "timeout_ms": 10000 }
+      ]
+    },
+    {
+      "case_id": "BASE-02",
+      "name": "原入口拉起与业务首屏就绪",
+      "category_id": "CAT_LIFECYCLE",
+      "severity": "P0",
+      "required": true,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["BASE-01"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["display_capture", "window_match", "process_monitor"],
+      "preconditions": ["SANDBOX_READY"],
+      "steps": [
+        { "id": "s1", "action": "launch_original_entry", "timeout_ms": 30000 },
+        { "id": "s2", "action": "wait_business_ready", "exclude_splash": true, "exclude_blank": true, "timeout_ms": 30000 },
+        { "id": "s3", "action": "assert_window_ready", "min_width": 100, "min_height": 80, "timeout_ms": 5000 }
+      ]
+    },
+    {
+      "case_id": "BASE-03",
+      "name": "业务进程及必要伴随服务存活校验",
+      "category_id": "CAT_SERVICE",
+      "severity": "P0",
+      "required": true,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["BASE-02"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["process_monitor"],
+      "preconditions": ["APP_BUSINESS_READY"],
+      "steps": [
+        { "id": "s1", "action": "snapshot_process_tree", "timeout_ms": 3000 },
+        { "id": "s2", "action": "wait_idle", "timeout_ms": 3000 },
+        { "id": "s3", "action": "assert_business_process_alive", "timeout_ms": 3000 }
+      ]
+    },
+    {
+      "case_id": "BASE-04",
+      "name": "稳态与操作期内存增长观测",
+      "category_id": "CAT_LIFECYCLE",
+      "severity": "P1",
+      "required": true,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["BASE-02"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["process_monitor", "memory_telemetry"],
+      "preconditions": ["APP_BUSINESS_READY"],
+      "steps": [
+        { "id": "s1", "action": "sample_memory_window", "phase": "steady", "duration_ms": 6000, "interval_ms": 1000 },
+        { "id": "s2", "action": "assert_no_oom_crash", "timeout_ms": 2000 }
+      ]
+    },
+    {
+      "case_id": "BASE-05",
+      "name": "持续高负载告警与主窗口响应检查",
+      "category_id": "CAT_LIFECYCLE",
+      "severity": "P1",
+      "required": true,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["BASE-02"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["process_monitor", "window_ping"],
+      "preconditions": ["APP_BUSINESS_READY"],
+      "steps": [
+        { "id": "s1", "action": "sample_cpu_window", "duration_ms": 5000, "interval_ms": 1000 },
+        { "id": "s2", "action": "assert_window_responsive", "timeout_ms": 10000 }
+      ]
+    },
+    {
+      "case_id": "BASE-06",
+      "name": "约定动作正常退出与回收前残留/僵尸核查",
+      "category_id": "CAT_LIFECYCLE",
+      "severity": "P1",
+      "required": true,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["BASE-02"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["process_monitor", "window_control"],
+      "preconditions": ["APP_BUSINESS_READY"],
+      "steps": [
+        { "id": "s1", "action": "request_graceful_exit", "timeout_ms": 15000 },
+        { "id": "s2", "action": "assert_clean_exit_and_zero_zombies", "timeout_ms": 15000 }
+      ]
+    }
+  ]
+}

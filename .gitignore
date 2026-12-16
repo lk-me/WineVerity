@@ -1,0 +1,44 @@
+# Build directories
+build/
+build-*/
+cmake-build-*/
+out/
+dist/
+
+# Compiled binaries & libraries
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dll
+*.exe
+*.pdb
+*.dSYM/
+
+# Qt / CMake generated files
+CMakeCache.txt
+CMakeFiles/
+Makefile
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+*_autogen/
+moc_*.cpp
+qrc_*.cpp
+ui_*.h
+compile_commands.json
+
+# IDE & Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Runtime test artifacts & temporary sandboxes
+.wv-sandbox/
+tmp-reports/
+*.deb
+*.deb.sha256

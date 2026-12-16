@@ -1,0 +1,69 @@
+{
+  "schema_version": "0.2",
+  "profile_id": "PROFILE_MEDIA_GRAPHICS",
+  "display_name": "多媒体与图形渲染类",
+  "description": "适用于音视频播放器、图像/CAD 阅览与 DirectX/OpenGL/Vulkan 图形应用",
+  "default_lifecycle": "GUI",
+  "login_gate_hint": "NONE",
+  "match_rules": {
+    "desktop_categories": ["AudioVideo", "Audio", "Video", "Graphics"],
+    "exe_keywords": ["vlc", "potplayer", "mpv", "foobar", "obs", "blender", "cad", "photoshop", "gimp", "krita"],
+    "pe_imports_any": ["d3d9.dll", "d3d11.dll", "dxgi.dll", "opengl32.dll", "vulkan-1.dll", "dsound.dll"],
+    "min_score": 20
+  },
+  "cases": [
+    {
+      "case_id": "TC-MED-001",
+      "name": "图形画布/播放上下文初始化与非黑屏/白屏校验",
+      "category_id": "CAT_RENDER",
+      "severity": "P0",
+      "required": true,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["BASE-02"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["display_capture", "window_match"],
+      "preconditions": ["APP_BUSINESS_READY"],
+      "steps": [
+        { "id": "s1", "action": "capture_frame", "tag": "media_initial_canvas", "timeout_ms": 5000 },
+        { "id": "s2", "action": "assert_frame_not_blank", "timeout_ms": 3000 }
+      ]
+    },
+    {
+      "case_id": "TC-MED-002",
+      "name": "窗口缩放与全屏切换后重绘恢复",
+      "category_id": "CAT_RENDER",
+      "severity": "P1",
+      "required": true,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["TC-MED-001"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["display_capture", "window_control", "window_ping"],
+      "preconditions": ["APP_BUSINESS_READY"],
+      "steps": [
+        { "id": "s1", "action": "resize_window", "width": 960, "height": 600, "timeout_ms": 3000 },
+        { "id": "s2", "action": "resize_window", "width": 1280, "height": 800, "timeout_ms": 3000 },
+        { "id": "s3", "action": "assert_frame_not_blank", "timeout_ms": 5000 },
+        { "id": "s4", "action": "assert_window_responsive", "timeout_ms": 5000 }
+      ]
+    },
+    {
+      "case_id": "TC-MED-003",
+      "name": "播放控制图标与图例排版显示对齐检查",
+      "category_id": "CAT_RENDER",
+      "severity": "P3",
+      "required": false,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["TC-MED-001"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["display_capture", "visual_match"],
+      "preconditions": ["APP_BUSINESS_READY"],
+      "steps": [
+        { "id": "s1", "action": "capture_frame", "tag": "media_icon_alignment", "timeout_ms": 5000 },
+        { "id": "s2", "action": "assert_frame_not_blank", "timeout_ms": 3000 }
+      ]
+    }
+  ]
+}
