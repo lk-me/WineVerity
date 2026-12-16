@@ -30,10 +30,7 @@ bool isCancelled(const RunOptions &opts) {
     return opts.cancelFlag != nullptr && opts.cancelFlag->load();
 }
 
-bool isNonBusinessWindow(const WindowInfo &w, const QSet<qint64> &wineInfraPids) {
-    if (w.geometry.width() < 100 || w.geometry.height() < 80) {
-        return true;
-    }
+bool isWineInfraWindow(const WindowInfo &w, const QSet<qint64> &wineInfraPids) {
     if (w.pid > 0 && wineInfraPids.contains(w.pid)) {
         return true;
     }
@@ -44,18 +41,25 @@ bool isNonBusinessWindow(const WindowInfo &w, const QSet<qint64> &wineInfraPids)
         QStringLiteral("explorer.exe"),
         QStringLiteral("winemenubuilder.exe"),
         QStringLiteral("conhost.exe"),
+        QStringLiteral("control.exe"),
     };
     for (const QString &ic : kInfraClasses) {
         if (cls.contains(ic)) return true;
     }
     const QString t = w.title.trimmed().toLower();
-    if (t == QLatin1String("splash")
-        || t.contains(QLatin1String("splash screen"))
-        || t == QLatin1String("wine")
-        || t == QLatin1String("wine configuration")) {
+    return t == QLatin1String("wine") || t == QLatin1String("wine configuration");
+}
+
+bool isSplashWindow(const WindowInfo &w) {
+    if (w.geometry.width() < 100 || w.geometry.height() < 80) {
         return true;
     }
-    return false;
+    const QString t = w.title.trimmed().toLower();
+    return t == QLatin1String("splash") || t.contains(QLatin1String("splash screen"));
+}
+
+bool isNonBusinessWindow(const WindowInfo &w, const QSet<qint64> &wineInfraPids) {
+    return isWineInfraWindow(w, wineInfraPids) || isSplashWindow(w);
 }
 
 QString extractWineErrorExcerpt(const QString &logPath, bool *foundCrashOut) {
@@ -387,6 +391,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
     WindowInfo mainWindow;
     bool mainWindowReady = false;
     bool sawAnyMappedWindow = false;
+    bool sawSplashWindow = false;
     bool sawOnlyBlankWindow = false;
     bool wrapperExitedEarly = false;
     QString readyFailReason;
@@ -425,7 +430,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                 }
             }
 
-            if (appProc.state() == QProcess::NotRunning) {
+            if (appProc.state() == QProcess::NotRunning || appProc.waitForFinished(1)) {
                 wrapperExitedEarly = true;
             }
 
@@ -434,7 +439,11 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
 
             for (const auto &w : wins) {
                 if (w.geometry.width() <= 0 || w.geometry.height() <= 0) continue;
-                if (isNonBusinessWindow(w, infraPids)) {
+                if (isWineInfraWindow(w, infraPids)) {
+                    continue;
+                }
+                if (isSplashWindow(w)) {
+                    sawSplashWindow = true;
                     continue;
                 }
                 if (!sawAnyMappedWindow) {
@@ -463,7 +472,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
 
             // Detect early exit (e.g., splash-then-exit or immediate crash) after wrapper & all business procs gone
             if (wrapperExitedEarly && bizAlive == 0 && wins.isEmpty() && launchTimer.elapsed() > 800) {
-                if (sawAnyMappedWindow) {
+                if (sawSplashWindow || sawAnyMappedWindow) {
                     readyFailReason = QStringLiteral("SPLASH_EXITED_BEFORE_READY");
                     readyFailDetail = QStringLiteral("Window appeared transiently and process exited before business readiness");
                 } else if (sawBusinessProc || appProc.exitCode() != 0) {

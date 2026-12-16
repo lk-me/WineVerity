@@ -30,7 +30,7 @@ WineVerity 面向 Linux 桌面上的 Wine 封装包、指定 `.exe` 和自定义
 ## 开发路线
 
 - [x] **Phase 0** 完成 v0.2 开发文档与[分级验收清单](docs/ARCHITECTURE.md#acceptance)。
-- [ ] **M1a** 实现最小 CLI、ExeHarbor、L1 隔离、Xvfb、非 AI 固定测试、报告与清理。
+- [x] **M1a** 实现最小 CLI、ExeHarbor、L1 隔离、Xvfb、非 AI 固定测试、报告与清理（Debian 13 `x86_64` 已通过 9.2 与 A01–A10 全量验收，详见[开发记录](docs/DEVLOG.md)）。
 - [ ] **M1b** 实现 Qt 树表和等级筛选、Xephyr、WPS 文档回读、Deepin 或 Spark 实包验证、两套 Wine 记录对比。
 - [ ] **M2** 接入 Win32 探针、AI 探索、人工接管、压测和动态用例沉淀。
 - [ ] **M3** 实现 VNC、QEMU、VirtualBox、VMware 的 Windows 复测与差异报告。

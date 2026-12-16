@@ -707,7 +707,7 @@ M1 优先采用目标发行版可构建的 C/C++ 依赖。核心库、GUI 和可
 
 | 宿主架构 | Wine 与目标 PE 验证重点 | 包布局及显示后端 | 构建 / 运行 | 预构建包目标 |
 | --- | --- | --- | --- | --- |
-| `x86_64` | 系统与内嵌 Wine，i386、AMD64 分测 | ExeHarbor、Deepin 或 Spark，Xvfb / Xephyr | 待验证 / 待验证 | M4 |
+| `x86_64` | Debian 13 + GCC 14.2 + Qt 5.15.15 + 系统 Wine 10.0（i386/AMD64 样本与探针已构建） | ExeHarbor 3 种布局 + Xvfb（M1a A01–A10 全量通过，见 `docs/DEVLOG.md`）；Deepin/Spark 与 Xephyr 待 M1b | 已验证（M1a） / 已验证（M1a） | M4 |
 | `loongarch64` | 按实际 Wine、WoWBox64 或 LATX 支持的客体类型建组 | 同一 GUI 样本和 WPS，本地双 Wine 对比 | 待验证 / 待验证 | M4 |
 | `aarch64` | 依实际 Box64、FEX 或其他运行时分别记录 | 先验证 ExeHarbor 与 Xvfb，再扩展 | 待验证 / 待验证 | M4 |
 | `riscv64` | 先核验工具链、转译器和 PE 能力 | 有可运行组合后再测应用 | 待验证 / 待验证 | 暂未排期 |

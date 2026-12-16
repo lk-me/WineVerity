@@ -75,3 +75,18 @@
 - **首次端到端真机实测（`wv-fixture-gui_default_1.0.0_amd64.deb`）**：
   - `verdict=PASS`，固定计划执行通过率 `9/9 (100.0%)`，覆盖率 `9/9 (100.0%)`；
   - 遥测：模板释放 `207 ms`、首次就绪 `3802 ms`、复用 Prefix 二次就绪 `649 ms`、按回车优雅退出 `140 ms`、峰值 PSS `13.9 MiB` / RSS `25.0 MiB`、回收前残留 `0` / 僵尸 `0`、`cleanup_status=OK`。
+
+### M1a-5：端到端总验收回归（第 9.2 节 + A01–A10）全绿通过
+- **新增与修复**：
+  - `tests/acceptance/run_m1a_acceptance.py`：自动化编排 M1a 全量总验收门禁（契约校验 + 3 套 QtTest + 12 轮真机隔离沙箱运行）。
+  - `src/core/engine/test_runner.cpp` & `src/core/monitor/telemetry_monitor.cpp`：修复阻塞轮询循环中未刷新 `QProcess::waitForFinished(1)` 导致闪屏退出（`--splash-exit`）无法瞬间触发 `SPLASH_EXITED_BEFORE_READY` 的缺陷；补充 Wine 首次初始化后台辅助进程（`control.exe`/`iexplore.exe`/`winebrowser.exe`）归类至 `WineInfra`，并独立记录 `sawSplashWindow`。
+- **M1a 验收实测结果（Debian 13 trixie `x86_64` · GCC 14.2.0 · Qt 5.15.15 · Wine 10.0）**：
+  - `scripts/validate_profiles.py`：7 份模板、30 条用例 100% 通过 v0.2 契约强校验。
+  - `ctest`：3/3 QtTest 套件（`test_analyzer`、`test_plan_and_report`、`test_telemetry_and_display`）100% 通过，覆盖 A07、A08、A09、A10 及 B06 去重统计。
+  - **A01 + 9.2**：`default`（首启 `3810ms` / 二启 `647ms`）、`custom-abs` `/data/wv-apps`（`3824ms` / `652ms`）、`home-release`（`3823ms` / `649ms`）均通过原入口释放、模板零修改、复用 Prefix 写入精确 2 行 `started`，默认清理宿主机零污染。
+  - **A02**：多入口未指定时正确 `BLOCKED / LAUNCH_PLAN_REQUIRED`；指定 `--entry` + `%F` 含空格中文参数（`测试 文档 一.docx`、`表格 报告 二.xlsx`）参数边界精确保留。
+  - **A03**：包内软链环精确阻断 `INVALID_ENTRY_SYMLINK_LOOP`、`HIGH` 无 AI 精确阻断 `AI_MODEL_REQUIRED_FOR_HIGH`，且产出可读报告。
+  - **A04**：延迟超时（`READY_TIMEOUT`）、闪屏退出（`SPLASH_EXITED_BEFORE_READY`）、纯白屏（`BLANK_WINDOW_NOT_READY` + 截图证据）准确区分。
+  - **A05**：拒绝优雅关闭精确记录 `BASE-06=FAIL (GRACEFUL_EXIT_TIMEOUT)` 与回收前残留数，框架强制清理成功后 `cleanup_status=OK` 且不覆盖 `BASE-06` 失败结论。
+  - **A06**：12 轮运行生成独立 `run_id` 与隔离报告目录，互不覆盖。
+- **里程碑结论**：**M1a（离线后台执行闭环）全部验收达标**；下一阶段进入 **M1b（Qt5 Widgets 树表与 P0–P3 筛选、`Xephyr` 前台可视化 + HUD、WPS 本地文档重开回读、Deepin/Spark 实包验证与双 Wine 记录对比）**。
