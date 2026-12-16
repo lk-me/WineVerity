@@ -113,3 +113,6 @@
   - `cmake -DWINEVERITY_BUILD_GUI=ON` 全栈零警告编译通过；
   - `ldd wineverity-cli` 确认 CLI 不链接 `Qt5Widgets`；
   - `ctest` **5/5 前后端单元测试全部通过**（`test_analyzer`、`test_plan_and_report`、`test_telemetry_and_display`、`test_parity_and_compare`、`test_gui_workbench`，耗时 2.72s）。
+
+### M1b-3：中英文双语 README 与文档同步
+- 完善中文 [README.md](../README.md) 并新增完整英文版 [README.en.md](../README.en.md)，补充双向语言切换链接、Debian/Ubuntu/Loongnix 构建依赖、CLI/GUI 快速上手、国际化启动与热切换用法、以及全部 5 套前后端 QtTest 与端到端验收回归指南。
