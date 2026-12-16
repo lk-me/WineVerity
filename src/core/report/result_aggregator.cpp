@@ -283,7 +283,7 @@ QJsonObject RunResult::toJson() const {
     QJsonArray defArr;
     for (const auto &d : defects) defArr.append(d.toJson());
 
-    return QJsonObject{
+    QJsonObject obj{
         {"schema_version", schemaVersion},
         {"run_id", runId},
         {"entry_id", entryId},
@@ -312,6 +312,13 @@ QJsonObject RunResult::toJson() const {
         {"evidence_index", evidenceIndex},
         {"summary", summary.toJson()},
     };
+    if (!aiExploration.isEmpty()) {
+        obj.insert(QStringLiteral("ai_exploration"), aiExploration);
+    }
+    if (!aiDiagnostics.isEmpty()) {
+        obj.insert(QStringLiteral("ai_diagnostics"), aiDiagnostics);
+    }
+    return obj;
 }
 
 ApplicabilityResult ResultAggregator::evaluateApplicability(const TestCaseSpec &spec,

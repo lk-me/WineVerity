@@ -1,16 +1,21 @@
 #pragma once
 
+#include "ai/ai_gateway.h"
 #include "display/display_driver.h"
+#include "probe/control_probe.h"
 #include "report/result_aggregator.h"
 
 #include <QImage>
 #include <QRect>
 #include <atomic>
 #include <functional>
+#include <memory>
 
 namespace wv {
 
 class IReportStorage;
+enum class TakeoverOutcome;
+struct VncTakeoverInfo;
 
 struct HudEvent {
     QString caseId;
@@ -26,6 +31,10 @@ struct RunProgressCallbacks {
 };
 
 struct RunOptions {
+    using AiTransportFactory = std::function<std::shared_ptr<IAiTransport>()>;
+    using ControlProbeFactory = std::function<IControlProbe *()>;
+    using TakeoverCallback = std::function<TakeoverOutcome(const VncTakeoverInfo &)>;
+
     QString inputPath;
     QString entryId;              // optional when package has single valid entry
     QString explicitProfileId;    // optional domain profile override
@@ -34,7 +43,10 @@ struct RunOptions {
     Intensity intensity = Intensity::Low;
     bool aiEnabled = false;
     QString aiModel;
-    QString loginStrategy = QStringLiteral("skip");
+    AiConfig aiConfig;                               // M2 AI endpoint/model/budget settings
+    QString exportDynamicProfilePath;                // optional path to export HIGH exploration cases as LOW profile
+    QString loginStrategy = QStringLiteral("skip");  // "skip" | "manual_takeover" | "interactive"
+    int vncTakeoverTimeoutMs = 180000;
     bool retainSandbox = false;
     bool verifySecondLaunch = false;
     QString exitAction = QStringLiteral("wm_close"); // "wm_close" or "return_key"
@@ -46,6 +58,9 @@ struct RunOptions {
     bool disableProcessTelemetry = false;            // for B02 visual-only driver capability boundary test
     std::atomic<bool> *cancelFlag = nullptr;
     IReportStorage *reportStorage = nullptr;         // optional injectable report storage for deterministic G3 failure tests
+    AiTransportFactory aiTransportFactory;           // optional injectable AI transport (defaults to HttpAiTransport)
+    ControlProbeFactory controlProbeFactory;         // optional injectable Win32/MSAA control probe
+    TakeoverCallback takeoverCallback;               // optional VNC manual login takeover handler
     RunProgressCallbacks callbacks;
 };
 

@@ -104,17 +104,23 @@ bool ActionRegistry::loadFromJson(const QJsonObject &obj, QString *errorOut) {
             ps.required = po.value(QLatin1String("required")).toBool(false);
             ps.nonEmpty = po.value(QLatin1String("non_empty")).toBool(false);
             if (po.contains(QLatin1String("min"))) {
-                qint64 mv = 0;
-                if (isStrictIntValue(po.value(QLatin1String("min")), &mv)) {
+                const QJsonValue mvVal = po.value(QLatin1String("min"));
+                if (mvVal.isDouble() && std::isfinite(mvVal.toDouble())) {
                     ps.hasMin = true;
-                    ps.minValue = mv;
+                    ps.minDouble = mvVal.toDouble();
+                    qint64 mv = 0;
+                    if (isStrictIntValue(mvVal, &mv)) ps.minValue = mv;
+                    else ps.minValue = static_cast<qint64>(ps.minDouble);
                 }
             }
             if (po.contains(QLatin1String("max"))) {
-                qint64 mv = 0;
-                if (isStrictIntValue(po.value(QLatin1String("max")), &mv)) {
+                const QJsonValue mvVal = po.value(QLatin1String("max"));
+                if (mvVal.isDouble() && std::isfinite(mvVal.toDouble())) {
                     ps.hasMax = true;
-                    ps.maxValue = mv;
+                    ps.maxDouble = mvVal.toDouble();
+                    qint64 mv = 0;
+                    if (isStrictIntValue(mvVal, &mv)) ps.maxValue = mv;
+                    else ps.maxValue = static_cast<qint64>(ps.maxDouble);
                 }
             }
             if (po.value(QLatin1String("enum")).isArray()) {
@@ -226,6 +232,35 @@ bool ActionRegistry::validateStep(const QString &caseId,
             }
             if (ps.hasMax && iv > ps.maxValue) {
                 addErr(fieldPath, QStringLiteral("parameter '%1' (%2) exceeds maximum %3").arg(ps.name).arg(iv).arg(ps.maxValue));
+            }
+        } else if (ps.type == QLatin1String("double")) {
+            if (!val.isDouble() || !std::isfinite(val.toDouble())) {
+                addErr(fieldPath, QStringLiteral("parameter '%1' must be a finite number").arg(ps.name));
+                continue;
+            }
+            const double dv = val.toDouble();
+            if (ps.hasMin && dv < ps.minDouble) {
+                addErr(fieldPath, QStringLiteral("parameter '%1' (%2) is below minimum %3").arg(ps.name).arg(dv).arg(ps.minDouble));
+            }
+            if (ps.hasMax && dv > ps.maxDouble) {
+                addErr(fieldPath, QStringLiteral("parameter '%1' (%2) exceeds maximum %3").arg(ps.name).arg(dv).arg(ps.maxDouble));
+            }
+        } else if (ps.type == QLatin1String("int_array")) {
+            if (!val.isArray()) {
+                addErr(fieldPath, QStringLiteral("parameter '%1' must be an array of integers").arg(ps.name));
+                continue;
+            }
+            const QJsonArray arr = val.toArray();
+            if (ps.nonEmpty && arr.isEmpty()) {
+                addErr(fieldPath, QStringLiteral("parameter '%1' must not be empty").arg(ps.name));
+                continue;
+            }
+            for (int i = 0; i < arr.size(); ++i) {
+                qint64 iv = 0;
+                if (!isStrictIntValue(arr[i], &iv)) {
+                    addErr(QStringLiteral("%1[%2]").arg(fieldPath).arg(i),
+                           QStringLiteral("int array entry must be an integer"));
+                }
             }
         } else if (ps.type == QLatin1String("bool")) {
             if (!val.isBool()) {

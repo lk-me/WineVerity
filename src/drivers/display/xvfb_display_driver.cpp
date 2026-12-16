@@ -267,6 +267,13 @@ bool XvfbDisplayDriver::start(int width, int height, QString *errorOut) {
 
 void XvfbDisplayDriver::stop() {
     releaseAllKeys();
+    if (m_clipboardOwner.state() != QProcess::NotRunning) {
+        m_clipboardOwner.terminate();
+        if (!m_clipboardOwner.waitForFinished(1000)) {
+            m_clipboardOwner.kill();
+            m_clipboardOwner.waitForFinished(500);
+        }
+    }
     if (m_ewmh) {
         auto *ewmh = static_cast<xcb_ewmh_connection_t *>(m_ewmh);
         xcb_ewmh_connection_wipe(ewmh);
@@ -454,7 +461,19 @@ QImage XvfbDisplayDriver::captureWindow(quint64 windowId) {
     if (w == 0 || h == 0) return {};
 
     xcb_image_t *img = xcb_image_get(m_conn, win, 0, 0, w, h, ~0u, XCB_IMAGE_FORMAT_Z_PIXMAP);
-    if (!img) return {};
+    if (!img) {
+        // Fallback when window extends partially outside root screen (X11 GetImage returns BadMatch)
+        if (win != m_rootWin && m_rootWin != 0) {
+            xcb_translate_coordinates_reply_t *tr = xcb_translate_coordinates_reply(
+                m_conn, xcb_translate_coordinates(m_conn, win, m_rootWin, 0, 0), nullptr);
+            if (tr) {
+                const QRect rootBox(tr->dst_x, tr->dst_y, static_cast<int>(w), static_cast<int>(h));
+                std::free(tr);
+                return captureRegion(rootBox);
+            }
+        }
+        return {};
+    }
 
     QImage qimg(w, h, QImage::Format_RGB32);
     for (int y = 0; y < h; ++y) {
@@ -739,7 +758,48 @@ bool XvfbDisplayDriver::activateWindow(quint64 windowId) {
     return !xcb_connection_has_error(m_conn);
 }
 
-quint8 XvfbDisplayDriver::keysymToKeycode(quint32 keysym) {
+bool XvfbDisplayDriver::resizeWindow(quint64 windowId, int width, int height) {
+    if (!m_conn || windowId == 0 || width <= 0 || height <= 0 || xcb_connection_has_error(m_conn)) {
+        return false;
+    }
+    const xcb_window_t win = static_cast<xcb_window_t>(windowId);
+    int targetX = 0;
+    int targetY = 0;
+    if (m_rootWin != 0) {
+        xcb_translate_coordinates_reply_t *tr = xcb_translate_coordinates_reply(
+            m_conn, xcb_translate_coordinates(m_conn, win, m_rootWin, 0, 0), nullptr);
+        if (tr) {
+            targetX = tr->dst_x;
+            targetY = tr->dst_y;
+            std::free(tr);
+        }
+    }
+    const int maxX = std::max(0, m_width - width);
+    const int maxY = std::max(0, m_height - height);
+    const int clampedX = std::clamp(targetX, 0, maxX);
+    const int clampedY = std::clamp(targetY, 0, maxY);
+
+    const uint32_t values[4] = {
+        static_cast<uint32_t>(clampedX),
+        static_cast<uint32_t>(clampedY),
+        static_cast<uint32_t>(width),
+        static_cast<uint32_t>(height),
+    };
+    xcb_void_cookie_t ck = xcb_configure_window_checked(
+        m_conn, win,
+        XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT,
+        values);
+    xcb_generic_error_t *err = xcb_request_check(m_conn, ck);
+    if (err) {
+        std::free(err);
+        return false;
+    }
+    xcb_flush(m_conn);
+    return !xcb_connection_has_error(m_conn);
+}
+
+quint8 XvfbDisplayDriver::keysymToKeycodeWithShift(quint32 keysym, bool *needShiftOut) {
+    if (needShiftOut) *needShiftOut = false;
     if (!m_conn) return 0;
     const xcb_setup_t *setup = xcb_get_setup(m_conn);
     const xcb_keycode_t minKc = setup->min_keycode;
@@ -753,20 +813,51 @@ quint8 XvfbDisplayDriver::keysymToKeycode(quint32 keysym) {
     const xcb_keysym_t *syms = xcb_get_keyboard_mapping_keysyms(rep);
     const int totalLen = xcb_get_keyboard_mapping_keysyms_length(rep);
     quint8 found = 0;
+    bool needShift = false;
+
     if (symsPerCode > 0) {
+        // First pass: check column 0 (unshifted)
         for (int i = 0; i < count; ++i) {
             const int base = i * symsPerCode;
-            for (int col = 0; col < symsPerCode && (base + col) < totalLen; ++col) {
-                if (syms[base + col] == keysym) {
+            if (base < totalLen && syms[base] == keysym) {
+                found = static_cast<quint8>(minKc + i);
+                needShift = false;
+                break;
+            }
+        }
+        // Second pass: check column 1 (Shift modifier)
+        if (found == 0 && symsPerCode >= 2) {
+            for (int i = 0; i < count; ++i) {
+                const int base = i * symsPerCode;
+                if ((base + 1) < totalLen && syms[base + 1] == keysym) {
                     found = static_cast<quint8>(minKc + i);
+                    needShift = true;
                     break;
                 }
             }
-            if (found != 0) break;
+        }
+        // Third pass: any remaining column
+        if (found == 0) {
+            for (int i = 0; i < count; ++i) {
+                const int base = i * symsPerCode;
+                for (int col = 2; col < symsPerCode && (base + col) < totalLen; ++col) {
+                    if (syms[base + col] == keysym) {
+                        found = static_cast<quint8>(minKc + i);
+                        needShift = (col % 2 == 1);
+                        break;
+                    }
+                }
+                if (found != 0) break;
+            }
         }
     }
     std::free(rep);
+    if (needShiftOut) *needShiftOut = needShift;
     return found;
+}
+
+quint8 XvfbDisplayDriver::keysymToKeycode(quint32 keysym) {
+    return keysymToKeycodeWithShift(keysym, nullptr);
 }
 
 bool XvfbDisplayDriver::sendKeyDown(quint32 keysym) {
@@ -807,6 +898,115 @@ bool XvfbDisplayDriver::sendKeySym(quint32 keysym) {
     if (!sendKeyDown(keysym)) return false;
     QThread::msleep(30);
     return sendKeyUp(keysym);
+}
+
+bool XvfbDisplayDriver::sendAsciiChar(QChar ch) {
+    if (!m_conn || xcb_connection_has_error(m_conn)) return false;
+    const ushort u = ch.unicode();
+    if (u < 0x20 || u > 0x7e) return false;
+    bool needShift = false;
+    const quint8 kc = keysymToKeycodeWithShift(static_cast<quint32>(u), &needShift);
+    if (kc == 0) return false;
+
+    static constexpr quint32 kShiftL = 0xffe1u;
+    if (needShift && !sendKeyDown(kShiftL)) {
+        return false;
+    }
+
+    xcb_void_cookie_t downCk = xcb_test_fake_input_checked(
+        m_conn, XCB_KEY_PRESS, kc, XCB_CURRENT_TIME, m_rootWin, 0, 0, 0);
+    xcb_generic_error_t *downErr = xcb_request_check(m_conn, downCk);
+    if (downErr) {
+        std::free(downErr);
+        if (needShift) (void)sendKeyUp(kShiftL);
+        return false;
+    }
+    if (!m_pressedKeycodes.contains(kc)) {
+        m_pressedKeycodes.append(kc);
+    }
+    QThread::msleep(15);
+
+    xcb_void_cookie_t upCk = xcb_test_fake_input_checked(
+        m_conn, XCB_KEY_RELEASE, kc, XCB_CURRENT_TIME, m_rootWin, 0, 0, 0);
+    xcb_generic_error_t *upErr = xcb_request_check(m_conn, upCk);
+    m_pressedKeycodes.removeAll(kc);
+    const bool shiftUpOk = needShift ? sendKeyUp(kShiftL) : true;
+    if (upErr) {
+        std::free(upErr);
+        return false;
+    }
+    return shiftUpOk;
+}
+
+bool XvfbDisplayDriver::setClipboardText(const QString &text) {
+    if (!isRunning() || m_display.isEmpty()) return false;
+    const QString xclipBin = QStandardPaths::findExecutable(QStringLiteral("xclip"));
+    if (xclipBin.isEmpty()) return false;
+
+    if (m_clipboardOwner.state() != QProcess::NotRunning) {
+        m_clipboardOwner.terminate();
+        if (!m_clipboardOwner.waitForFinished(500)) {
+            m_clipboardOwner.kill();
+            m_clipboardOwner.waitForFinished(300);
+        }
+    }
+
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("DISPLAY"), m_display);
+    if (QFileInfo::exists(m_xauthPath)) {
+        env.insert(QStringLiteral("XAUTHORITY"), m_xauthPath);
+    }
+    m_clipboardOwner.setProcessEnvironment(env);
+    m_clipboardOwner.setStandardOutputFile(QProcess::nullDevice());
+    m_clipboardOwner.setStandardErrorFile(QProcess::nullDevice());
+    m_clipboardOwner.start(xclipBin, {
+        QStringLiteral("-selection"), QStringLiteral("clipboard"),
+        QStringLiteral("-i"), QStringLiteral("-quiet")
+    });
+    if (!m_clipboardOwner.waitForStarted(2000)) {
+        return false;
+    }
+    const QByteArray utf8 = text.toUtf8();
+    if (m_clipboardOwner.write(utf8) != utf8.size() || !m_clipboardOwner.waitForBytesWritten(2000)) {
+        m_clipboardOwner.kill();
+        m_clipboardOwner.waitForFinished(300);
+        return false;
+    }
+    m_clipboardOwner.closeWriteChannel();
+    // Wait for xclip to claim CLIPBOARD and for Wine/XFixes clipboard thread to import TARGETS
+    QThread::msleep(180);
+    return m_clipboardOwner.state() == QProcess::Running;
+}
+
+QString XvfbDisplayDriver::getClipboardText() {
+    if (!isRunning() || m_display.isEmpty()) return {};
+    const QString xclipBin = QStandardPaths::findExecutable(QStringLiteral("xclip"));
+    if (xclipBin.isEmpty()) return {};
+
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("DISPLAY"), m_display);
+    if (QFileInfo::exists(m_xauthPath)) {
+        env.insert(QStringLiteral("XAUTHORITY"), m_xauthPath);
+    }
+
+    auto readTarget = [&](const QStringList &args) -> QString {
+        QProcess p;
+        p.setProcessEnvironment(env);
+        p.start(xclipBin, args);
+        if (!p.waitForStarted(2000) || !p.waitForFinished(3000) || p.exitCode() != 0) {
+            return {};
+        }
+        return QString::fromUtf8(p.readAllStandardOutput());
+    };
+
+    QString out = readTarget({
+        QStringLiteral("-selection"), QStringLiteral("clipboard"),
+        QStringLiteral("-o"), QStringLiteral("-target"), QStringLiteral("UTF8_STRING")
+    });
+    if (out.isEmpty()) {
+        out = readTarget({QStringLiteral("-selection"), QStringLiteral("clipboard"), QStringLiteral("-o")});
+    }
+    return out;
 }
 
 bool XvfbDisplayDriver::sendClick(int x, int y, int button) {
@@ -870,9 +1070,13 @@ bool XvfbDisplayDriver::pingWindow(quint64, int, int *elapsedMsOut) {
 bool XvfbDisplayDriver::closeWindow(quint64) { return false; }
 bool XvfbDisplayDriver::activateWindow(quint64) { return false; }
 quint64 XvfbDisplayDriver::activeWindow() { return 0; }
+bool XvfbDisplayDriver::resizeWindow(quint64, int, int) { return false; }
 bool XvfbDisplayDriver::sendKeySym(quint32) { return false; }
 bool XvfbDisplayDriver::sendKeyDown(quint32) { return false; }
 bool XvfbDisplayDriver::sendKeyUp(quint32) { return false; }
+bool XvfbDisplayDriver::sendAsciiChar(QChar) { return false; }
+bool XvfbDisplayDriver::setClipboardText(const QString &) { return false; }
+QString XvfbDisplayDriver::getClipboardText() { return {}; }
 bool XvfbDisplayDriver::sendClick(int, int, int) { return false; }
 void XvfbDisplayDriver::releaseAllKeys() { m_pressedKeycodes.clear(); }
 QList<PopupWindowInfo> XvfbDisplayDriver::listOverrideRedirectPopups() { return {}; }
@@ -894,6 +1098,10 @@ void XvfbDisplayDriver::queryWindowProtocols(quint32, bool *p, bool *d) {
 }
 quint32 XvfbDisplayDriver::internAtom(const char *) { return 0; }
 quint8 XvfbDisplayDriver::keysymToKeycode(quint32) { return 0; }
+quint8 XvfbDisplayDriver::keysymToKeycodeWithShift(quint32, bool *needShiftOut) {
+    if (needShiftOut) *needShiftOut = false;
+    return 0;
+}
 
 } // namespace wv
 

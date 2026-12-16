@@ -149,6 +149,8 @@ struct RunResult {
     QList<DefectRecord> defects;
     QStringList warnings;
     QJsonObject evidenceIndex;
+    QJsonObject aiExploration;
+    QJsonObject aiDiagnostics;
 
     AggregatedSummary summary;
 

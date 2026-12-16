@@ -22,9 +22,21 @@ build_arch() {
         -D__USE_MINGW_ANSI_STDIO=1 \
         -mwindows -static-libgcc \
         "$SCRIPT_DIR/fixture_app.c" "$res_obj" \
-        -o "$exe_out" -lshell32 -lgdi32 -luser32
+        -o "$exe_out" -lshell32 -lgdi32 -luser32 -lws2_32
     rm -f "$res_obj"
     echo "BUILT: $exe_out ($(stat -c%s "$exe_out") bytes)"
+
+    local probe_src="$SCRIPT_DIR/../../../src/probes/win32_probe/wv_win32_probe.c"
+    if [[ -f "$probe_src" ]]; then
+        local probe_out="$OUT_DIR/wv-win32-probe-${suffix}.exe"
+        rm -f "$probe_out"
+        "$cc" -O2 -Wall -Wextra -Werror \
+            -D__USE_MINGW_ANSI_STDIO=1 \
+            -mconsole -static-libgcc \
+            "$probe_src" \
+            -o "$probe_out" -luser32
+        echo "BUILT: $probe_out ($(stat -c%s "$probe_out") bytes)"
+    fi
 }
 
 built_any=0

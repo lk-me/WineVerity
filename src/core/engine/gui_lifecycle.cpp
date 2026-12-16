@@ -1,5 +1,7 @@
 #include "engine/gui_lifecycle.h"
 
+#include "engine/lifecycle_strategy.h"
+
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QThread>
@@ -132,14 +134,61 @@ bool GuiLifecycle::isLoginDialogWindow(const WindowInfo &w) {
         || t.contains(QStringLiteral("身份验证"));
 }
 
+bool GuiLifecycle::ensureLiveMainWindow(RunSession &session, RunRecorder *recorder) {
+    IDisplayDriver *display = session.display();
+    if (!display || session.mainWindow.windowId == 0) {
+        return false;
+    }
+
+    const QList<WindowInfo> wins = display->listWindows();
+    for (const WindowInfo &w : wins) {
+        if (w.windowId == session.mainWindow.windowId) {
+            // Keep exact window handle when still mapped (never mask a frozen/ANR window)
+            if (w.geometry.isValid()) session.mainWindow.geometry = w.geometry;
+            if (!w.title.isEmpty()) session.mainWindow.title = w.title;
+            session.mainWindow.supportsPing = w.supportsPing;
+            return true;
+        }
+    }
+
+    QSet<qint64> infraPids;
+    QSet<qint64> bizPids;
+    if (!session.options().disableProcessTelemetry) {
+        for (const auto &p : session.telemetry().scanTaskProcesses()) {
+            if (p.role == ProcessRole::WineInfra) infraPids.insert(p.pid);
+            else if (p.role == ProcessRole::Business && p.state != 'Z') bizPids.insert(p.pid);
+        }
+    }
+
+    const WindowCandidateEval bestEval = selectBestWindowCandidate(
+        wins, infraPids, bizPids, display, 100, 80, true, nullptr, nullptr);
+    if (bestEval.valid && bestEval.nonBlank && bestEval.meetsSize) {
+        const quint64 oldId = session.mainWindow.windowId;
+        session.mainWindow = bestEval.win;
+        session.mainWindowReady = true;
+        if (recorder) {
+            recorder->recordEvent(
+                QStringLiteral("lifecycle"), {}, {}, QStringLiteral("WINDOW_REBOUND"), {},
+                QStringLiteral("Initial window 0x%1 closed; rebound to successor '%2' (0x%3, %4x%5)")
+                    .arg(oldId, 0, 16)
+                    .arg(bestEval.win.title)
+                    .arg(bestEval.win.windowId, 0, 16)
+                    .arg(bestEval.win.geometry.width())
+                    .arg(bestEval.win.geometry.height()));
+        }
+        return true;
+    }
+    return false;
+}
+
 void GuiLifecycle::registerActions(StepExecutor &executor) {
     executor.registerHandler(QStringLiteral("prepare_sandbox"), &GuiLifecycle::prepareSandbox);
     executor.registerHandler(QStringLiteral("verify_original_entry"), &GuiLifecycle::verifyOriginalEntry);
     executor.registerHandler(QStringLiteral("assert_runtime_ready"), &GuiLifecycle::assertRuntimeReady);
     executor.registerHandler(QStringLiteral("launch_original_entry"), &GuiLifecycle::launchOriginalEntry);
-    executor.registerHandler(QStringLiteral("wait_business_ready"), &GuiLifecycle::waitBusinessReady);
-    executor.registerHandler(QStringLiteral("assert_window_ready"), &GuiLifecycle::assertWindowReady);
-    executor.registerHandler(QStringLiteral("request_graceful_exit"), &GuiLifecycle::requestGracefulExit);
+    executor.registerHandler(QStringLiteral("wait_business_ready"), &LifecycleStrategy::waitBusinessReady);
+    executor.registerHandler(QStringLiteral("assert_window_ready"), &LifecycleStrategy::assertBusinessReady);
+    executor.registerHandler(QStringLiteral("request_graceful_exit"), &LifecycleStrategy::requestGracefulExit);
     executor.registerHandler(QStringLiteral("assert_clean_exit_and_zero_zombies"), &GuiLifecycle::assertCleanExitAndZeroZombies);
 }
 
@@ -160,6 +209,10 @@ StepResult GuiLifecycle::prepareSandbox(const StepSpec &step,
         sr.reasonCode = QStringLiteral("CANCELLED");
         sr.observed = QStringLiteral("Cancelled before sandbox preparation");
         return sr;
+    }
+
+    if (!session.preparedRootfsDir.isEmpty()) {
+        session.sandbox().setPreparedRootfsDir(session.preparedRootfsDir);
     }
 
     QString prepRc, prepErr;
@@ -210,7 +263,8 @@ StepResult GuiLifecycle::verifyOriginalEntry(const StepSpec &step,
         return sr;
     }
 
-    if (!session.displayStarted) {
+    const bool needsDisplay = LifecycleStrategy::requiresDisplayDriver(session.result().plan.lifecycle);
+    if (needsDisplay && !session.displayStarted) {
         QString dispErr;
         if (!session.createDisplayDriver(&dispErr)) {
             session.result().runStatus = RunStatus::Blocked;
@@ -225,10 +279,15 @@ StepResult GuiLifecycle::verifyOriginalEntry(const StepSpec &step,
 
     sr.durationMs = t.elapsed();
     sr.outcome = StepOutcome::Pass;
-    sr.observed = QStringLiteral("Entry '%1' verified; display %2 (%3) started")
-                      .arg(session.selectedEntry.entryId,
-                           session.display()->displayName(),
-                           session.display()->driverName());
+    if (needsDisplay && session.display()) {
+        sr.observed = QStringLiteral("Entry '%1' verified; display %2 (%3) started")
+                          .arg(session.selectedEntry.entryId,
+                               session.display()->displayName(),
+                               session.display()->driverName());
+    } else {
+        sr.observed = QStringLiteral("Entry '%1' verified (headless %2 lifecycle, display not required)")
+                          .arg(session.selectedEntry.entryId, toString(session.result().plan.lifecycle));
+    }
     return sr;
 }
 
@@ -240,11 +299,15 @@ StepResult GuiLifecycle::assertRuntimeReady(const StepSpec &step,
     sr.stepId = step.id;
     sr.action = step.action;
     sr.isAssertion = true;
-    sr.expected = QStringLiteral("L1 sandbox prepared and isolated display running");
+    const bool needsDisplay = LifecycleStrategy::requiresDisplayDriver(session.result().plan.lifecycle);
+    sr.expected = needsDisplay
+        ? QStringLiteral("L1 sandbox prepared and isolated display running")
+        : QStringLiteral("L1 sandbox prepared for headless %1 lifecycle").arg(toString(session.result().plan.lifecycle));
     QElapsedTimer t;
     t.start();
 
-    if (!session.sandboxPrepared || !session.displayStarted || !session.display() || !session.display()->isRunning()) {
+    if (!session.sandboxPrepared
+        || (needsDisplay && (!session.displayStarted || !session.display() || !session.display()->isRunning()))) {
         sr.durationMs = t.elapsed();
         sr.outcome = StepOutcome::Blocked;
         sr.reasonCode = QStringLiteral("RUNTIME_NOT_READY");
@@ -256,7 +319,9 @@ StepResult GuiLifecycle::assertRuntimeReady(const StepSpec &step,
     sr.durationMs = t.elapsed();
     sr.assertionExecuted = true;
     sr.outcome = StepOutcome::Pass;
-    sr.observed = QStringLiteral("Sandbox & display %1 ready").arg(session.display()->displayName());
+    sr.observed = (needsDisplay && session.display())
+        ? QStringLiteral("Sandbox & display %1 ready").arg(session.display()->displayName())
+        : QStringLiteral("Sandbox ready (%1 headless lifecycle)").arg(toString(session.result().plan.lifecycle));
     return sr;
 }
 
@@ -281,7 +346,8 @@ StepResult GuiLifecycle::launchOriginalEntry(const StepSpec &step,
         return sr;
     }
 
-    if (!session.display()) {
+    const bool needsDisplay = LifecycleStrategy::requiresDisplayDriver(session.result().plan.lifecycle);
+    if (needsDisplay && !session.display()) {
         sr.durationMs = t.elapsed();
         sr.outcome = StepOutcome::Blocked;
         sr.reasonCode = QStringLiteral("DISPLAY_UNAVAILABLE");
@@ -293,6 +359,9 @@ StepResult GuiLifecycle::launchOriginalEntry(const StepSpec &step,
     session.currentLaunchAttempt = attempt;
     session.mainWindow = WindowInfo{};
     session.mainWindowReady = false;
+    session.trayOrServiceResidentReady = false;
+    session.cliFinished = false;
+    session.cliExitCode = -1;
     session.wrapperExitedEarly = false;
     session.sawAnyMappedWindow = false;
     session.sawSplashWindow = false;
@@ -301,13 +370,16 @@ StepResult GuiLifecycle::launchOriginalEntry(const StepSpec &step,
     session.loginDialogTitle.clear();
     session.launchAttemptTimer.start();
 
+    const QString dispName = (session.display() && session.displayStarted) ? session.display()->displayName() : QString();
+    const QString xauthPath = (session.display() && session.displayStarted) ? session.display()->xauthFile() : QString();
+
     if (attempt <= 1 || !session.hasLaunchCmd) {
         QString cmdErr;
         if (!session.sandbox().buildLaunchCommand(session.result().manifest,
                                                   session.selectedEntry,
                                                   session.options().fileArgs,
-                                                  session.display()->displayName(),
-                                                  session.display()->xauthFile(),
+                                                  dispName,
+                                                  xauthPath,
                                                   &session.launchCmd,
                                                   &cmdErr)) {
             session.result().runStatus = RunStatus::Blocked;
@@ -326,8 +398,10 @@ StepResult GuiLifecycle::launchOriginalEntry(const StepSpec &step,
     proc.setArguments(session.launchCmd.arguments);
     proc.setWorkingDirectory(session.launchCmd.workingDirectory);
     proc.setProcessEnvironment(session.launchCmd.environment);
-    proc.setStandardErrorFile(session.sandbox().paths().wineLogPath, QIODevice::Append);
-    proc.setStandardOutputFile(session.sandbox().paths().logsDir + QStringLiteral("/app_stdout.log"), QIODevice::Append);
+    if (session.result().plan.lifecycle != LifecycleType::Cli) {
+        proc.setStandardErrorFile(session.sandbox().paths().wineLogPath, QIODevice::Append);
+        proc.setStandardOutputFile(session.sandbox().paths().logsDir + QStringLiteral("/app_stdout.log"), QIODevice::Append);
+    }
 
     proc.start();
     if (!proc.waitForStarted(5000)) {
@@ -730,7 +804,7 @@ StepResult GuiLifecycle::assertWindowReady(const StepSpec &step,
 StepResult GuiLifecycle::requestGracefulExit(const StepSpec &step,
                                              StepExecutionContext &ctx,
                                              RunSession &session,
-                                             RunRecorder &) {
+                                             RunRecorder &recorder) {
     const int attempt = step.params.value(QLatin1String("attempt")).toInt(session.currentLaunchAttempt);
     StepResult sr;
     sr.stepId = step.id;
@@ -751,6 +825,7 @@ StepResult GuiLifecycle::requestGracefulExit(const StepSpec &step,
     }
 
     IDisplayDriver *display = session.display();
+    (void)ensureLiveMainWindow(session, &recorder);
     if (!display || session.mainWindow.windowId == 0) {
         sr.durationMs = t.elapsed();
         sr.outcome = StepOutcome::Blocked;

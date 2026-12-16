@@ -1,9 +1,32 @@
+#include "engine/document_actions.h"
 #include "engine/gui_lifecycle.h"
+#include "engine/network_actions.h"
 #include "engine/step_executor.h"
+#include "engine/stress_actions.h"
 #include "engine/telemetry_actions.h"
 #include "engine/ui_actions.h"
 
 namespace wv {
+
+namespace {
+
+QStringList effectiveStepCapabilities(const ActionSpec &spec, LifecycleType lifecycle) {
+    if (lifecycle == LifecycleType::Gui) {
+        return spec.requiredCapabilities;
+    }
+    const bool isLifecycleAction = (spec.name == QLatin1String("wait_business_ready")
+                                    || spec.name == QLatin1String("assert_window_ready")
+                                    || spec.name == QLatin1String("request_graceful_exit"));
+    if (isLifecycleAction && (lifecycle == LifecycleType::Service || lifecycle == LifecycleType::Cli)) {
+        return QStringList{QStringLiteral("process_monitor")};
+    }
+    if (lifecycle == LifecycleType::Tray && spec.name == QLatin1String("request_graceful_exit")) {
+        return QStringList{QStringLiteral("process_monitor")};
+    }
+    return spec.requiredCapabilities;
+}
+
+} // namespace
 
 void StepExecutor::registerHandler(const QString &actionName, Handler handler) {
     m_handlers.insert(actionName, std::move(handler));
@@ -50,8 +73,9 @@ StepResult StepExecutor::execute(const StepSpec &step,
         return sr;
     }
 
+    const QStringList reqCaps = effectiveStepCapabilities(*spec, session.result().plan.lifecycle);
     QStringList missingCaps;
-    for (const QString &cap : spec->requiredCapabilities) {
+    for (const QString &cap : reqCaps) {
         if (!session.availableCaps.contains(cap)) {
             missingCaps.append(cap);
         }
@@ -59,7 +83,7 @@ StepResult StepExecutor::execute(const StepSpec &step,
     if (!missingCaps.isEmpty()) {
         sr.outcome = StepOutcome::Blocked;
         sr.reasonCode = QStringLiteral("CAPABILITY_MISSING");
-        sr.expected = QStringLiteral("Required capabilities present: %1").arg(spec->requiredCapabilities.join(QStringLiteral(", ")));
+        sr.expected = QStringLiteral("Required capabilities present: %1").arg(reqCaps.join(QStringLiteral(", ")));
         sr.observed = QStringLiteral("Step %1 (%2) missing capabilities: %3")
                           .arg(step.id, step.action, missingCaps.join(QStringLiteral(", ")));
         return sr;
@@ -77,6 +101,9 @@ StepExecutor StepExecutor::createDefault() {
     GuiLifecycle::registerActions(ex);
     UiActions::registerActions(ex);
     TelemetryActions::registerActions(ex);
+    DocumentActions::registerActions(ex);
+    NetworkActions::registerActions(ex);
+    StressActions::registerActions(ex);
     return ex;
 }
 

@@ -140,7 +140,7 @@ def build_deb(args: argparse.Namespace) -> Path:
         usr_bin.mkdir(parents=True, exist_ok=True)
         apps_dir.mkdir(parents=True, exist_ok=True)
 
-        entries = [(pkg, "WineVerity Fixture Primary", "")]
+        entries = [(pkg, "WineVerity Fixture Primary", args.extra_args)]
         if args.layout == "multi-entry":
             entries.append((f"{pkg}-secondary", "WineVerity Fixture Secondary", "--title 'Secondary Fixture'"))
 
@@ -228,6 +228,7 @@ def main() -> None:
         default="default",
         help="Layout variant matching A01-A03 acceptance cases",
     )
+    parser.add_argument("--extra-args", default="", help="Extra CLI args appended to launcher exec line")
     build_deb(parser.parse_args())
 
 

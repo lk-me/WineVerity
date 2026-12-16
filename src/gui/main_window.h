@@ -35,6 +35,11 @@ public:
     void setAiModeEnabled(bool enabled);
     void applyRunOutcome(const RunOutcome &outcome);
     void setDisplayFactoryForTesting(TestRunner::DisplayFactory factory);
+    void setAiTransportFactoryForTesting(RunOptions::AiTransportFactory factory);
+    void setControlProbeFactoryForTesting(RunOptions::ControlProbeFactory factory);
+    void setTakeoverCallbackForTesting(RunOptions::TakeoverCallback cb);
+    void setAiConfig(const AiConfig &cfg) { m_aiConfig = cfg; }
+    const AiConfig &aiConfig() const { return m_aiConfig; }
     void setReportBaseDirForTesting(const QString &dir);
     void triggerStartForTesting() { onStartTestClicked(); }
     void triggerCancelForTesting() { onCancelTestClicked(); }
@@ -70,6 +75,7 @@ private slots:
     void onCancelTestClicked();
     void onExportMarkdownClicked();
     void onShowHostEnvClicked();
+    void onConfigureAiClicked();
     void onLanguageComboChanged(int index);
     void onFiltersChanged();
     void onRunFinished();
@@ -97,6 +103,10 @@ private:
     std::atomic<bool> m_cancelFlag{false};
     QFutureWatcher<RunOutcome> m_runWatcher;
     TestRunner::DisplayFactory m_testDisplayFactory;
+    RunOptions::AiTransportFactory m_testAiTransportFactory;
+    RunOptions::ControlProbeFactory m_testControlProbeFactory;
+    RunOptions::TakeoverCallback m_testTakeoverCallback;
+    AiConfig m_aiConfig;
     QString m_reportBaseDirOverride;
 
     // Top bar & language switcher
@@ -123,6 +133,7 @@ private:
     QLabel *m_lblIntensity = nullptr;
     QComboBox *m_comboIntensity = nullptr;
     QCheckBox *m_chkAiEnabled = nullptr;
+    QPushButton *m_btnAiConfig = nullptr;
     QCheckBox *m_chkAutoDeleteSandbox = nullptr;
 
     QPushButton *m_btnStart = nullptr;

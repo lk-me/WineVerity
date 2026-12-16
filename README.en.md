@@ -14,7 +14,9 @@
 - **L1 User-Space Sandbox Isolation**: Uses `bubblewrap (bwrap)` with a clean memory root, selective read-only host mounts, and unprivileged `/usr/bin` read-only overlay to preserve original package entry paths while isolating writable `WINEPREFIX`, `HOME`, `XDG_*`, and a task-exclusive X11 socket. Temporary sandboxes are automatically deleted after test completion by default.
 - **Dual Display Modes & Intensities**:
   - **Headless Background** (`Xvfb -displayfd` + private random `xauth` + `openbox`) and **Foreground Visual** (nested `Xephyr` + translucent HUD overlay).
-  - **LOW intensity** runs deterministic L0 baseline + fixed profile suites completely offline (no AI API required); **HIGH intensity** enforces AI model preflight gating (M2).
+  - **LOW intensity** runs deterministic L0 baseline + fixed domain suites completely offline (Office document round-trip, Mock HTTP downloads, window resize, listening port scans, P3 visual match); **HIGH intensity** enforces live OpenAI-compatible / Ollama AI gateway preflight, Win32 control probing, Set-of-Mark (SoM) exploration, bounded stress bursts, and LOW-constrained dynamic case promotion.
+- **L1 Sandbox + CoW OverlayFS Protection**: Uses SHA-256 read-only `PreparedPackage` cache for `.deb` rootfs and unprivileged `bwrap` Copy-on-Write OverlayFS for local non-deb Wine prefixes so original user prefixes stay 100% untouched on disk.
+- **PrivacyGuard & Localhost VNC Login Takeover (M2)**: Redacts credentials, tokens, emails, phone numbers, and host home usernames before any AI request; blocks VLM calls immediately (`PRIVACY_BLOCKED`) on sensitive/password UIs; supports `127.0.0.1`-only `x11vnc` manual login takeover with ephemeral 8-char OTP passwords (never logged) and post-login window recovery.
 - **6 Functional Categories × P0–P3 Severity Tree**:
   - The Qt5 desktop workbench organizes test cases by the 6 functional categories (`CAT_LIFECYCLE`, `CAT_INTERACTION`, `CAT_NETWORK`, `CAT_RENDER`, `CAT_SERVICE`, `CAT_STRESS`) sorted `P0 → P3`, with combined filtering by severity, category, status, required flag, and search query. View filters never mutate summary denominators.
 - **Live Bilingual UI Internationalization (Zh-CN / En-US)**: Automatically detects system locale and allows instant in-place switching between **Simplified Chinese** and **English** from the toolbar without restarting, alongside standard Qt `.ts` translation catalogs and `--lang zh_CN|en_US`.
@@ -44,7 +46,7 @@ sudo apt update && sudo apt install -y \
   build-essential cmake pkg-config \
   qtbase5-dev qtbase5-dev-tools \
   libxcb1-dev libxcb-xtest0-dev libxcb-ewmh-dev libxcb-image0-dev \
-  bubblewrap xvfb xserver-xephyr openbox xauth dpkg-deb wine
+  bubblewrap xvfb xserver-xephyr openbox xauth xclip x11vnc unzip dpkg-deb wine
 # Optional: cross-compilers for standalone Win32 fixtures & PE32/PE32+ probes
 sudo apt install -y mingw-w64
 ```
@@ -92,7 +94,15 @@ cmake --build build -j"$(nproc)"
 # 3. Run isolated headless verification (Xvfb by default, auto-cleans sandbox afterwards)
 ./build/src/cli/wineverity-cli run /path/to/app.deb --json
 
-# 4. Compare two archived runs and generate an independent comparison_report.md + diff heatmaps
+# 4. Run AI-guided HIGH intensity verification (OpenAI-compatible / Ollama + Win32 probe + dynamic export)
+./build/src/cli/wineverity-cli run /path/to/app.deb \
+  --intensity high --ai \
+  --ai-endpoint http://127.0.0.1:11434/v1 \
+  --ai-model qwen2.5-vl:7b \
+  --export-dynamic-profile ./discovered_low_profile.json \
+  --login manual_takeover --json
+
+# 5. Compare two archived runs and generate an independent comparison_report.md + diff heatmaps
 ./build/src/cli/wineverity-cli compare <report_dir_a> <report_dir_b> --out ./cmp_out
 ```
 
@@ -101,17 +111,19 @@ cmake --build build -j"$(nproc)"
 ## Running Tests & Acceptance Regressions
 
 ```bash
-# 1. Validate all built-in profile contracts against v0.2 schema
+# 1. Validate all built-in and app-specific inherited profile contracts against v0.2 schema
 python3 scripts/validate_profiles.py
 
-# 2. Run all 5 backend & frontend QtTest unit suites (analyzer, plan/report, telemetry/display, parity, GUI + i18n)
+# 2. Run all 10 backend & frontend QtTest unit suites
 QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure
 
 # 3. Smoke-test PE32/PE32+ Win32 probes and fixture under isolated Xvfb + Wine
 python3 tests/verify_probe_and_fixture.py
 
-# 4. Run full M1a end-to-end acceptance suite (Section 9.2 + A01–A10)
+# 4. Run real Wine 10.0 end-to-end acceptance suites (M1a/M1c + M1b domain loop + M2 AI/probe/stress)
 python3 tests/acceptance/run_m1a_acceptance.py
+python3 tests/acceptance/run_m1b_domain_acceptance.py
+python3 tests/acceptance/run_m2_acceptance.py
 ```
 
 ---
@@ -120,10 +132,11 @@ python3 tests/acceptance/run_m1a_acceptance.py
 
 - [x] **Phase 0**: v0.2 architecture specification, profile contracts, and acceptance matrix.
 - [x] **M1a**: Core library, `wineverity-cli`, ExeHarbor analyzer, L1 `bwrap` isolation, `Xvfb`/XCB, offline fixed tests, atomic reporting & teardown (verified on Debian 13 `x86_64` across Section 9.2 + A01–A10).
-- [x] **M1b (in progress · core complete)**: Qt5 desktop workbench, 6-category/P0–P3 tree & view filters, live Zh-CN/En-US i18n, `Xephyr` visual driver, `ImageDiff` + `ParityComparator`, Deepin/Spark analysis, and 5 backend/frontend unit test suites (covering B02/B03/B05). Remaining: real WPS document round-trip (B01) and cross-arch translated run records.
-- [ ] **M2**: Runtime Win32 probe integration, AI gateway (IP-1–IP-4, IP-6), VNC manual takeover, bounded stress testing, and dynamic case promotion.
+- [x] **M1c**: Modular 9-component execution engine refactor + G1–G3, R1–R5, and T1–T9 review hardening (`ActionRegistry`, independent second-launch `BASE-02-REUSE`, menu identity checks, topological dependency ordering, cross-file archive validation, and XCB-free CLI builds).
+- [x] **M1b**: Qt5 desktop workbench, 6-category/P0–P3 tree & view filters, live Zh-CN/En-US i18n, `Xephyr` visual driver, `ImageDiff` + `ParityComparator`, all 15 domain actions (B01 document round-trip, Mock HTTP/downloads, listening ports, resize, P3 `assert_visual_match`), `LifecycleStrategy` (GUI/TRAY/SERVICE/CLI), `PreparedPackage` SHA-256 read-only cache, `extends` profile inheritance (`APP_WPS_WRITER`), and non-destructive CoW OverlayFS real-WPS verification.
+- [x] **M2**: Runtime Win32 control probe (`wv-win32-probe-{x86,x64}.exe` with shared sandbox `/tmp` wineserver socket), headless pixel-bitmap SoM annotator, `PrivacyGuard`, OpenAI-compatible/Ollama AI gateway (IP-1/IP-2/IP-3/IP-4/IP-6 + budgets/retries/cache), bounded stress testing, HIGH exploration with LOW-constrained dynamic profile export, localhost `x11vnc` manual takeover, and full CLI/GUI integration.
 - [ ] **M3**: Windows parity replay via DirectVNC, QEMU, VirtualBox, and VMware with IP-5 diff analysis.
-- [ ] **M4**: Full CLI/CI pipelines, community profile library, and multi-architecture packaging.
+- [ ] **M4**: Full CLI/CI pipelines, community profile library, and multi-architecture (LoongArch64 / ARM64) packaging.
 
 ---
 

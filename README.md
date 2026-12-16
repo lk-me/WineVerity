@@ -15,7 +15,9 @@
 - **L1 用户态隔离沙箱**：通过 `bubblewrap (bwrap)` 内存根 + 选择性系统目录绑定 + 非特权 `/usr/bin` overlay 还原原入口路径，完整隔离 Prefix、`HOME`、`XDG_*` 与单任务 X11 Socket；默认测试后自动销毁临时沙箱，宿主机零污染。
 - **双显示模式与测试强度**：
   - 后台隐藏模式（独立 `Xvfb -displayfd` + 随机 `xauth` + `openbox`）与前台可视化模式（嵌套 `Xephyr` + 透明 HUD 叠加层）。
-  - **LOW（低强度）**支持完全离线零 AI 运行固定框架与 L0 基线；**HIGH（高强度）**在预检阶段强制校验多模态 AI 能力（M2）。
+  - **LOW（低强度）**支持完全离线零 AI 运行固定框架、L0 基线与全领域动作（Office 文档回读、Mock HTTP 下载、窗口缩放、服务端口扫描、P3 视觉基准匹配）；**HIGH（高强度）**在预检阶段强制校验 OpenAI 兼容 / Ollama 多模态 AI 网关可达性，驱动 Win32 控件探针、SoM 标注探索、限时高频压测与动态用例沉淀。
+- **L1 用户态隔离与 CoW OverlayFS**：`.deb` 包采用只读 SHA-256 缓存根树（`PreparedPackage`）+ 独立可写容器目录；非 `.deb` 本地启动脚本 / 前缀目录在内核支持时自动使用非特权 `bwrap` Copy-on-Write OverlayFS 挂载，确保宿主机原始 Wine 前缀零修改且退出后自动全量销毁。
+- **隐私脱敏与人工 VNC 登录接管（M2）**：`PrivacyGuard` 在任何文本或图像发送给 AI 之前自动脱敏路径用户名、令牌、密钥与密码框，检测到登录/支付/密码控件立即阻断外发（`PRIVACY_BLOCKED`）；启用 `--login manual_takeover` 时拉起仅监听 `127.0.0.1` 的临时 `x11vnc` + 8 位一次性随机密码（绝不落盘到日志），登录后自动销毁并重新绑定主窗口。
 - **六大功能分类 × P0–P3 严重程度分层体系**：
   - Qt5 桌面工作台提供按功能分类展开、组内按 `P0 → P3` 排序的分层树表，支持严重程度、分类、状态、必测标志与搜索词联合筛选（筛选仅影响视图，绝不改写顶部统计分母）。
 - **中英文实时热切换国际化（i18n）**：自动识别系统语言，支持在 Qt5 工作台右上角一键实时切换 **简体中文 / English**（无需重启），同时提供标准 Qt `.ts` 翻译源文件与 `--lang zh_CN|en_US` 启动参数。
@@ -45,8 +47,8 @@ sudo apt update && sudo apt install -y \
   build-essential cmake pkg-config \
   qtbase5-dev qtbase5-dev-tools \
   libxcb1-dev libxcb-xtest0-dev libxcb-ewmh-dev libxcb-image0-dev \
-  bubblewrap xvfb xserver-xephyr openbox xauth dpkg-deb wine
-# 可选：用于构建独立 Win32 回归样本与双架构 Win32 探针
+  bubblewrap xvfb xserver-xephyr openbox xauth xclip x11vnc unzip dpkg-deb wine
+# 可选：用于构建独立 Win32 回归样本与双架构 Win32 控件探针
 sudo apt install -y mingw-w64
 ```
 
@@ -93,7 +95,15 @@ cmake --build build -j"$(nproc)"
 # 3. 后台隔离运行离线基础验证（默认使用 Xvfb，测试结束后自动清理临时沙箱）
 ./build/src/cli/wineverity-cli run /path/to/app.deb --json
 
-# 4. 对比两次运行记录并生成独立 comparison_report.md 与三联差异热力图
+# 4. 启用 AI HIGH 高强度模式（OpenAI 兼容 / Ollama 网关 + Win32 探针 + 动态用例导出）
+./build/src/cli/wineverity-cli run /path/to/app.deb \
+  --intensity high --ai \
+  --ai-endpoint http://127.0.0.1:11434/v1 \
+  --ai-model qwen2.5-vl:7b \
+  --export-dynamic-profile ./discovered_low_profile.json \
+  --login manual_takeover --json
+
+# 5. 对比两次运行记录并生成独立 comparison_report.md 与三联差异热力图
 ./build/src/cli/wineverity-cli compare <report_dir_a> <report_dir_b> --out ./cmp_out
 ```
 
@@ -102,17 +112,19 @@ cmake --build build -j"$(nproc)"
 ## 运行单元测试与端到端回归
 
 ```bash
-# 1. 校验全部内置固定框架契约（v0.2 Schema）
+# 1. 校验全部内置固定框架与应用级继承模板契约（v0.2 Schema）
 python3 scripts/validate_profiles.py
 
-# 2. 运行全部 5 套前后端 QtTest 单元测试（解析器 / 计划与报告 / 遥测与显示 / 跨记录对比 / Qt5 GUI 与国际化）
+# 2. 运行全部 10 套前后端 QtTest 单元测试（解析 / 计划与报告 / 遥测 / 对比 / M1c G1–T9 / M1b 领域动作 / M2 探针与 AI 接管 / Qt5 GUI 与国际化）
 QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure
 
 # 3. 运行 PE32/PE32+ Win32 探针与样本真机冒烟验证
 python3 tests/verify_probe_and_fixture.py
 
-# 4. 运行 M1a 端到端验收回归（第 9.2 节 + A01–A10，需使用 build/m1a 或对应构建产物）
+# 4. 运行真实 Wine 10.0 端到端验收回归（M1a/M1c + M1b 领域闭环 + M2 高强度 AI 与控件探针）
 python3 tests/acceptance/run_m1a_acceptance.py
+python3 tests/acceptance/run_m1b_domain_acceptance.py
+python3 tests/acceptance/run_m2_acceptance.py
 ```
 
 ---
@@ -121,10 +133,11 @@ python3 tests/acceptance/run_m1a_acceptance.py
 
 - [x] **Phase 0** 完成 v0.2 架构开发文档、契约规范与[分级验收清单](docs/ARCHITECTURE.md#acceptance)。
 - [x] **M1a** 实现核心库、`wineverity-cli`、ExeHarbor 布局解析、L1 `bwrap` 隔离、`Xvfb`/XCB、非 AI 固定测试、报告与清理（Debian 13 `x86_64` 已通过 9.2 与 A01–A10 全量验收）。
-- [x] **M1b（进行中 · 核心已完成）** 已实现 Qt5 桌面工作台、六大分类/P0–P3 树表筛选、中英文热切换国际化、`Xephyr` 前台可视化驱动、`ImageDiff`/`ParityComparator` 双记录对比、Deepin/Spark 解析及 5 套前后端单元测试（B02/B03/B05）；待补齐 WPS 实包文档回读（B01）与跨架构实机转译记录。
-- [ ] **M2** 接入 Win32 探针运行时集成、AI 网关（IP-1–IP-4 / IP-6）、VNC 人工接管、限时高频压测与动态用例沉淀。
+- [x] **M1c** 执行引擎 9 模块拆分与 G1–G3、R1–R5、T1–T9 三轮复核闭环（含 `ActionRegistry`、二次启动独立闭环、菜单身份校验、阶段内拓扑排序、归档跨文件一致性与无 XCB 构建）。
+- [x] **M1b** 完成 Qt5 桌面工作台、六大分类/P0–P3 树表筛选、中英文热切换国际化、`Xephyr` 前台可视化、`ImageDiff`/`ParityComparator`、全部 15 项领域动作（B01 文档读写回读、Mock HTTP/下载、服务端口、缩放、P3 `assert_visual_match`）、`LifecycleStrategy`（GUI/TRAY/SERVICE/CLI）、`PreparedPackage` 只读缓存、`extends` 继承（`APP_WPS_WRITER`）与 CoW OverlayFS 实包非破坏隔离验证。
+- [x] **M2** 完成 Win32 控件探针运行时集成（`wv-win32-probe-{x86,x64}.exe` + 沙箱共享 `/tmp` wineserver socket）、纯像素无字体依赖 SoM 标注、`PrivacyGuard`、OpenAI 兼容/Ollama AI 网关（IP-1/IP-2/IP-3/IP-4/IP-6 + 预算/重试/缓存）、限时高频压测、HIGH 探索与 `LOW` 约束动态用例沉淀、本地 `127.0.0.1` `x11vnc` 人工登录接管及 CLI/GUI 完整接线。
 - [ ] **M3** 实现 DirectVNC、QEMU、VirtualBox、VMware 的 Windows 复测与双平台差异报告（IP-5）。
-- [ ] **M4** 完善 CI 自动化、六类应用实包模板与多架构打包发布。
+- [ ] **M4** 完善 CI 自动化、六类应用实包模板与跨架构（LoongArch64 / ARM64）打包发布。
 
 ---
 

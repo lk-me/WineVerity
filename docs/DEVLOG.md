@@ -158,3 +158,41 @@
   - 真实 Wine 端到端验收（重编 `build/fixtures` + `build/m1a` + `python3 -B tests/acceptance/run_m1a_acceptance.py`）：**7/7 单元测试 + 9.2 + A01–A10 + R1–R5 + T1–T8 全部通过**（含实机 Wine 下二次启动退出 42 判 `FAIL`、阈值变更对比排除回归、`--format-menu` 判 `WRONG_MENU_OPENED`、`--grow-after-ms 1200` 产出 `912x676` `s3_custom` 截图、逆序依赖 `9/9 PASS`、混用归档判 `ARCHIVE_CROSS_FILE_MISMATCH`、默认计划遥测产出 `memory_trend=stable` 与 16s CPU 窗口）。
   - 部署与无 XCB 验证：`-DWINEVERITY_BUILD_GUI=OFF -DWINEVERITY_ENABLE_XCB=OFF -DBUILD_TESTING=OFF` 零警告编过、`readelf -d` 无直接 `xcb` 依赖、`--version`/`probe-host`/`analyze`/`compare` 全通；`cmake --install` 正确安装全部 8 份 `share/wineverity/profiles/*.json`，隔离目录运行验证通过。
   - 未实机验证项：真实桌面前台 `Xephyr` 交互、WPS 等大型商业安装包、LoongArch64/ARM64 宿主机及 Windows 原生后端仍待后续阶段验证。
+
+---
+
+### M1b 真实应用闭环（领域动作、多生命周期、只读解包缓存、模板继承与 CoW OverlayFS）
+- **核心能力实现**：
+  - **15 项领域动作 + P3 视觉基准断言**：在 `profiles/action_registry.json`（38 项契约动作，37 项已实现，仅 M3 `vm_restore_snapshot` 预留 `implemented: false`）与 `ActionRegistry`/`validate_profiles.py` 中补齐 `double`/`int_array` 参数校验，新增并注册：
+    - `src/core/engine/document_actions.{h,cpp}`：`save_document_to_task_dir`、`close_and_reopen_document`、`assert_document_contains_token`（OOXML `.docx`/`.xlsx`/`.pptx`、ODF、RTF、UTF-16/UTF-8 解码与可选 UI 剪贴板回读）、`export_secondary_format`、`assert_file_nonempty`（校验 `%PDF-` / ZIP 魔数与路径穿越拦截）；
+    - `src/core/engine/mock_http_server.{h,cpp}` & `src/core/engine/network_actions.{h,cpp}`：独立线程 POSIX `127.0.0.1:0` Mock HTTP/1.1 服务、`start_mock_http_server`、`assert_mock_http_hit`、`trigger_mock_download`、`assert_download_sha256`、`scan_task_listening_ports`（`::readlink` `/proc/<pid>/fd` + `readAll()` `/proc/net/{tcp,tcp6,unix}`）；
+    - `src/core/engine/ui_actions.{h,cpp}` & `XvfbDisplayDriver`：`click`、`assert_visible`、`assert_visual_match`（G5/B05 SSIM/diffRatio/pHash 与 `_diff.png` 三联热力图，`REFERENCE_IMAGE_MISSING` 缺失保护）、`type_text`、`type_unique_token`（`xclip` 剪贴板 UTF-8 粘贴 + `waitForBytesWritten` 同步）、`resize_window`（窗口坐标边界钳制 + 越界 `captureRegion` 回退，修复 X11 `BadMatch`）；
+  - **多生命周期策略与多窗过渡**：新增 `src/core/engine/lifecycle_strategy.{h,cpp}` 统一分发 `GUI`/`TRAY`/`SERVICE`/`CLI` 就绪、响应与退出策略；`GuiLifecycle::ensureLiveMainWindow()` 支持商业应用闪屏/欢迎壳关闭后重绑定真实主窗（记录 `WINDOW_REBOUND`，不掩盖现有窗口 ANR）。
+  - **只读解包缓存与 CoW OverlayFS**：新增 `src/core/sandbox/prepared_package.{h,cpp}` 实现按 SHA-256 复用的只读 `.deb` 根树缓存；`L1Sandbox` 对非 `.deb` 本地启动脚本/目录在内核支持时自动使用 `bwrap` 非特权 Copy-on-Write OverlayFS 挂载（保护宿主机原始 Wine 前缀零写入），并在清理阶段递归恢复 OverlayFS `0000` `work/` 目录权限以确保 `CleanupStatus::Ok` 零残留；支持显式 `WINE`/`WINE_BUILD` 路径只读挂载。
+  - **应用级 Profile 继承（`extends`）**：`PlanCompiler` 与 `scripts/validate_profiles.py` 递归加载 `profiles/apps/**/*.json`，新增 [profiles/apps/wps/writer.json](../profiles/apps/wps/writer.json)（`APP_WPS_WRITER` 继承 `PROFILE_OFFICE` 并给予 `+15` 特异度加分）。
+- **验证结果**：
+  - `tests/unit/test_m1b_domain_actions.cpp`：10/10 全部通过。
+  - 真实 Wine 10.0 验收 `tests/acceptance/run_m1b_domain_acceptance.py`：**5/5 全部通过**（Office B01 中文 UTF-8 `.docx` 回读 + PDF 导出、反造假 `--corrupt-save` `DOCUMENT_TOKEN_MISMATCH` 与 B04 `--corrupt-pdf` P2 故障隔离、Browser Mock HTTP + 8192B 下载 SHA-256、Media XCB `960x600 -> 1280x800` 缩放、Service Winsock2 监听端口 `/proc` 检出）。
+  - 真实商业软件 **WPS Office 12.1.0.30321** 非破坏隔离验证（原 4.0 GB 前缀 `prefix-wps-x86` 经 CoW OverlayFS 保护，前后 `stat` `mtime_ns`/`size` 100% 一致）：
+    - `wineverity-cli analyze` 完整解析实包 `wps.exe` PE32 资源与导入表（`Zhuhai Kingsoft Office Software Co.,Ltd` / `WPS Office 12,1,0,30321` / `i386` / `gui`）；OOXML 文本抽取正确读取实包生成的 `test-edit.docx`、`et-edit.xlsx`、`wpp-edit.pptx` 中文内容；
+    - 系统 Wine 10.0 下 L1 隔离实跑：`BASE-01`~`BASE-04` 通过（7.77s 拉起 `900x480` 窗、6 个业务进程、Peak RSS `2356.8 MiB`），随后如实检出 Wine 10.0 下 WPS 窗口无响应（`BASE-05 FAIL WINDOW_UNRESPONSIVE_ANR`）且 `CLEANUP: OK` 零残留；本地 Wine 11.16 源码构建目录因隔离内引用外部源树返回 `exit=139`，引擎如实判 `BASE-02 FAIL PROCESS_EXITED_BEFORE_READY` 且 `CLEANUP: OK`。
+
+---
+
+### M2：Win32 控件探针、隐私脱敏、AI 网关、限时压测、HIGH 探索与 VNC 人工接管
+- **核心模块实现**：
+  - **Win32 控件树探针与无字体 SoM 标注**：新增 `src/probes/win32_probe/wv_win32_probe.c`（由 `build_fixtures.sh` 交叉编译为 `wv-win32-probe-{x86,x64}.exe`，检测到 `ES_PASSWORD` 先行屏蔽绝不调用 `GetWindowTextW` 读取密码）与 `src/core/probe/control_probe.{h,cpp}`（自动暂存至 `taskFilesDir` 并在 `L1Sandbox` 共享任务级 `/tmp` 绑定下直连运行中 `wineserver` socket，叠加 C++ 二次敏感/破坏性分类）；新增 `src/core/probe/som_annotator.{h,cpp}`，采用纯像素 5×7 位图绘制 `[REDACTED]` 与 `[1]..[N]` 编号徽章，零 `QFont`/`QGuiApplication` 依赖，确保无头 `QCoreApplication` CLI 安全运行。
+  - **隐私红线与 AI 网关（IP-1 / IP-2 / IP-3 / IP-4 / IP-6）**：新增 `src/core/ai/privacy_guard.{h,cpp}`（自动脱敏密码、Bearer/API Key、邮箱、手机号、宿主机 `/home/<user>` 与 `C:\users\<user>` 路径及敏感 JSON 键，登录/密码/支付界面直接阻断外发 `PRIVACY_BLOCKED`）；新增 `src/core/ai/ai_gateway.{h,cpp}`（`Qt5::Network` 实现 OpenAI 兼容 / Ollama `HttpAiTransport`，支持健康预检、调用预算、<=2 次 Schema 重试、作用域缓存与失败只读诊断）。
+  - **限时高频压测与动态探索沉淀**：新增 `src/core/engine/stress_actions.{h,cpp}`（`stress_hotkey_burst` 与 `stress_approved_controls`，严禁在 `LOW` 模式运行，遵守 `stress_profile` 与失焦/敏感窗即停冷却）；新增 `src/core/engine/high_explorer.{h,cpp}`（Stage 3b 生成独立计数的 `TC-AI-EXP-*` 动态用例、调用 IP-4 视觉复核、自动落盘强制 `LOW` 约束的 `replay_bundle/dynamic_cases.json` 与 `--export-dynamic-profile` 导出）。
+  - **本地 VNC 人工登录接管**：新增 `src/core/engine/vnc_takeover.{h,cpp}`，仅监听 `127.0.0.1` 的临时 `x11vnc` + 预置 `0600` 8 位一次性随机密码（绝不写入日志，结束后销毁），支持暂停/恢复、失效窗口句柄清理与登录后主窗重验证。
+  - **CLI / GUI / 报告全链路接线**：扩展 `src/cli/main.cpp`（`--ai-*`、`--login`、`--vnc-timeout-ms`、`--export-dynamic-profile`）、`src/gui/main_window.{h,cpp}`（中英文 AI 配置对话框 + `QueuedConnection` 非死锁 VNC 接管弹窗）、`src/core/report/report_writer.cpp`（Markdown 第 7/8 节：AI 探索与视觉复核摘要、IP-6 故障诊断）、以及根 `CMakeLists.txt` 可选安装 `share/wineverity/probes/wv-win32-probe-{x86,x64}.exe`。
+- **全量验证结果（Debian 13 trixie `x86_64` · GCC 14.2.0 · Qt 5.15.15 · Wine 10.0 · bwrap 0.11.0）**：
+  - 模板契约校验：`python3 -B scripts/validate_profiles.py` 通过（8 文件、30 用例、38 动作）。
+  - Debug 全量前后端单元测试（`build/m1c` + GUI + XCB）：**10/10 CTest 全部通过**（含新增 `test_m1b_domain_actions` [10/10]、`test_m2_probe_ai_takeover` [9/9]、`test_gui_workbench` 新增 M2 AI 配置与 HIGH 启动测试，耗时 154.7s）。
+  - 4 套真实 Wine 10.0 端到端回归全部连续通过且零 `/tmp/wv-sandbox-*` 残留：
+    1. `tests/verify_probe_and_fixture.py`：PASS；
+    2. `tests/acceptance/run_m1a_acceptance.py`（9/9 CTest + 9.2 + A01–A10 + R1–R5 + T1–T8）：ALL PASSED；
+    3. `tests/acceptance/run_m1b_domain_acceptance.py`（B01/B04/Browser/Media/Service）：ALL 5/5 PASSED；
+    4. `tests/acceptance/run_m2_acceptance.py`（HIGH 不可达阻断、真实 Win32 探针 3 控 1 批 + `stress_approved_controls` + IP-1/IP-2/IP-4 + `LOW` 导出、`--login-dialog` `PRIVACY_BLOCKED` 0 次 VLM 外发、Office HIGH `stress_hotkey_burst`）：ALL 4/4 PASSED。
+  - 无 XCB 裁剪与部署验证：`-DWINEVERITY_BUILD_GUI=OFF -DWINEVERITY_ENABLE_XCB=OFF -DBUILD_TESTING=OFF` 零警告编过、`readelf -d` 无直接 `xcb` 依赖、`cmake --install` 完整安装全部 8 份模板（含 `apps/wps/writer.json`）及双架构 Win32 探针。
+  - 待后续阶段验证项：M3 Windows 原生/VM 复测后端（DirectVNC/QEMU/VirtualBox/VMware 与 IP-5）、真机前台 `Xephyr` 桌面交互、以及 LoongArch64/ARM64 跨架构实机转译验证。

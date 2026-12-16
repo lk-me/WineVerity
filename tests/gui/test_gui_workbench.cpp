@@ -24,6 +24,7 @@ private slots:
     void testBatch4_GenerationFilterRejectsStaleCallbacks();
     void testBatch4_CloseEventCancelsAndWaitsForBackgroundRun();
     void testT2_FirstImportEnablesStartButtonAndRealClickStartsRun();
+    void testM2_AiConfigAndHighModeStartInWorkbench();
 };
 
 void TestGuiWorkbench::testBilingualHotSwitching() {
@@ -437,6 +438,63 @@ void TestGuiWorkbench::testT2_FirstImportEnablesStartButtonAndRealClickStartsRun
     win.close();
     QVERIFY(!win.isRunningTask());
     QVERIFY(stoppedFlag.load());
+}
+
+class GuiMockOfflineAiTransport : public wv::IAiTransport {
+public:
+    bool checkHealth(const wv::AiConfig &, QString *detailOut, const std::atomic<bool> *) override {
+        if (detailOut) *detailOut = QStringLiteral("GUI mock offline AI");
+        return false;
+    }
+    wv::AiRawResponse chatCompletion(const wv::AiConfig &, const QString &, const QString &,
+                                     const QString &, const QByteArray &, const std::atomic<bool> *) override {
+        wv::AiRawResponse r;
+        r.errorCode = QStringLiteral("AI_UNAVAILABLE");
+        r.errorDetail = QStringLiteral("GUI mock offline AI");
+        return r;
+    }
+};
+
+void TestGuiWorkbench::testM2_AiConfigAndHighModeStartInWorkbench() {
+    const QString sourceDir = QStringLiteral(WV_SOURCE_DIR);
+    const QString buildDir = QStringLiteral(WV_BUILD_DIR);
+    const QString profilesDir = sourceDir + QStringLiteral("/profiles");
+    const QString debPath = buildDir + QStringLiteral("/gui-debs/wv-fixture-gui_default_1.0.0_amd64.deb");
+    QVERIFY2(QFileInfo(debPath).isFile(), qPrintable(debPath));
+
+    QTemporaryDir td;
+    QVERIFY(td.isValid());
+    wv::MainWindow win(profilesDir);
+    win.setReportBaseDirForTesting(td.filePath(QStringLiteral("reports_m2_gui")));
+
+    wv::AiConfig cfg;
+    cfg.endpoint = QStringLiteral("http://127.0.0.1:11434/v1");
+    cfg.model = QStringLiteral("qwen2.5:7b");
+    cfg.maxVisionCalls = 25;
+    cfg.maxExploreDepth = 3;
+    win.setAiConfig(cfg);
+    QCOMPARE(win.aiConfig().model, QStringLiteral("qwen2.5:7b"));
+    QCOMPARE(win.aiConfig().maxVisionCalls, 25);
+
+    win.setAiTransportFactoryForTesting([]() { return std::make_shared<GuiMockOfflineAiTransport>(); });
+    QString err;
+    QVERIFY2(win.analyzeInputPath(debPath, &err), qPrintable(err));
+    win.setSelectedIntensity(wv::Intensity::High);
+    win.setAiModeEnabled(true);
+    QVERIFY(win.startButton()->isEnabled());
+
+    // Start HIGH run with offline AI -> must block cleanly at preflight (AI_UNAVAILABLE) and render report
+    QTest::mouseClick(win.startButton(), Qt::LeftButton);
+    QElapsedTimer wt;
+    wt.start();
+    while (win.isRunningTask() && wt.elapsed() < 15000) {
+        QCoreApplication::processEvents();
+        QThread::msleep(20);
+    }
+    QVERIFY(!win.isRunningTask());
+    QVERIFY(win.summaryBannerText().contains(QStringLiteral("INCOMPLETE"))
+            || win.summaryBannerText().contains(QStringLiteral("不完整")));
+    QVERIFY(win.reportViewText().contains(QStringLiteral("HIGH")));
 }
 
 QTEST_MAIN(TestGuiWorkbench)

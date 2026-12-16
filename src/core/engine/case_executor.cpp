@@ -173,8 +173,18 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
             recorder.recordCaseResult(buildBaseCaseResult(spec, cst, sr.reasonCode, sr.observed, 0, 0, 0));
             return cst;
         }
+        QStringList reqCaps = as->requiredCapabilities;
+        const LifecycleType lc = session.result().plan.lifecycle;
+        const bool isLifecycleAction = (as->name == QLatin1String("wait_business_ready")
+                                        || as->name == QLatin1String("assert_window_ready")
+                                        || as->name == QLatin1String("request_graceful_exit"));
+        if (isLifecycleAction && (lc == LifecycleType::Service || lc == LifecycleType::Cli)) {
+            reqCaps = QStringList{QStringLiteral("process_monitor")};
+        } else if (lc == LifecycleType::Tray && as->name == QLatin1String("request_graceful_exit")) {
+            reqCaps = QStringList{QStringLiteral("process_monitor")};
+        }
         QStringList stepMissing;
-        for (const QString &cap : as->requiredCapabilities) {
+        for (const QString &cap : reqCaps) {
             if (!session.availableCaps.contains(cap)) stepMissing.append(cap);
         }
         if (!stepMissing.isEmpty()) {
@@ -200,6 +210,7 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
     StepExecutionContext ctx;
     ctx.caseId = spec.caseId;
     ctx.requiredCase = spec.required;
+    ctx.currentCase = &spec;
 
     int assertionsPassed = 0;
     int assertionsFailed = 0;

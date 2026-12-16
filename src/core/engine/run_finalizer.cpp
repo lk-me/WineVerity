@@ -4,6 +4,7 @@
 #include "report/result_aggregator.h"
 
 #include <QDateTime>
+#include <QFile>
 
 namespace wv {
 
@@ -58,8 +59,27 @@ RunOutcome RunFinalizer::finish(bool attemptPublish) {
         return outcome;
     }
 
-    // 5. Compute summary and publish at most once
+    // 5. Compute summary, run optional IP-6 read-only fault diagnosis on FAIL, and publish at most once
     res.summary = ResultAggregator::aggregate(res);
+
+    if (res.summary.verdict == Verdict::Fail
+        && m_session.options().aiEnabled
+        && m_session.aiGateway()
+        && !m_session.isCancelled()) {
+        QString wineLogExcerpt;
+        QFile lf(outcome.reportDir + QStringLiteral("/assets/wine_error_excerpt.log"));
+        if (lf.open(QIODevice::ReadOnly)) {
+            wineLogExcerpt = QString::fromUtf8(lf.read(8192));
+        }
+        const AiDiagnosticReport diag = m_session.aiGateway()->diagnoseFailures(
+            res.toJson(), wineLogExcerpt, m_session.options().cancelFlag);
+        res.aiDiagnostics = diag.toJson();
+        if (m_session.reportTreeReady) {
+            m_recorder.recordEvent(QStringLiteral("ai_diagnose"), {}, {},
+                                   diag.ok ? QStringLiteral("PASS") : QStringLiteral("SKIP"),
+                                   diag.reasonCode, diag.summary);
+        }
+    }
 
     if (attemptPublish && m_session.reportTreeReady) {
         m_publishAttempts += 1;

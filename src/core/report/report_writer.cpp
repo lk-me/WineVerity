@@ -349,6 +349,58 @@ QString ReportWriter::renderMarkdown(const RunResult &run) {
     }
     md += QLatin1Char('\n');
 
+    if (!run.aiExploration.isEmpty()) {
+        md += QStringLiteral("## 7. AI 高强度探索与动态沉淀摘要（M2）\n");
+        md += QStringLiteral("- 探索深度：%1 / %2 · 发现控件：%3（安全获准 %4） · 执行步骤：%5（拒绝/跳过 %6） · 视觉调用：%7\n")
+                  .arg(run.aiExploration.value(QLatin1String("depth_reached")).toInt())
+                  .arg(run.aiExploration.value(QLatin1String("max_depth")).toInt())
+                  .arg(run.aiExploration.value(QLatin1String("controls_discovered")).toInt())
+                  .arg(run.aiExploration.value(QLatin1String("controls_approved")).toInt())
+                  .arg(run.aiExploration.value(QLatin1String("steps_executed")).toInt())
+                  .arg(run.aiExploration.value(QLatin1String("steps_skipped_or_rejected")).toInt())
+                  .arg(run.aiExploration.value(QLatin1String("vision_calls_used")).toInt());
+        if (run.aiExploration.value(QLatin1String("stopped_early")).toBool()) {
+            md += QStringLiteral("- 提前停止原因：`%1`\n")
+                      .arg(run.aiExploration.value(QLatin1String("stopped_reason")).toString());
+        }
+        const QString exported = run.aiExploration.value(QLatin1String("exported_profile_path")).toString();
+        if (!exported.isEmpty()) {
+            md += QStringLiteral("- 沉淀用例模板（LOW 约束回放）：`%1`\n").arg(exported);
+        }
+        const QJsonArray vf = run.aiExploration.value(QLatin1String("visual_findings")).toArray();
+        if (!vf.isEmpty()) {
+            md += QStringLiteral("- IP-4 视觉疑点提示（仅供参考，不改写确定性断言）：\n");
+            for (const QJsonValue &v : vf) {
+                const QJsonObject fo = v.toObject();
+                md += QStringLiteral("  - `[%1/%2]` %3\n")
+                          .arg(fo.value(QLatin1String("kind")).toString(),
+                               fo.value(QLatin1String("confidence")).toString(),
+                               fo.value(QLatin1String("description")).toString());
+            }
+        }
+        md += QLatin1Char('\n');
+    }
+
+    if (!run.aiDiagnostics.isEmpty() && run.aiDiagnostics.value(QLatin1String("ok")).toBool()) {
+        md += QStringLiteral("## 8. AI 故障分析建议（IP-6，只读参考）\n");
+        md += QStringLiteral("- **诊断概述**：%1\n").arg(run.aiDiagnostics.value(QLatin1String("summary")).toString());
+        const QJsonArray causes = run.aiDiagnostics.value(QLatin1String("probable_causes")).toArray();
+        if (!causes.isEmpty()) {
+            md += QStringLiteral("- **可能根因**：\n");
+            for (const QJsonValue &c : causes) {
+                md += QStringLiteral("  - %1\n").arg(c.toString());
+            }
+        }
+        const QJsonArray steps = run.aiDiagnostics.value(QLatin1String("troubleshooting_steps")).toArray();
+        if (!steps.isEmpty()) {
+            md += QStringLiteral("- **排查建议**：\n");
+            for (const QJsonValue &s : steps) {
+                md += QStringLiteral("  - %1\n").arg(s.toString());
+            }
+        }
+        md += QLatin1Char('\n');
+    }
+
     return md;
 }
 

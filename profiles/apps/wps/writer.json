@@ -1,0 +1,41 @@
+{
+  "schema_version": "0.2",
+  "profile_id": "APP_WPS_WRITER",
+  "extends": "PROFILE_OFFICE",
+  "display_name": "WPS 文字（Writer）专属模板",
+  "description": "继承 PROFILE_OFFICE 并针对 WPS 文字入口（wps.exe / ksolaunch.exe）细化 B01 文档读写回读与导出策略",
+  "default_lifecycle": "GUI",
+  "login_gate_hint": "OPTIONAL",
+  "match_rules": {
+    "desktop_categories": ["Office", "WordProcessor"],
+    "exe_keywords": ["wps", "ksolaunch"],
+    "pe_imports_any": ["comdlg32.dll", "winspool.drv"],
+    "min_score": 45
+  },
+  "thresholds": {
+    "ready_timeout_ms": 45000,
+    "cross_arch_ready_timeout_ms": 90000
+  },
+  "cases": [
+    {
+      "case_id": "TC-OFF-001",
+      "name": "WPS 文字新建文档、输入唯一中文文本、另存任务目录并重开回读校验（B01）",
+      "category_id": "CAT_INTERACTION",
+      "severity": "P0",
+      "required": true,
+      "intensity": "LOW",
+      "source": "FIXED",
+      "depends_on": ["BASE-02"],
+      "platforms": ["WINE", "WINDOWS"],
+      "requires": ["window_match", "keyboard", "task_filesystem"],
+      "preconditions": ["APP_BUSINESS_READY", "OFFLINE_OR_LOGGED_IN"],
+      "steps": [
+        { "id": "s1", "action": "hotkey", "keys": ["Ctrl", "N"], "timeout_ms": 8000 },
+        { "id": "s2", "action": "type_unique_token", "prefix": "WineVerityWPS中文-", "bind": "doc_token", "timeout_ms": 8000 },
+        { "id": "s3", "action": "save_document_to_task_dir", "filename": "wv_wps_roundtrip.docx", "use_save_dialog": true, "timeout_ms": 20000 },
+        { "id": "s4", "action": "close_and_reopen_document", "filename": "wv_wps_roundtrip.docx", "reopen_mode": "hotkey", "timeout_ms": 20000 },
+        { "id": "s5", "action": "assert_document_contains_token", "token_ref": "doc_token", "filename": "wv_wps_roundtrip.docx", "timeout_ms": 15000 }
+      ]
+    }
+  ]
+}

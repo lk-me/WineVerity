@@ -39,7 +39,7 @@ void TestPlanAndReport::testCompileProfilesAndHighWithoutAiGate() {
         QCOMPARE(reasonCode, QStringLiteral("AI_MODEL_REQUIRED_FOR_HIGH"));
     }
 
-    // LOW without AI succeeds and excludes HIGH stress cases
+    // LOW without AI succeeds, matches app-specific APP_WPS_WRITER inheriting PROFILE_OFFICE, and excludes HIGH stress cases
     {
         wv::TestPlan plan;
         QList<wv::ValidationError> errs;
@@ -48,12 +48,35 @@ void TestPlanAndReport::testCompileProfilesAndHighWithoutAiGate() {
             entry, profilesDir, QString(), wv::Intensity::Low, false, QStringLiteral("skip"),
             &plan, &errs, &reasonCode, &msg);
         QVERIFY2(ok, qPrintable(msg));
-        QCOMPARE(plan.appProfile, QStringLiteral("PROFILE_OFFICE"));
-        QVERIFY(plan.cases.size() >= 10); // 6 L0 + 4 LOW office cases
+        QCOMPARE(plan.appProfile, QStringLiteral("APP_WPS_WRITER"));
+        QVERIFY(plan.cases.size() >= 10); // 6 L0 + 4 LOW office cases (TC-OFF-001 overridden by WPS Writer)
+        bool foundWpsOverride = false;
         for (const auto &c : plan.cases) {
             QVERIFY(c.intensity == wv::Intensity::Low);
             QVERIFY(!c.hasStressProfile);
+            if (c.caseId == QLatin1String("TC-OFF-001") && c.name.contains(QLatin1String("WPS"))) {
+                foundWpsOverride = true;
+            }
         }
+        QVERIFY(foundWpsOverride);
+    }
+
+    // Generic Office application without dedicated child profile resolves to PROFILE_OFFICE
+    {
+        wv::CandidateEntry genericOffice;
+        genericOffice.entryId = QStringLiteral("ms-word");
+        genericOffice.displayName = QStringLiteral("Microsoft Word");
+        genericOffice.categories = QStringList{QStringLiteral("Office")};
+        genericOffice.winEntryPath = QStringLiteral("C:\\Program Files\\Microsoft Office\\WINWORD.EXE");
+        wv::TestPlan plan;
+        QList<wv::ValidationError> errs;
+        QString reasonCode, msg;
+        const bool ok = wv::PlanCompiler::compile(
+            genericOffice, profilesDir, QString(), wv::Intensity::Low, false, QStringLiteral("skip"),
+            &plan, &errs, &reasonCode, &msg);
+        QVERIFY2(ok, qPrintable(msg));
+        QCOMPARE(plan.appProfile, QStringLiteral("PROFILE_OFFICE"));
+        QVERIFY(plan.cases.size() >= 10); // 6 L0 + 4 LOW office cases
     }
 }
 

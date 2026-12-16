@@ -1,12 +1,16 @@
 #pragma once
 
+#include "ai/ai_gateway.h"
 #include "display/display_driver.h"
+#include "engine/mock_http_server.h"
 #include "engine/test_runner.h"
 #include "monitor/telemetry_monitor.h"
 #include "plan/action_registry.h"
+#include "probe/control_probe.h"
 #include "sandbox/l1_sandbox.h"
 
 #include <QElapsedTimer>
+#include <QHash>
 #include <QJsonObject>
 #include <QProcess>
 #include <QSet>
@@ -58,9 +62,18 @@ public:
     ActionRegistry &actionRegistry() { return m_actionRegistry; }
     const ActionRegistry &actionRegistry() const { return m_actionRegistry; }
 
+    MockHttpServer *ensureMockHttpServer(QString *errorOut = nullptr);
+    MockHttpServer *mockHttpServer() const { return m_mockHttp.get(); }
+    IControlProbe *controlProbe() const { return m_controlProbe.get(); }
+    AiGateway *aiGateway() const { return m_aiGateway.get(); }
+    void setAiGateway(std::unique_ptr<AiGateway> gw) { m_aiGateway = std::move(gw); }
+    QString taskDocsDir() const;
+    QString expandVariables(const QString &input) const;
+
     CandidateEntry selectedEntry;
     bool hasSelectedEntry = false;
     QString profilesDir;
+    QString preparedRootfsDir;
     QString targetPlatform = QStringLiteral("WINE");
 
     LaunchCommand launchCmd;
@@ -76,9 +89,18 @@ public:
     bool sawOnlyBlankWindow = false;
     bool loginGateDetected = false;
     QString loginDialogTitle;
+    bool inSensitiveTakeover = false;
+
+    // Non-GUI lifecycle tracking (TRAY / SERVICE / CLI)
+    bool trayOrServiceResidentReady = false;
+    bool cliFinished = false;
+    int cliExitCode = -1;
+    QString cliStdoutPath;
+    QString cliStderrPath;
 
     QSet<QString> availableCaps;
     QSet<QString> satisfiedPreconditions;
+    QHash<QString, QString> runtimeVars;
     QJsonObject effectiveConfig;
 
     bool reportTreeReady = false;
@@ -101,6 +123,9 @@ private:
     L1Sandbox m_sandbox;
     TelemetryMonitor m_telemetry;
     std::unique_ptr<IDisplayDriver> m_display;
+    std::unique_ptr<MockHttpServer> m_mockHttp;
+    std::unique_ptr<IControlProbe> m_controlProbe;
+    std::unique_ptr<AiGateway> m_aiGateway;
     QProcess m_appProc;
     QProcess m_secondProc;
 };

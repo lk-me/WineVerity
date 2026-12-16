@@ -37,6 +37,13 @@ install(DIRECTORY ${CMAKE_SOURCE_DIR}/profiles/
         DESTINATION ${CMAKE_INSTALL_DATADIR}/wineverity/profiles
         FILES_MATCHING PATTERN "*.json")
 
+# Optionally install cross-compiled Win32/MSAA probe executables if present (M2)
+install(FILES
+        ${CMAKE_SOURCE_DIR}/build/fixtures/wv-win32-probe-x86.exe
+        ${CMAKE_SOURCE_DIR}/build/fixtures/wv-win32-probe-x64.exe
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/wineverity/probes
+        OPTIONAL)
+
 if(BUILD_TESTING)
     find_package(Qt5 5.11 REQUIRED COMPONENTS Test)
     add_subdirectory(tests/unit)

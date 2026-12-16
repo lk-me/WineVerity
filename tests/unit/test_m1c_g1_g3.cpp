@@ -506,12 +506,12 @@ void TestM1cG1G3::testG1_ActionRegistryRejectsInvalidContractsAndSupportsUnimple
         QList<wv::ValidationError> errs;
         const bool ok = wv::PlanCompiler::parseCaseJson(
             baseCase(QJsonArray{
-                QJsonObject{{"id", "s1"}, {"action", "type_text"}, {"text", "hello"}},
+                QJsonObject{{"id", "s1"}, {"action", "vm_restore_snapshot"}, {"snapshot_name", "clean_win10"}},
                 QJsonObject{{"id", "s2"}, {"action", "assert_window_responsive"}},
             }),
             &spec, &errs, &reg);
         QVERIFY2(ok, errs.isEmpty() ? "" : qPrintable(errs.first().format()));
-        QVERIFY(!reg.isImplemented(QStringLiteral("type_text")));
+        QVERIFY(!reg.isImplemented(QStringLiteral("vm_restore_snapshot")));
     }
 }
 

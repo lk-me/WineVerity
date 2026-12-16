@@ -1,9 +1,14 @@
 #include "engine/ui_actions.h"
 
+#include "engine/gui_lifecycle.h"
+#include "engine/lifecycle_strategy.h"
 #include "parity/image_diff.h"
 
 #include <QColor>
+#include <QDateTime>
+#include <QDir>
 #include <QElapsedTimer>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QPainter>
 #include <QProcess>
@@ -198,7 +203,13 @@ void UiActions::registerActions(StepExecutor &executor) {
     executor.registerHandler(QStringLiteral("assert_frame_not_blank"), &UiActions::assertFrameNotBlank);
     executor.registerHandler(QStringLiteral("hotkey"), &UiActions::hotkey);
     executor.registerHandler(QStringLiteral("assert_menu_state"), &UiActions::assertMenuState);
-    executor.registerHandler(QStringLiteral("assert_window_responsive"), &UiActions::assertWindowResponsive);
+    executor.registerHandler(QStringLiteral("assert_window_responsive"), &LifecycleStrategy::assertResponsive);
+    executor.registerHandler(QStringLiteral("click"), &UiActions::click);
+    executor.registerHandler(QStringLiteral("assert_visible"), &UiActions::assertVisible);
+    executor.registerHandler(QStringLiteral("assert_visual_match"), &UiActions::assertVisualMatch);
+    executor.registerHandler(QStringLiteral("type_text"), &UiActions::typeText);
+    executor.registerHandler(QStringLiteral("type_unique_token"), &UiActions::typeUniqueToken);
+    executor.registerHandler(QStringLiteral("resize_window"), &UiActions::resizeWindow);
 }
 
 StepResult UiActions::captureFrame(const StepSpec &step,
@@ -214,6 +225,7 @@ StepResult UiActions::captureFrame(const StepSpec &step,
     t.start();
 
     IDisplayDriver *display = session.display();
+    (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
     if (!display || session.mainWindow.windowId == 0) {
         sr.durationMs = t.elapsed();
         sr.outcome = StepOutcome::Blocked;
@@ -264,6 +276,7 @@ StepResult UiActions::assertFrameNotBlank(const StepSpec &step,
     t.start();
 
     IDisplayDriver *display = session.display();
+    (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
     if (!display || session.mainWindow.windowId == 0) {
         sr.durationMs = t.elapsed();
         sr.outcome = StepOutcome::Blocked;
@@ -308,7 +321,7 @@ StepResult UiActions::assertFrameNotBlank(const StepSpec &step,
 StepResult UiActions::hotkey(const StepSpec &step,
                              StepExecutionContext &,
                              RunSession &session,
-                             RunRecorder &) {
+                             RunRecorder &recorder) {
     StepResult sr;
     sr.stepId = step.id;
     sr.action = step.action;
@@ -319,6 +332,7 @@ StepResult UiActions::hotkey(const StepSpec &step,
         keys.append(kv.toString());
     }
 
+    (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
     sr.expected = QStringLiteral("Activate window 0x%1 and send hotkey [%2]")
                       .arg(session.mainWindow.windowId, 0, 16)
                       .arg(keys.join(QLatin1Char('+')));
@@ -354,6 +368,12 @@ StepResult UiActions::hotkey(const StepSpec &step,
             sr.observed = kr.detail;
         }
         return sr;
+    }
+
+    if (keys.size() == 2
+        && keys[0].compare(QLatin1String("Ctrl"), Qt::CaseInsensitive) == 0
+        && keys[1].compare(QLatin1String("N"), Qt::CaseInsensitive) == 0) {
+        session.satisfiedPreconditions.insert(QStringLiteral("NEW_DOC_OPENED"));
     }
 
     sr.outcome = StepOutcome::Pass;
@@ -693,7 +713,7 @@ StepResult UiActions::assertMenuState(const StepSpec &step,
 StepResult UiActions::assertWindowResponsive(const StepSpec &step,
                                              StepExecutionContext &ctx,
                                              RunSession &session,
-                                             RunRecorder &) {
+                                             RunRecorder &recorder) {
     const int attempt = step.params.value(QLatin1String("attempt")).toInt(session.currentLaunchAttempt);
     StepResult sr;
     sr.stepId = step.id;
@@ -722,6 +742,7 @@ StepResult UiActions::assertWindowResponsive(const StepSpec &step,
     }
 
     IDisplayDriver *display = session.display();
+    (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
     if (!display || session.mainWindow.windowId == 0) {
         sr.durationMs = t.elapsed();
         sr.outcome = StepOutcome::Blocked;
@@ -777,6 +798,492 @@ StepResult UiActions::assertWindowResponsive(const StepSpec &step,
     sr.reasonCode = QStringLiteral("WINDOW_PING_UNSUPPORTED");
     sr.expected = QStringLiteral("Valid responsiveness probe (_NET_WM_PING or declared UI roundtrip)");
     sr.observed = QStringLiteral("Window does not advertise _NET_WM_PING and no declared UI roundtrip fallback evidence exists");
+    return sr;
+}
+
+StepResult UiActions::click(const StepSpec &step,
+                            StepExecutionContext &ctx,
+                            RunSession &session,
+                            RunRecorder &recorder) {
+    StepResult sr;
+    sr.stepId = step.id;
+    sr.action = step.action;
+    QElapsedTimer t;
+    t.start();
+
+    IDisplayDriver *display = session.display();
+    if (!display || session.mainWindow.windowId == 0) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("NO_TARGET_WINDOW");
+        sr.expected = QStringLiteral("Click target on active window");
+        sr.observed = QStringLiteral("No active target window available for click");
+        return sr;
+    }
+
+    int x = -1;
+    int y = -1;
+    const QString targetRef = step.params.value(QLatin1String("target_ref")).toString().trimmed();
+    if (!targetRef.isEmpty()) {
+        if (!ctx.boundRects.contains(targetRef) || !ctx.boundRects.value(targetRef).isValid()) {
+            sr.durationMs = t.elapsed();
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = QStringLiteral("UNBOUND_TARGET_REF");
+            sr.expected = QStringLiteral("Valid bound target_ref '%1'").arg(targetRef);
+            sr.observed = QStringLiteral("target_ref '%1' has no bound geometry").arg(targetRef);
+            return sr;
+        }
+        const QRect r = ctx.boundRects.value(targetRef);
+        x = r.center().x();
+        y = r.center().y();
+    } else if (step.params.contains(QLatin1String("x")) && step.params.contains(QLatin1String("y"))) {
+        x = step.params.value(QLatin1String("x")).toInt(-1);
+        y = step.params.value(QLatin1String("y")).toInt(-1);
+    } else {
+        // Default to main window center when neither target_ref nor explicit coordinates given
+        x = session.mainWindow.geometry.center().x();
+        y = session.mainWindow.geometry.center().y();
+    }
+
+    const int button = step.params.value(QLatin1String("button")).toInt(1);
+    sr.expected = QStringLiteral("Click button %1 at (%2, %3)").arg(button).arg(x).arg(y);
+
+    if (x < 0 || y < 0) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("INVALID_CLICK_COORDS");
+        sr.observed = QStringLiteral("Resolved click coordinates (%1, %2) are invalid").arg(x).arg(y);
+        return sr;
+    }
+
+    if (!display->activateWindow(session.mainWindow.windowId)) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("WINDOW_ACTIVATE_FAILED");
+        sr.observed = QStringLiteral("Could not activate main window 0x%1 before click")
+                          .arg(session.mainWindow.windowId, 0, 16);
+        return sr;
+    }
+
+    if (!display->sendClick(x, y, button)) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("CLICK_SEND_FAILED");
+        sr.observed = QStringLiteral("Display driver rejected sendClick(%1, %2, button=%3)").arg(x).arg(y).arg(button);
+        return sr;
+    }
+
+    QThread::msleep(60);
+    const QImage after = display->captureWindow(session.mainWindow.windowId);
+    if (!after.isNull()) {
+        recorder.emitFrame(after, HudEvent{ctx.caseId, QStringLiteral("click(%1,%2)").arg(x).arg(y),
+                                           QRect(x - 16, y - 16, 32, 32), false});
+    }
+    sr.durationMs = t.elapsed();
+    sr.extra = QJsonObject{{"x", x}, {"y", y}, {"button", button}};
+    sr.outcome = StepOutcome::Pass;
+    sr.observed = QStringLiteral("Clicked button %1 at (%2, %3)").arg(button).arg(x).arg(y);
+    return sr;
+}
+
+static StepResult runVisualMatchCheck(const StepSpec &step,
+                                      StepExecutionContext &ctx,
+                                      RunSession &session,
+                                      RunRecorder &recorder) {
+    StepResult sr;
+    sr.stepId = step.id;
+    sr.action = step.action;
+    sr.isAssertion = true;
+    QElapsedTimer t;
+    t.start();
+
+    IDisplayDriver *display = session.display();
+    if (!display || session.mainWindow.windowId == 0) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("NO_TARGET_WINDOW");
+        sr.expected = QStringLiteral("Visual comparison against reference image");
+        sr.observed = QStringLiteral("No active target window available");
+        return sr;
+    }
+
+    const QString rawRef = step.params.value(QLatin1String("reference_image")).toString().trimmed();
+    QString refPath = rawRef;
+    if (!QFileInfo(refPath).isAbsolute()) {
+        const QString underProfiles = QDir(session.profilesDir).filePath(rawRef);
+        if (QFileInfo(underProfiles).isFile()) {
+            refPath = underProfiles;
+        }
+    }
+
+    const double minSsim = step.params.value(QLatin1String("min_ssim")).toDouble(0.95);
+    const double maxDiffRatio = step.params.value(QLatin1String("max_diff_ratio")).toDouble(0.02);
+    const int maxHamming = step.params.value(QLatin1String("max_hamming")).toInt(6);
+    const int chanTol = step.params.value(QLatin1String("channel_tolerance")).toInt(12);
+    const int expectedDpi = step.params.value(QLatin1String("expected_dpi")).toInt(96);
+
+    QRect roi;
+    if (step.params.value(QLatin1String("roi")).isArray()) {
+        const QJsonArray arr = step.params.value(QLatin1String("roi")).toArray();
+        if (arr.size() == 4) {
+            roi = QRect(arr[0].toInt(), arr[1].toInt(), arr[2].toInt(), arr[3].toInt());
+        }
+    }
+
+    sr.expected = QStringLiteral("Visual match vs '%1' (min_ssim>=%2, max_diff_ratio<=%3, max_hamming<=%4, dpi=%5)")
+                      .arg(rawRef)
+                      .arg(minSsim, 0, 'f', 3)
+                      .arg(maxDiffRatio, 0, 'f', 4)
+                      .arg(maxHamming)
+                      .arg(expectedDpi);
+
+    const QImage refImg(refPath);
+    if (refImg.isNull()) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = ctx.requiredCase ? StepOutcome::Blocked : StepOutcome::Skip;
+        sr.reasonCode = QStringLiteral("REFERENCE_IMAGE_MISSING");
+        sr.observed = QStringLiteral("Reference image '%1' does not exist or cannot be loaded").arg(refPath);
+        return sr;
+    }
+
+    const QImage actualImg = display->captureWindow(session.mainWindow.windowId);
+    if (actualImg.isNull()) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("DISPLAY_CAPTURE_FAILED");
+        sr.observed = QStringLiteral("Failed to capture current window frame for visual comparison");
+        return sr;
+    }
+
+    const QString tag = step.params.value(QLatin1String("tag")).toString(ctx.caseId + QLatin1Char('_') + step.id);
+    const QString actualEv = recorder.saveScreenshot(tag + QStringLiteral("_actual"), actualImg);
+    if (!actualEv.isEmpty()) {
+        sr.evidencePaths.append(actualEv);
+        ctx.caseEvidence.append(actualEv);
+    }
+
+    const ImageDiffResult diff = ImageDiff::compare(refImg, actualImg, roi, chanTol);
+    sr.durationMs = t.elapsed();
+    sr.extra = diff.toJson();
+    sr.extra.insert(QStringLiteral("reference_image"), rawRef);
+    sr.extra.insert(QStringLiteral("expected_dpi"), expectedDpi);
+    sr.extra.insert(QStringLiteral("min_ssim"), minSsim);
+    sr.extra.insert(QStringLiteral("max_diff_ratio"), maxDiffRatio);
+    sr.extra.insert(QStringLiteral("max_hamming"), maxHamming);
+
+    if (!diff.comparable) {
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("VISUAL_NOT_COMPARABLE");
+        sr.observed = QStringLiteral("Frames not visually comparable (%1): ref=%2x%3, actual=%4x%5")
+                          .arg(diff.nonComparableReason)
+                          .arg(diff.widthA).arg(diff.heightA)
+                          .arg(diff.widthB).arg(diff.heightB);
+        return sr;
+    }
+
+    if (!diff.diffHeatmap.isNull()) {
+        const QString diffEv = recorder.saveScreenshot(tag + QStringLiteral("_diff"), diff.diffHeatmap);
+        if (!diffEv.isEmpty()) {
+            sr.evidencePaths.append(diffEv);
+            ctx.caseEvidence.append(diffEv);
+            sr.extra.insert(QStringLiteral("diff_heatmap"), diffEv);
+        }
+    }
+
+    sr.assertionExecuted = true;
+    const bool ssimOk = (diff.ssim >= minSsim);
+    const bool ratioOk = (diff.pixelDiffRatio <= maxDiffRatio);
+    const bool hammingOk = (diff.hammingDistance <= maxHamming);
+    if (ssimOk && ratioOk && hammingOk) {
+        sr.outcome = StepOutcome::Pass;
+        sr.observed = QStringLiteral("Visual match passed (ssim=%1, diff_ratio=%2, hamming=%3, size=%4x%5)")
+                          .arg(diff.ssim, 0, 'f', 4)
+                          .arg(diff.pixelDiffRatio, 0, 'f', 4)
+                          .arg(diff.hammingDistance)
+                          .arg(actualImg.width()).arg(actualImg.height());
+        return sr;
+    }
+
+    sr.outcome = StepOutcome::Fail;
+    sr.reasonCode = QStringLiteral("VISUAL_DIFF_EXCEEDED");
+    sr.observed = QStringLiteral("Visual regression detected (ssim=%1 < %2 or diff_ratio=%3 > %4 or hamming=%5 > %6)")
+                      .arg(diff.ssim, 0, 'f', 4).arg(minSsim, 0, 'f', 4)
+                      .arg(diff.pixelDiffRatio, 0, 'f', 4).arg(maxDiffRatio, 0, 'f', 4)
+                      .arg(diff.hammingDistance).arg(maxHamming);
+    return sr;
+}
+
+StepResult UiActions::assertVisualMatch(const StepSpec &step,
+                                        StepExecutionContext &ctx,
+                                        RunSession &session,
+                                        RunRecorder &recorder) {
+    return runVisualMatchCheck(step, ctx, session, recorder);
+}
+
+StepResult UiActions::assertVisible(const StepSpec &step,
+                                    StepExecutionContext &ctx,
+                                    RunSession &session,
+                                    RunRecorder &recorder) {
+    if (step.params.contains(QLatin1String("reference_image"))
+        && !step.params.value(QLatin1String("reference_image")).toString().trimmed().isEmpty()) {
+        return runVisualMatchCheck(step, ctx, session, recorder);
+    }
+
+    StepResult sr;
+    sr.stepId = step.id;
+    sr.action = step.action;
+    sr.isAssertion = true;
+    QElapsedTimer t;
+    t.start();
+
+    IDisplayDriver *display = session.display();
+    if (!display || session.mainWindow.windowId == 0) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("NO_TARGET_WINDOW");
+        sr.expected = QStringLiteral("Target region/window visible and rendered");
+        sr.observed = QStringLiteral("No active target window available");
+        return sr;
+    }
+
+    const QString targetRef = step.params.value(QLatin1String("target_ref")).toString().trimmed();
+    QImage regionImg;
+    if (!targetRef.isEmpty()) {
+        if (!ctx.boundRects.contains(targetRef) || !ctx.boundRects.value(targetRef).isValid()) {
+            sr.durationMs = t.elapsed();
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = QStringLiteral("UNBOUND_TARGET_REF");
+            sr.expected = QStringLiteral("Bound target_ref '%1' visible").arg(targetRef);
+            sr.observed = QStringLiteral("target_ref '%1' is not bound").arg(targetRef);
+            return sr;
+        }
+        regionImg = display->captureRegion(ctx.boundRects.value(targetRef));
+        sr.expected = QStringLiteral("Bound target '%1' visible and non-blank").arg(targetRef);
+    } else {
+        regionImg = display->captureWindow(session.mainWindow.windowId);
+        sr.expected = QStringLiteral("Main window visible and non-blank");
+    }
+
+    if (regionImg.isNull()) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("DISPLAY_CAPTURE_FAILED");
+        sr.observed = QStringLiteral("Display driver returned null image");
+        return sr;
+    }
+
+    const FrameBlankAnalysis ba = IDisplayDriver::analyzeBlankness(regionImg);
+    const QString ev = recorder.saveScreenshot(ctx.caseId + QLatin1Char('_') + step.id + QStringLiteral("_visible"), regionImg);
+    if (!ev.isEmpty()) {
+        sr.evidencePaths.append(ev);
+        ctx.caseEvidence.append(ev);
+    }
+
+    sr.durationMs = t.elapsed();
+    sr.assertionExecuted = true;
+    if (!ba.valid || ba.isBlank) {
+        sr.outcome = StepOutcome::Fail;
+        sr.reasonCode = QStringLiteral("TARGET_NOT_VISIBLE");
+        sr.observed = QStringLiteral("Captured region %1x%2 is blank (dominant=%3, stddev=%4)")
+                          .arg(regionImg.width()).arg(regionImg.height())
+                          .arg(ba.dominantColorRatio, 0, 'f', 3)
+                          .arg(ba.lumaStdDev, 0, 'f', 2);
+        return sr;
+    }
+
+    sr.outcome = StepOutcome::Pass;
+    sr.observed = QStringLiteral("Target visible (%1x%2, stddev=%3)")
+                      .arg(regionImg.width()).arg(regionImg.height())
+                      .arg(ba.lumaStdDev, 0, 'f', 2);
+    return sr;
+}
+
+StepResult UiActions::typeText(const StepSpec &step,
+                               StepExecutionContext &ctx,
+                               RunSession &session,
+                               RunRecorder &recorder) {
+    Q_UNUSED(ctx);
+    Q_UNUSED(recorder);
+    StepResult sr;
+    sr.stepId = step.id;
+    sr.action = step.action;
+    QElapsedTimer t;
+    t.start();
+
+    const QString rawText = step.params.value(QLatin1String("text")).toString();
+    const QString expanded = session.expandVariables(rawText);
+    sr.expected = QStringLiteral("Type text (%1 chars) into active window").arg(expanded.size());
+
+    IDisplayDriver *display = session.display();
+    (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
+    if (!display || session.mainWindow.windowId == 0) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("NO_TARGET_WINDOW");
+        sr.observed = QStringLiteral("No active target window available for type_text");
+        return sr;
+    }
+
+    const bool ok = display->sendText(expanded, session.mainWindow.windowId, session.options().cancelFlag);
+    sr.durationMs = t.elapsed();
+    if (!ok) {
+        if (session.isCancelled()) {
+            session.result().runStatus = RunStatus::Cancelled;
+            sr.outcome = StepOutcome::Cancelled;
+            sr.reasonCode = QStringLiteral("CANCELLED");
+            sr.observed = QStringLiteral("Cancelled during type_text");
+            return sr;
+        }
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("TEXT_INPUT_FAILED");
+        sr.observed = QStringLiteral("Display driver failed to input text (%1 chars)").arg(expanded.size());
+        return sr;
+    }
+
+    sr.outcome = StepOutcome::Pass;
+    sr.observed = QStringLiteral("Typed %1 character(s) into window 0x%2")
+                      .arg(expanded.size())
+                      .arg(session.mainWindow.windowId, 0, 16);
+    return sr;
+}
+
+StepResult UiActions::typeUniqueToken(const StepSpec &step,
+                                      StepExecutionContext &ctx,
+                                      RunSession &session,
+                                      RunRecorder &recorder) {
+    Q_UNUSED(recorder);
+    StepResult sr;
+    sr.stepId = step.id;
+    sr.action = step.action;
+    QElapsedTimer t;
+    t.start();
+
+    const QString prefix = step.params.value(QLatin1String("prefix")).toString();
+    const QString bindKey = step.params.value(QLatin1String("bind")).toString().trimmed();
+    const QString shortRun = session.result().runId.right(8);
+    const QString token = QStringLiteral("%1%2-%3")
+                              .arg(prefix, shortRun)
+                              .arg(QDateTime::currentMSecsSinceEpoch() % 1000000);
+    sr.expected = QStringLiteral("Type unique token bound to '%1'").arg(bindKey);
+
+    IDisplayDriver *display = session.display();
+    if (!display || session.mainWindow.windowId == 0) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("NO_TARGET_WINDOW");
+        sr.observed = QStringLiteral("No active target window available for type_unique_token");
+        return sr;
+    }
+
+    const bool ok = display->sendText(token, session.mainWindow.windowId, session.options().cancelFlag);
+    sr.durationMs = t.elapsed();
+    if (!ok) {
+        if (session.isCancelled()) {
+            session.result().runStatus = RunStatus::Cancelled;
+            sr.outcome = StepOutcome::Cancelled;
+            sr.reasonCode = QStringLiteral("CANCELLED");
+            sr.observed = QStringLiteral("Cancelled during type_unique_token");
+            return sr;
+        }
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("TEXT_INPUT_FAILED");
+        sr.observed = QStringLiteral("Display driver failed to type unique token (%1 chars)").arg(token.size());
+        return sr;
+    }
+
+    if (!bindKey.isEmpty()) {
+        ctx.boundStrings.insert(bindKey, token);
+    }
+    sr.extra = QJsonObject{{"bind", bindKey}, {"token", token}};
+    sr.outcome = StepOutcome::Pass;
+    sr.observed = QStringLiteral("Typed unique token '%1' and bound to '%2'").arg(token, bindKey);
+    return sr;
+}
+
+StepResult UiActions::resizeWindow(const StepSpec &step,
+                                   StepExecutionContext &ctx,
+                                   RunSession &session,
+                                   RunRecorder &recorder) {
+    Q_UNUSED(ctx);
+    Q_UNUSED(recorder);
+    StepResult sr;
+    sr.stepId = step.id;
+    sr.action = step.action;
+    QElapsedTimer t;
+    t.start();
+
+    const int targetW = step.params.value(QLatin1String("width")).toInt(0);
+    const int targetH = step.params.value(QLatin1String("height")).toInt(0);
+    const int timeoutMs = step.params.value(QLatin1String("timeout_ms")).toInt(3000);
+    sr.expected = QStringLiteral("Resize main window to %1x%2 within %3 ms").arg(targetW).arg(targetH).arg(timeoutMs);
+
+    IDisplayDriver *display = session.display();
+    if (!display || session.mainWindow.windowId == 0) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("NO_TARGET_WINDOW");
+        sr.observed = QStringLiteral("No active target window available for resize_window");
+        return sr;
+    }
+
+    const QRect beforeGeom = session.mainWindow.geometry;
+    if (!display->resizeWindow(session.mainWindow.windowId, targetW, targetH)) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("WINDOW_RESIZE_UNSUPPORTED");
+        sr.observed = QStringLiteral("Display driver rejected resizeWindow(0x%1, %2, %3)")
+                          .arg(session.mainWindow.windowId, 0, 16)
+                          .arg(targetW).arg(targetH);
+        return sr;
+    }
+
+    QRect afterGeom = beforeGeom;
+    bool converged = false;
+    while (t.elapsed() < timeoutMs) {
+        if (session.isCancelled()) {
+            session.result().runStatus = RunStatus::Cancelled;
+            sr.durationMs = t.elapsed();
+            sr.outcome = StepOutcome::Cancelled;
+            sr.reasonCode = QStringLiteral("CANCELLED");
+            sr.observed = QStringLiteral("Cancelled while waiting for window resize");
+            return sr;
+        }
+        for (const WindowInfo &w : display->listWindows()) {
+            if (w.windowId == session.mainWindow.windowId) {
+                afterGeom = w.geometry;
+                // Allow modest WM frame/min-size clamping tolerance (32px)
+                if (std::abs(afterGeom.width() - targetW) <= 32
+                    && std::abs(afterGeom.height() - targetH) <= 32) {
+                    session.mainWindow.geometry = afterGeom;
+                    converged = true;
+                }
+                break;
+            }
+        }
+        if (converged) break;
+        QThread::msleep(60);
+    }
+
+    sr.durationMs = t.elapsed();
+    sr.extra = QJsonObject{
+        {"before", QStringLiteral("%1x%2").arg(beforeGeom.width()).arg(beforeGeom.height())},
+        {"after", QStringLiteral("%1x%2").arg(afterGeom.width()).arg(afterGeom.height())},
+        {"target", QStringLiteral("%1x%2").arg(targetW).arg(targetH)},
+    };
+    if (!converged) {
+        sr.outcome = StepOutcome::Fail;
+        sr.reasonCode = QStringLiteral("WINDOW_RESIZE_FAILED");
+        sr.observed = QStringLiteral("Window size remained %1x%2 (expected ~%3x%4)")
+                          .arg(afterGeom.width()).arg(afterGeom.height())
+                          .arg(targetW).arg(targetH);
+        return sr;
+    }
+
+    sr.outcome = StepOutcome::Pass;
+    sr.observed = QStringLiteral("Resized window 0x%1 from %2x%3 to %4x%5")
+                      .arg(session.mainWindow.windowId, 0, 16)
+                      .arg(beforeGeom.width()).arg(beforeGeom.height())
+                      .arg(afterGeom.width()).arg(afterGeom.height());
     return sr;
 }
 

@@ -1,7 +1,9 @@
 #include "plan/plan_compiler.h"
+#include "engine/lifecycle_strategy.h"
 #include "plan/action_registry.h"
 
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
@@ -506,24 +508,42 @@ bool PlanCompiler::validatePlan(const TestPlan &plan, QList<ValidationError> *er
     return localErrs.isEmpty();
 }
 
+static QStringList discoverProfileFiles(const QString &profilesDir) {
+    QStringList out;
+    const QDir dir(profilesDir);
+    for (const QString &fn : dir.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name)) {
+        if (fn == QLatin1String("baseline_l0.json") || fn == QLatin1String("action_registry.json")) continue;
+        out.append(dir.filePath(fn));
+    }
+    const QString appsDir = dir.filePath(QStringLiteral("apps"));
+    if (QFileInfo(appsDir).isDir()) {
+        QStringList appFiles;
+        QDirIterator it(appsDir, {QStringLiteral("*.json")}, QDir::Files, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            appFiles.append(it.next());
+        }
+        appFiles.sort();
+        out.append(appFiles);
+    }
+    return out;
+}
+
 ProfileMatchResult PlanCompiler::classifyEntry(const CandidateEntry &entry, const QString &profilesDir) {
     ProfileMatchResult best;
     best.profileId = QStringLiteral("PROFILE_UTILITY_TOOL");
     best.displayName = QStringLiteral("单机工具与效率软件类");
     best.defaultLifecycle = entry.terminal ? LifecycleType::Cli : LifecycleType::Gui;
 
-    const QDir dir(profilesDir);
-    const QStringList files = dir.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name);
+    const QStringList files = discoverProfileFiles(profilesDir);
     const QString exeBase = QFileInfo(entry.winEntryPath.isEmpty() ? entry.resolvedLauncher : entry.winEntryPath)
                                 .completeBaseName()
                                 .toLower();
     const QString dispLower = entry.displayName.toLower();
 
-    for (const QString &fn : files) {
-        if (fn == QLatin1String("baseline_l0.json") || fn == QLatin1String("action_registry.json")) continue;
+    for (const QString &filePath : files) {
         QJsonObject prof;
         QString err;
-        if (!loadJsonFile(dir.filePath(fn), &prof, &err)) continue;
+        if (!loadJsonFile(filePath, &prof, &err)) continue;
 
         const QJsonObject rules = prof.value(QLatin1String("match_rules")).toObject();
         const int minScore = rules.value(QLatin1String("min_score")).toInt(15);
@@ -557,8 +577,10 @@ ProfileMatchResult PlanCompiler::classifyEntry(const CandidateEntry &entry, cons
             }
         }
 
-        if (score >= minScore && score > best.score) {
-            best.score = score;
+        const bool isAppSpecific = !prof.value(QLatin1String("extends")).toString().trimmed().isEmpty();
+        const int effectiveScore = (score >= minScore && isAppSpecific) ? (score + 15) : score;
+        if (score >= minScore && effectiveScore > best.score) {
+            best.score = effectiveScore;
             best.profileId = prof.value(QLatin1String("profile_id")).toString();
             best.displayName = prof.value(QLatin1String("display_name")).toString();
             best.loginGateHint = prof.value(QLatin1String("login_gate_hint")).toString(QStringLiteral("NONE"));
@@ -647,7 +669,7 @@ bool PlanCompiler::compile(const CandidateEntry &entry,
     }
 
     QList<ValidationError> errs;
-    auto ingestCases = [&](const QJsonArray &arr) {
+    auto ingestCases = [&](const QJsonArray &arr, bool allowOverride) {
         for (const QJsonValue &v : arr) {
             TestCaseSpec spec;
             if (!parseCaseJson(v.toObject(), &spec, &errs, activeRegistry)) {
@@ -657,13 +679,24 @@ bool PlanCompiler::compile(const CandidateEntry &entry,
             if (intensity == Intensity::Low && spec.intensity == Intensity::High) {
                 continue;
             }
+            if (allowOverride) {
+                bool replaced = false;
+                for (int i = 0; i < plan.cases.size(); ++i) {
+                    if (plan.cases[i].caseId == spec.caseId) {
+                        plan.cases[i] = spec;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (replaced) continue;
+            }
             plan.cases.append(spec);
         }
     };
 
-    ingestCases(baseObj.value(QLatin1String("cases")).toArray());
+    ingestCases(baseObj.value(QLatin1String("cases")).toArray(), false);
 
-    // Select domain profile
+    // Select domain or app-specific profile (supports recursive discovery & "extends" inheritance)
     QString wantedProfile = explicitProfileId.trimmed();
     ProfileMatchResult matched = classifyEntry(entry, profilesDir);
     if (wantedProfile.isEmpty()) {
@@ -673,28 +706,47 @@ bool PlanCompiler::compile(const CandidateEntry &entry,
     plan.profileDisplayName = matched.displayName;
     plan.lifecycle = matched.defaultLifecycle;
 
-    QJsonObject domainObj;
-    bool foundDomain = false;
-    for (const QString &fn : dir.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name)) {
-        if (fn == QLatin1String("baseline_l0.json") || fn == QLatin1String("action_registry.json")) continue;
+    QHash<QString, QJsonObject> allProfiles;
+    for (const QString &filePath : discoverProfileFiles(profilesDir)) {
         QJsonObject cand;
-        if (!loadJsonFile(dir.filePath(fn), &cand, nullptr)) continue;
-        if (cand.value(QLatin1String("profile_id")).toString() == wantedProfile) {
-            domainObj = cand;
-            foundDomain = true;
-            break;
+        if (!loadJsonFile(filePath, &cand, nullptr)) continue;
+        const QString pid = cand.value(QLatin1String("profile_id")).toString();
+        if (!pid.isEmpty()) {
+            allProfiles.insert(pid, cand);
         }
     }
 
-    if (foundDomain) {
-        plan.profileDisplayName = domainObj.value(QLatin1String("display_name")).toString(plan.profileDisplayName);
-        LifecycleType lc = plan.lifecycle;
-        if (parseLifecycleType(domainObj.value(QLatin1String("default_lifecycle")).toString(), &lc)) {
-            plan.lifecycle = entry.terminal ? LifecycleType::Cli : lc;
+    if (allProfiles.contains(wantedProfile)) {
+        // Resolve inheritance chain (max depth 8 to guard against accidental cycles)
+        QList<QJsonObject> chain;
+        QSet<QString> visited;
+        QString curId = wantedProfile;
+        while (!curId.isEmpty() && allProfiles.contains(curId) && !visited.contains(curId) && chain.size() < 8) {
+            visited.insert(curId);
+            const QJsonObject obj = allProfiles.value(curId);
+            chain.prepend(obj);
+            curId = obj.value(QLatin1String("extends")).toString().trimmed();
         }
-        ingestCases(domainObj.value(QLatin1String("cases")).toArray());
+        for (int idx = 0; idx < chain.size(); ++idx) {
+            const QJsonObject &layer = chain[idx];
+            plan.profileDisplayName = layer.value(QLatin1String("display_name")).toString(plan.profileDisplayName);
+            LifecycleType lc = plan.lifecycle;
+            if (parseLifecycleType(layer.value(QLatin1String("default_lifecycle")).toString(), &lc)) {
+                plan.lifecycle = entry.terminal ? LifecycleType::Cli : lc;
+            }
+            if (layer.value(QLatin1String("thresholds")).isObject()) {
+                QJsonObject mergedThr = plan.thresholds.toJson();
+                const QJsonObject ov = layer.value(QLatin1String("thresholds")).toObject();
+                for (auto it = ov.constBegin(); it != ov.constEnd(); ++it) {
+                    mergedThr.insert(it.key(), it.value());
+                }
+                plan.thresholds = parseThresholds(mergedThr);
+            }
+            ingestCases(layer.value(QLatin1String("cases")).toArray(), idx > 0);
+        }
     }
 
+    LifecycleStrategy::adaptBaselineForLifecycle(&plan);
     plan.suiteId = QStringLiteral("%1_%2_%3").arg(entry.entryId, plan.appProfile, toString(intensity).toLower());
 
     validatePlan(plan, &errs);

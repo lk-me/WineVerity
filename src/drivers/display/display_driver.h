@@ -71,10 +71,22 @@ public:
     virtual bool closeWindow(quint64 windowId) = 0;
     virtual bool activateWindow(quint64 windowId) = 0;
     virtual quint64 activeWindow() { return 0; }
+    virtual bool resizeWindow(quint64 windowId, int width, int height) {
+        Q_UNUSED(windowId);
+        Q_UNUSED(width);
+        Q_UNUSED(height);
+        return false;
+    }
 
     virtual bool sendKeySym(quint32 keysym) = 0;
     virtual bool sendKeyDown(quint32 keysym) { Q_UNUSED(keysym); return false; }
     virtual bool sendKeyUp(quint32 keysym) { Q_UNUSED(keysym); return false; }
+    virtual bool sendAsciiChar(QChar ch);
+    virtual bool sendText(const QString &text,
+                          quint64 targetWindowId,
+                          const std::atomic<bool> *cancelFlag = nullptr);
+    virtual bool setClipboardText(const QString &text) { Q_UNUSED(text); return false; }
+    virtual QString getClipboardText() { return {}; }
     virtual bool sendClick(int x, int y, int button = 1) = 0;
     virtual void releaseAllKeys() = 0;
 

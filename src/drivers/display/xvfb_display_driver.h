@@ -31,10 +31,14 @@ public:
     bool closeWindow(quint64 windowId) override;
     bool activateWindow(quint64 windowId) override;
     quint64 activeWindow() override;
+    bool resizeWindow(quint64 windowId, int width, int height) override;
 
     bool sendKeySym(quint32 keysym) override;
     bool sendKeyDown(quint32 keysym) override;
     bool sendKeyUp(quint32 keysym) override;
+    bool sendAsciiChar(QChar ch) override;
+    bool setClipboardText(const QString &text) override;
+    QString getClipboardText() override;
     bool sendClick(int x, int y, int button = 1) override;
     void releaseAllKeys() override;
 
@@ -55,6 +59,7 @@ protected:
     void queryWindowProtocols(quint32 win, bool *supportsPing, bool *supportsDelete);
     quint32 internAtom(const char *name);
     quint8 keysymToKeycode(quint32 keysym);
+    quint8 keysymToKeycodeWithShift(quint32 keysym, bool *needShiftOut);
 
     QString m_workDir;
     QString m_display;
@@ -64,6 +69,7 @@ protected:
 
     QProcess m_xvfb;
     QProcess m_openbox;
+    QProcess m_clipboardOwner;
     xcb_connection_t *m_conn = nullptr;
     void *m_ewmh = nullptr;
     quint32 m_rootWin = 0;

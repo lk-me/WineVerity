@@ -4,22 +4,28 @@
 #include "arch/arch_probe.h"
 #include "display/xephyr_display_driver.h"
 #include "display/xvfb_display_driver.h"
+#include "engine/vnc_takeover.h"
 #include "i18n/i18n.h"
 #include "plan/plan_compiler.h"
 #include "report/report_writer.h"
 
 #include <QApplication>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFormLayout>
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QJsonDocument>
 #include <QMessageBox>
+#include <QSpinBox>
 #include <QStatusBar>
+#include <QThread>
 #include <QVBoxLayout>
 #include <QtConcurrent/QtConcurrent>
 
@@ -71,6 +77,18 @@ void MainWindow::closeEvent(QCloseEvent *event) {
 
 void MainWindow::setDisplayFactoryForTesting(TestRunner::DisplayFactory factory) {
     m_testDisplayFactory = std::move(factory);
+}
+
+void MainWindow::setAiTransportFactoryForTesting(RunOptions::AiTransportFactory factory) {
+    m_testAiTransportFactory = std::move(factory);
+}
+
+void MainWindow::setControlProbeFactoryForTesting(RunOptions::ControlProbeFactory factory) {
+    m_testControlProbeFactory = std::move(factory);
+}
+
+void MainWindow::setTakeoverCallbackForTesting(RunOptions::TakeoverCallback cb) {
+    m_testTakeoverCallback = std::move(cb);
 }
 
 void MainWindow::setReportBaseDirForTesting(const QString &dir) {
@@ -148,6 +166,7 @@ void MainWindow::setupUi() {
     m_lblIntensity = new QLabel(cfgBox);
     m_comboIntensity = new QComboBox(cfgBox);
     m_chkAiEnabled = new QCheckBox(cfgBox);
+    m_btnAiConfig = new QPushButton(cfgBox);
     m_chkAutoDeleteSandbox = new QCheckBox(cfgBox);
     m_chkAutoDeleteSandbox->setChecked(true); // Default delete temp sandbox per spec
 
@@ -155,7 +174,11 @@ void MainWindow::setupUi() {
     cfgGrid->addWidget(m_comboDisplay, 2, 1);
     cfgGrid->addWidget(m_lblIntensity, 2, 2);
     cfgGrid->addWidget(m_comboIntensity, 2, 3);
-    cfgGrid->addWidget(m_chkAiEnabled, 2, 4);
+    auto *aiRow = new QHBoxLayout();
+    aiRow->setContentsMargins(0, 0, 0, 0);
+    aiRow->addWidget(m_chkAiEnabled);
+    aiRow->addWidget(m_btnAiConfig);
+    cfgGrid->addLayout(aiRow, 2, 4);
     cfgGrid->addWidget(m_chkAutoDeleteSandbox, 2, 5, 1, 2);
 
     auto *actionRow = new QHBoxLayout();
@@ -255,6 +278,7 @@ void MainWindow::setupUi() {
     connect(m_comboLogin, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { rebuildPlanPreview(); });
     connect(m_comboIntensity, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { onIntensityOrAiChanged(); });
     connect(m_chkAiEnabled, &QCheckBox::toggled, this, [this](bool) { onIntensityOrAiChanged(); });
+    connect(m_btnAiConfig, &QPushButton::clicked, this, &MainWindow::onConfigureAiClicked);
     connect(m_btnStart, &QPushButton::clicked, this, &MainWindow::onStartTestClicked);
     connect(m_btnCancel, &QPushButton::clicked, this, &MainWindow::onCancelTestClicked);
     connect(m_btnExportMd, &QPushButton::clicked, this, &MainWindow::onExportMarkdownClicked);
@@ -282,7 +306,8 @@ void MainWindow::retranslateUi() {
     m_lblLogin->setText(trBi("登录策略:", "Login Policy:"));
     m_lblDisplay->setText(trBi("显示模式:", "Display:"));
     m_lblIntensity->setText(trBi("测试强度:", "Intensity:"));
-    m_chkAiEnabled->setText(trBi("启用 AI 模式 (M2+)", "Enable AI Mode (M2+)"));
+    m_chkAiEnabled->setText(trBi("启用 AI 网关 (IP-1..IP-6)", "Enable AI Gateway (IP-1..IP-6)"));
+    m_btnAiConfig->setText(trBi("AI 配置...", "AI Config..."));
     m_chkAutoDeleteSandbox->setText(trBi("测试后删除临时沙箱（默认）", "Delete temp sandbox after run (default)"));
 
     m_btnStart->setText(trBi("开始测试", "Start Test"));
@@ -664,13 +689,65 @@ void MainWindow::onStartTestClicked() {
     }
     opts.intensity = static_cast<Intensity>(m_comboIntensity->currentData().toInt());
     opts.aiEnabled = m_chkAiEnabled->isChecked();
+    opts.aiConfig = m_aiConfig;
+    opts.aiConfig.enabled = opts.aiEnabled;
+    opts.aiModel = m_aiConfig.model;
     opts.loginStrategy = m_comboLogin->currentData().toString();
     opts.retainSandbox = !m_chkAutoDeleteSandbox->isChecked();
+    opts.aiTransportFactory = m_testAiTransportFactory;
+    opts.controlProbeFactory = m_testControlProbeFactory;
     m_cancelFlag.store(false);
     opts.cancelFlag = &m_cancelFlag;
 
     const quint64 runGen = ++m_activeRunGen;
     m_watcherRunGen = runGen;
+
+    if (m_testTakeoverCallback) {
+        opts.takeoverCallback = m_testTakeoverCallback;
+    } else if (opts.loginStrategy == QLatin1String("manual_takeover")) {
+        opts.takeoverCallback = [this, runGen](const VncTakeoverInfo &info) -> TakeoverOutcome {
+            auto done = std::make_shared<std::atomic<bool>>(false);
+            auto chosen = std::make_shared<std::atomic<int>>(static_cast<int>(TakeoverOutcome::Skipped));
+            QMetaObject::invokeMethod(this, [this, runGen, info, done, chosen]() {
+                if (m_closing || runGen != m_activeRunGen) {
+                    chosen->store(static_cast<int>(TakeoverOutcome::Cancelled));
+                    done->store(true);
+                    return;
+                }
+                QMessageBox box(this);
+                box.setWindowTitle(trBi("人工 VNC 登录接管", "Manual VNC Login Takeover"));
+                box.setText(trBi("检测到登录窗口“%1”，已暂停自动输入与 AI 外发。\n\n"
+                                 "请使用本机 VNC 客户端连接：\n"
+                                 "  地址：%2:%3（仅限 127.0.0.1）\n"
+                                 "  一次性密码：%4\n\n"
+                                 "完成登录后点击“我已完成登录”，或点击“跳过登录”。",
+                                 "Login dialog '%1' detected; automated input and AI calls are paused.\n\n"
+                                 "Connect via local VNC client:\n"
+                                 "  Address: %2:%3 (localhost only)\n"
+                                 "  One-time password: %4\n\n"
+                                 "Click 'Login Completed' after signing in, or 'Skip Login'.")
+                                .arg(info.loginWindowTitle, info.host).arg(info.port).arg(info.oneTimePassword));
+                QPushButton *btnDone = box.addButton(trBi("我已完成登录", "Login Completed"), QMessageBox::AcceptRole);
+                box.addButton(trBi("跳过登录", "Skip Login"), QMessageBox::RejectRole);
+                box.exec();
+                chosen->store(static_cast<int>(box.clickedButton() == btnDone
+                                                   ? TakeoverOutcome::Completed
+                                                   : TakeoverOutcome::Skipped));
+                done->store(true);
+            }, Qt::QueuedConnection);
+
+            int waited = 0;
+            while (!done->load() && waited < info.timeoutMs) {
+                if (m_cancelFlag.load() || m_closing) {
+                    return TakeoverOutcome::Cancelled;
+                }
+                QThread::msleep(100);
+                waited += 100;
+            }
+            if (!done->load()) return TakeoverOutcome::TimedOut;
+            return static_cast<TakeoverOutcome>(chosen->load());
+        };
+    }
 
     const QString dispBackend = m_comboDisplay->currentData().toString();
     const TestRunner::DisplayFactory customFactory = m_testDisplayFactory;
@@ -797,6 +874,45 @@ void MainWindow::onShowHostEnvClicked() {
     const HostEnvironment env = ArchProbe::probeHost();
     const QString json = QString::fromUtf8(QJsonDocument(env.toJson()).toJson(QJsonDocument::Indented));
     QMessageBox::information(this, trBi("宿主机与跨架构环境指纹", "Host & Cross-Arch Environment Fingerprint"), json);
+}
+
+void MainWindow::onConfigureAiClicked() {
+    QDialog dlg(this);
+    dlg.setWindowTitle(trBi("AI 网关配置 (OpenAI 兼容 / Ollama)", "AI Gateway Configuration (OpenAI-Compatible / Ollama)"));
+    auto *form = new QFormLayout(&dlg);
+
+    auto *edEndpoint = new QLineEdit(m_aiConfig.endpoint, &dlg);
+    auto *edModel = new QLineEdit(m_aiConfig.model, &dlg);
+    auto *edVision = new QLineEdit(m_aiConfig.visionModel, &dlg);
+    edVision->setPlaceholderText(trBi("留空则复用文本模型", "Leave empty to reuse chat model"));
+    auto *edKeyEnv = new QLineEdit(m_aiConfig.apiKeyEnvVar, &dlg);
+    auto *spVision = new QSpinBox(&dlg);
+    spVision->setRange(1, 500);
+    spVision->setValue(m_aiConfig.maxVisionCalls);
+    auto *spDepth = new QSpinBox(&dlg);
+    spDepth->setRange(1, 10);
+    spDepth->setValue(m_aiConfig.maxExploreDepth);
+
+    form->addRow(trBi("API 地址:", "Endpoint URL:"), edEndpoint);
+    form->addRow(trBi("文本模型:", "Chat Model:"), edModel);
+    form->addRow(trBi("视觉模型:", "Vision Model:"), edVision);
+    form->addRow(trBi("密钥环境变量:", "API Key Env Var:"), edKeyEnv);
+    form->addRow(trBi("最大视觉调用:", "Max Vision Calls:"), spVision);
+    form->addRow(trBi("最大探索深度:", "Max Explore Depth:"), spDepth);
+
+    auto *btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    connect(btns, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(btns, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    form->addRow(btns);
+
+    if (dlg.exec() == QDialog::Accepted) {
+        m_aiConfig.endpoint = edEndpoint->text().trimmed();
+        m_aiConfig.model = edModel->text().trimmed();
+        m_aiConfig.visionModel = edVision->text().trimmed();
+        m_aiConfig.apiKeyEnvVar = edKeyEnv->text().trimmed();
+        m_aiConfig.maxVisionCalls = spVision->value();
+        m_aiConfig.maxExploreDepth = spDepth->value();
+    }
 }
 
 } // namespace wv

@@ -219,6 +219,107 @@ KeyComboResult IDisplayDriver::sendKeyCombo(const QStringList &keys,
     return res;
 }
 
+bool IDisplayDriver::sendAsciiChar(QChar ch) {
+    const ushort u = ch.unicode();
+    if (u < 0x20 || u > 0x7e) {
+        return false;
+    }
+    static constexpr quint32 kShiftL = 0xffe1u;
+    const bool upperAlpha = (ch >= QLatin1Char('A') && ch <= QLatin1Char('Z'));
+    if (upperAlpha) {
+        if (!sendKeyDown(kShiftL)) return false;
+        const bool ok = sendKeySym(static_cast<quint32>(ch.toLower().unicode()));
+        const bool upOk = sendKeyUp(kShiftL);
+        return ok && upOk;
+    }
+    return sendKeySym(static_cast<quint32>(u));
+}
+
+bool IDisplayDriver::sendText(const QString &text,
+                              quint64 targetWindowId,
+                              const std::atomic<bool> *cancelFlag) {
+    if (text.isEmpty()) {
+        return true;
+    }
+    auto cancelled = [&]() -> bool {
+        return cancelFlag != nullptr && cancelFlag->load();
+    };
+    if (cancelled()) {
+        return false;
+    }
+
+    if (targetWindowId != 0) {
+        if (!activateWindow(targetWindowId)) {
+            return false;
+        }
+        QElapsedTimer focusTimer;
+        focusTimer.start();
+        while (activeWindow() != targetWindowId && focusTimer.elapsed() < 500) {
+            if (cancelled()) return false;
+            QThread::msleep(25);
+        }
+        if (activeWindow() != targetWindowId) {
+            return false;
+        }
+    }
+
+    bool hasNonAscii = false;
+    for (const QChar &ch : text) {
+        const ushort u = ch.unicode();
+        if (u < 0x20 || u > 0x7e) {
+            hasNonAscii = true;
+            break;
+        }
+    }
+
+    if (hasNonAscii) {
+        if (!setClipboardText(text)) {
+            return false;
+        }
+        QThread::msleep(40);
+        const KeyComboResult paste = sendKeyCombo({QStringLiteral("Ctrl"), QStringLiteral("V")},
+                                                  targetWindowId, cancelFlag);
+        if (!paste.ok) {
+            return false;
+        }
+        QThread::msleep(80);
+        return true;
+    }
+
+    // Pure printable ASCII: type char-by-char so dialogs without paste support also work.
+    // Only fall back to clipboard paste if the very first character cannot be typed (zero partial input).
+    int failedAt = -1;
+    for (int i = 0; i < text.size(); ++i) {
+        if (cancelled()) {
+            releaseAllKeys();
+            return false;
+        }
+        if (targetWindowId != 0 && activeWindow() != targetWindowId) {
+            releaseAllKeys();
+            return false;
+        }
+        if (!sendAsciiChar(text.at(i))) {
+            failedAt = i;
+            break;
+        }
+        QThread::msleep(12);
+    }
+    if (failedAt < 0) {
+        return true;
+    }
+
+    if (failedAt == 0 && setClipboardText(text)) {
+        QThread::msleep(40);
+        const KeyComboResult paste = sendKeyCombo({QStringLiteral("Ctrl"), QStringLiteral("V")},
+                                                  targetWindowId, cancelFlag);
+        if (paste.ok) {
+            QThread::msleep(80);
+            return true;
+        }
+    }
+    return false;
+}
+
 FrameBlankAnalysis IDisplayDriver::analyzeBlankness(const QImage &image) {
     FrameBlankAnalysis out;
     if (image.isNull() || image.width() <= 0 || image.height() <= 0) {

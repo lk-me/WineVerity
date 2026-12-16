@@ -1,15 +1,19 @@
 #include "engine/test_runner.h"
 
+#include "ai/ai_gateway.h"
 #include "analyzer/package_analyzer.h"
 #include "engine/case_executor.h"
 #include "engine/gui_lifecycle.h"
+#include "engine/high_explorer.h"
 #include "engine/run_finalizer.h"
 #include "engine/run_recorder.h"
 #include "engine/run_session.h"
 #include "engine/step_executor.h"
+#include "engine/vnc_takeover.h"
 #include "plan/action_registry.h"
 #include "plan/plan_compiler.h"
 #include "sandbox/l1_sandbox.h"
+#include "sandbox/prepared_package.h"
 
 #include <QFileInfo>
 
@@ -79,10 +83,11 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         return finalizer.finish(true);
     }
 
-    // 1. Static package analysis & entry selection
+    // 1. Static package analysis & content-addressed rootfs preparation (PreparedPackage)
     recorder.recordEvent(QStringLiteral("parse"), {}, {}, QStringLiteral("START"), {}, opts.inputPath);
     QString parseErr;
-    if (!PackageAnalyzer::analyze(opts.inputPath, &res.manifest, &parseErr)) {
+    PreparedPackage prepared;
+    if (!PreparedPackage::acquire(opts.inputPath, &prepared, &parseErr)) {
         res.runStatus = RunStatus::Blocked;
         res.cleanupStatus = CleanupStatus::NotNeeded;
         recorder.recordWarning(parseErr);
@@ -90,6 +95,8 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                              QStringLiteral("ANALYZE_FAILED"), parseErr);
         return finalizer.finish(true);
     }
+    res.manifest = prepared.manifest;
+    session.preparedRootfsDir = prepared.readOnlyRootfsDir;
 
     const QString baseSlug = QFileInfo(opts.inputPath).completeBaseName();
     res.appName = !res.manifest.debPackage.isEmpty() ? res.manifest.debPackage : baseSlug;
@@ -152,6 +159,56 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         (void)GuiLifecycle::appendSecondLaunchCase(&res.plan);
     }
 
+    // 2b. Initialize AI Gateway & preflight model health when AI mode is enabled (M2 Section 5.2)
+    bool aiHealthy = false;
+    if (opts.aiEnabled) {
+        AiConfig effAi = opts.aiConfig;
+        effAi.enabled = true;
+        if (!opts.aiModel.isEmpty()) {
+            effAi.model = opts.aiModel;
+        }
+        if (res.aiModel.isEmpty()) {
+            res.aiModel = effAi.model;
+        }
+        std::shared_ptr<IAiTransport> transport = opts.aiTransportFactory ? opts.aiTransportFactory() : nullptr;
+        auto gw = std::make_unique<AiGateway>(effAi, std::move(transport));
+        QString healthDetail;
+        aiHealthy = gw->checkHealth(&healthDetail, opts.cancelFlag);
+        if (!aiHealthy) {
+            if (opts.intensity == Intensity::High) {
+                res.runStatus = RunStatus::Blocked;
+                res.cleanupStatus = CleanupStatus::NotNeeded;
+                const QString msg = healthDetail.isEmpty()
+                    ? QStringLiteral("AI model unreachable during HIGH preflight")
+                    : healthDetail;
+                recorder.recordWarning(msg);
+                recorder.recordEvent(QStringLiteral("preflight"), {}, {}, QStringLiteral("BLOCKED"),
+                                     QStringLiteral("AI_UNAVAILABLE"), msg);
+                return finalizer.finish(true);
+            }
+            recorder.recordWarning(QStringLiteral("AI unavailable in LOW mode (%1); continuing with fixed plan only").arg(healthDetail));
+        } else {
+            // IP-1: Request AI-planned candidate cases and merge ONLY schema-valid additions
+            const AiPlanProposal ip1 = gw->planCandidates(res.manifest, res.plan, session.actionRegistry(), opts.cancelFlag);
+            if (ip1.ok && !ip1.candidateCases.isEmpty()) {
+                for (const TestCaseSpec &cand : ip1.candidateCases) {
+                    res.plan.cases.append(cand);
+                }
+                QList<ValidationError> mergedErrs;
+                if (!PlanCompiler::validatePlan(res.plan, &mergedErrs)) {
+                    // Roll back invalid AI-planned additions so base plan remains pristine
+                    for (int k = 0; k < ip1.candidateCases.size(); ++k) {
+                        res.plan.cases.removeLast();
+                    }
+                    recorder.recordWarning(QStringLiteral("IP-1 candidate cases failed merged plan validation; discarded"));
+                } else {
+                    recorder.recordEvent(QStringLiteral("ai_plan"), {}, {}, QStringLiteral("MERGED"), {}, ip1.detail);
+                }
+            }
+            session.setAiGateway(std::move(gw));
+        }
+    }
+
     recorder.recordEvent(QStringLiteral("plan"), {}, {}, QStringLiteral("FROZEN"), {},
                          QStringLiteral("%1 (%2 cases)").arg(res.plan.appProfile).arg(res.plan.cases.size()));
 
@@ -175,17 +232,6 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         res.cleanupStatus = CleanupStatus::NotNeeded;
         recorder.recordWarning(isoErr);
         recorder.recordEvent(QStringLiteral("preflight"), {}, {}, QStringLiteral("BLOCKED"), isoRc, isoErr);
-        return finalizer.finish(true);
-    }
-
-    if (res.plan.lifecycle != LifecycleType::Gui) {
-        res.runStatus = RunStatus::Blocked;
-        res.cleanupStatus = CleanupStatus::NotNeeded;
-        const QString msg = QStringLiteral("Lifecycle '%1' is not yet supported in M1 execution backend")
-                                .arg(toString(res.plan.lifecycle));
-        recorder.recordWarning(msg);
-        recorder.recordEvent(QStringLiteral("preflight"), {}, {}, QStringLiteral("BLOCKED"),
-                             QStringLiteral("LIFECYCLE_NOT_SUPPORTED"), msg);
         return finalizer.finish(true);
     }
 
@@ -234,10 +280,36 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         (void)caseExecutor.executeCase(*base02Spec, QStringLiteral("launch"), session, recorder);
     }
 
+    // Stage 2b: Optional localhost VNC manual login takeover when login dialog detected (M2 Section 5.3.2)
+    if (session.loginGateDetected
+        && !session.isCancelled()
+        && (opts.loginStrategy == QLatin1String("manual_takeover")
+            || opts.loginStrategy == QLatin1String("interactive"))) {
+        const VncTakeoverResult tk = VncTakeoverManager::performTakeover(session, recorder);
+        if (tk.outcome != TakeoverOutcome::Completed && !tk.detail.isEmpty()) {
+            recorder.recordWarning(tk.detail);
+        }
+    }
+
     // Stage 3: Execute steady baseline & domain cases in stable intra-stage topological order (T6)
     const QList<const TestCaseSpec *> orderedMiddle = PlanCompiler::sortStageCasesTopologically(middleSpecs);
     for (const TestCaseSpec *sp : orderedMiddle) {
         (void)caseExecutor.executeCase(*sp, QStringLiteral("execute"), session, recorder);
+    }
+
+    // Stage 3b: HIGH-intensity AI-guided dynamic exploration & LOW-replay persistence (M2 IP-2/IP-3/IP-4)
+    if (opts.intensity == Intensity::High
+        && opts.aiEnabled
+        && session.aiGateway()
+        && session.mainWindowReady
+        && !session.isCancelled()) {
+        const ExplorationSummary exp = HighIntensityExplorer::explore(
+            session, recorder, caseExecutor, *session.aiGateway());
+        res.aiExploration = exp.toJson();
+        if (exp.stoppedEarly) {
+            res.explorationStoppedEarly = true;
+            res.explorationStopReason = exp.stoppedReason;
+        }
     }
 
     if (session.functionalExecuted > 0) {

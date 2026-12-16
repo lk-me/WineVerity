@@ -13,13 +13,15 @@ struct ValidationError;
 
 struct ActionParamSchema {
     QString name;
-    QString type; // "string", "int", "bool", "key_array", "combo_array"
+    QString type; // "string", "int", "double", "bool", "int_array", "string_array", "key_array", "combo_array"
     bool required = false;
     bool nonEmpty = false;
     bool hasMin = false;
     qint64 minValue = 0;
+    double minDouble = 0.0;
     bool hasMax = false;
     qint64 maxValue = 0;
+    double maxDouble = 0.0;
     QStringList enumValues;
 };
 

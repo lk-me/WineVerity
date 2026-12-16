@@ -15,6 +15,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
+
 namespace wv {
 
 namespace {
@@ -39,6 +41,38 @@ bool probeBwrapRoOverlaySupport(const QString &bwrapPath) {
     } else {
         cached = 0;
     }
+    return cached == 1;
+}
+
+bool probeBwrapWritableOverlaySupport(const QString &bwrapPath, const QString &sandboxContainersDir) {
+    static int cached = -1;
+    if (cached >= 0) return cached == 1;
+    const QString probeBase = sandboxContainersDir + QStringLiteral("/.ovl-probe");
+    const QString low = probeBase + QStringLiteral("/low");
+    const QString up = probeBase + QStringLiteral("/up");
+    const QString wk = probeBase + QStringLiteral("/wk");
+    QDir().mkpath(low);
+    QDir().mkpath(up);
+    QDir().mkpath(wk);
+    QProcess p;
+    p.start(bwrapPath, {
+        QStringLiteral("--ro-bind"), QStringLiteral("/"), QStringLiteral("/"),
+        QStringLiteral("--dev"), QStringLiteral("/dev"),
+        QStringLiteral("--proc"), QStringLiteral("/proc"),
+        QStringLiteral("--overlay-src"), low,
+        QStringLiteral("--overlay"), up, wk, low,
+        QStringLiteral("/usr/bin/true")
+    });
+    if (p.waitForStarted(3000) && p.waitForFinished(3000) && p.exitCode() == 0) {
+        cached = 1;
+    } else {
+        if (p.state() != QProcess::NotRunning) {
+            p.kill();
+            p.waitForFinished(1000);
+        }
+        cached = 0;
+    }
+    QDir(probeBase).removeRecursively();
     return cached == 1;
 }
 
@@ -119,6 +153,25 @@ QString extractDisplayNumber(const QString &displayName) {
     return d;
 }
 
+// Restores owner rwx/rw permissions bottom-up/top-down (without following symlinks) so Linux OverlayFS
+// 0000 workdirs inside the disposable sandbox can always be removed cleanly by removeRecursively().
+void restoreWritableTree(const QString &path) {
+    struct stat st{};
+    const QByteArray native = QFile::encodeName(path);
+    if (::lstat(native.constData(), &st) != 0) return;
+    if (S_ISLNK(st.st_mode)) return;
+    if (S_ISDIR(st.st_mode)) {
+        (void)::chmod(native.constData(), 0700);
+        const QDir d(path);
+        const QStringList entries = d.entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
+        for (const QString &name : entries) {
+            restoreWritableTree(path + QLatin1Char('/') + name);
+        }
+    } else if (S_ISREG(st.st_mode)) {
+        (void)::chmod(native.constData(), 0600);
+    }
+}
+
 } // namespace
 
 L1Sandbox::L1Sandbox(QString runId)
@@ -132,6 +185,7 @@ L1Sandbox::L1Sandbox(QString runId)
     m_paths.xdgConfigDir  = root + QStringLiteral("/xdg_config");
     m_paths.xdgCacheDir   = root + QStringLiteral("/xdg_cache");
     m_paths.xdgRuntimeDir = root + QStringLiteral("/xdg_runtime");
+    m_paths.tmpDir        = root + QStringLiteral("/tmp");
     m_paths.taskFilesDir  = root + QStringLiteral("/task_files");
     m_paths.logsDir       = root + QStringLiteral("/logs");
     m_paths.wineLogPath   = m_paths.logsDir + QStringLiteral("/wine_stderr.log");
@@ -141,6 +195,13 @@ L1Sandbox::~L1Sandbox() {
     if ((m_prepared || m_rootCreated) && !m_cleanedUp) {
         QString ignored;
         (void)cleanup(false, &ignored);
+    }
+}
+
+void L1Sandbox::setPreparedRootfsDir(const QString &rootfsDir) {
+    if (!rootfsDir.isEmpty() && QFileInfo(rootfsDir).isDir()) {
+        m_paths.rootfsDir = rootfsDir;
+        m_usingExternalRootfs = true;
     }
 }
 
@@ -187,11 +248,15 @@ bool L1Sandbox::prepare(const AppManifest &manifest,
         return false;
     }
 
-    const QStringList dirs = {
-        m_paths.sandboxRoot, m_paths.rootfsDir, m_paths.containersDir,
+    QStringList dirs = {
+        m_paths.sandboxRoot, m_paths.containersDir,
         m_paths.homeDir, m_paths.xdgDataDir, m_paths.xdgConfigDir,
-        m_paths.xdgCacheDir, m_paths.xdgRuntimeDir, m_paths.taskFilesDir, m_paths.logsDir
+        m_paths.xdgCacheDir, m_paths.xdgRuntimeDir, m_paths.tmpDir,
+        m_paths.taskFilesDir, m_paths.taskFilesDir + QStringLiteral("/docs"), m_paths.logsDir
     };
+    if (!m_usingExternalRootfs) {
+        dirs.insert(1, m_paths.rootfsDir);
+    }
     for (const QString &d : dirs) {
         if (!QDir().mkpath(d)) {
             if (reasonCodeOut) *reasonCodeOut = QStringLiteral("SANDBOX_PREPARE_FAILED");
@@ -205,26 +270,30 @@ bool L1Sandbox::prepare(const AppManifest &manifest,
     }
     QFile::setPermissions(m_paths.xdgRuntimeDir,
                           QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    QFile::setPermissions(m_paths.tmpDir,
+                          QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
 
     if (manifest.inputType == QLatin1String("deb")) {
-        QProcess dpkg;
-        dpkg.start(QStringLiteral("dpkg-deb"), {QStringLiteral("-x"), manifest.inputPath, m_paths.rootfsDir});
-        if (!dpkg.waitForStarted(5000) || !dpkg.waitForFinished(180000) || dpkg.exitCode() != 0) {
-            if (reasonCodeOut) *reasonCodeOut = QStringLiteral("DEB_UNPACK_FAILED");
-            if (errorOut) {
-                *errorOut = QStringLiteral("dpkg-deb -x failed: %1")
-                                .arg(QString::fromUtf8(dpkg.readAllStandardError()).trimmed());
+        if (!m_usingExternalRootfs) {
+            QProcess dpkg;
+            dpkg.start(QStringLiteral("dpkg-deb"), {QStringLiteral("-x"), manifest.inputPath, m_paths.rootfsDir});
+            if (!dpkg.waitForStarted(5000) || !dpkg.waitForFinished(180000) || dpkg.exitCode() != 0) {
+                if (reasonCodeOut) *reasonCodeOut = QStringLiteral("DEB_UNPACK_FAILED");
+                if (errorOut) {
+                    *errorOut = QStringLiteral("dpkg-deb -x failed: %1")
+                                    .arg(QString::fromUtf8(dpkg.readAllStandardError()).trimmed());
+                }
+                return false;
             }
-            return false;
+            // Pre-create mountpoint directory inside read-only appRoot so bwrap can --bind writable containers over it
+            if (entry.layoutType == QLatin1String("exeharbor")
+                && entry.releaseMode != QLatin1String("home_xdg")
+                && !entry.appRoot.isEmpty()) {
+                QDir().mkpath(m_paths.rootfsDir + entry.appRoot + QStringLiteral("/containers"));
+            }
         }
         if (!entry.templatePath.isEmpty()) {
             m_templateSnapshotHash = hashDirectoryListing(m_paths.rootfsDir + entry.templatePath);
-        }
-        // Pre-create mountpoint directory inside read-only appRoot so bwrap can --bind writable containers over it
-        if (entry.layoutType == QLatin1String("exeharbor")
-            && entry.releaseMode != QLatin1String("home_xdg")
-            && !entry.appRoot.isEmpty()) {
-            QDir().mkpath(m_paths.rootfsDir + entry.appRoot + QStringLiteral("/containers"));
         }
     }
 
@@ -283,7 +352,7 @@ bool L1Sandbox::buildLaunchCommand(const AppManifest &manifest,
     appendHostRootMounts(bwrapArgs, skipTopDir);
     bwrapArgs << QStringLiteral("--dev") << QStringLiteral("/dev")
               << QStringLiteral("--proc") << QStringLiteral("/proc")
-              << QStringLiteral("--tmpfs") << QStringLiteral("/tmp")
+              << QStringLiteral("--bind") << m_paths.tmpDir << QStringLiteral("/tmp")
               << QStringLiteral("--bind") << m_paths.sandboxRoot << m_paths.sandboxRoot;
 
     // Bind ONLY this run's isolated X11 socket & XAUTHORITY so host :0 is unreachable
@@ -325,6 +394,74 @@ bool L1Sandbox::buildLaunchCommand(const AppManifest &manifest,
                 innerArgv[0] = entry.resolvedLauncher;
             }
         }
+    } else if (!entry.resolvedLauncher.isEmpty()) {
+        // For non-deb user inputs (.sh/.desktop/.exe) located in excluded roots (/home, /tmp, /mnt, /media),
+        // expose ONLY the launcher's dedicated subdirectory (or single file if directly in /home/<user> or /tmp) read-only.
+        const QFileInfo lfi(entry.resolvedLauncher);
+        const QString launcherAbs = lfi.canonicalFilePath().isEmpty() ? lfi.absoluteFilePath() : lfi.canonicalFilePath();
+        const bool inExcludedRoot = launcherAbs.startsWith(QLatin1String("/home/"))
+                                    || launcherAbs.startsWith(QLatin1String("/root/"))
+                                    || launcherAbs.startsWith(QLatin1String("/mnt/"))
+                                    || launcherAbs.startsWith(QLatin1String("/media/"))
+                                    || launcherAbs.startsWith(QLatin1String("/tmp/"));
+        if (inExcludedRoot && !launcherAbs.startsWith(m_paths.sandboxRoot + QLatin1Char('/')) && QFileInfo::exists(launcherAbs)) {
+            const QString parentDir = QFileInfo(launcherAbs).absolutePath();
+            const QString userHome = QDir::cleanPath(QDir::homePath());
+            const bool parentIsBroadRoot = (parentDir == QLatin1String("/")
+                                            || parentDir == QLatin1String("/tmp")
+                                            || parentDir == QLatin1String("/home")
+                                            || parentDir == QLatin1String("/root")
+                                            || parentDir == QLatin1String("/mnt")
+                                            || parentDir == QLatin1String("/media")
+                                            || parentDir == userHome);
+            if (!parentIsBroadRoot && QFileInfo(parentDir).isDir()) {
+                // Mount non-deb launcher directory with copy-on-write OverlayFS when kernel supports it
+                // so host Wine prefixes remain 100% read-only while writes land inside the disposable sandbox.
+                if (probeBwrapWritableOverlaySupport(bwrap, m_paths.containersDir)) {
+                    static std::atomic<int> s_cowWorkSeq{0};
+                    const QString cowUpper = m_paths.containersDir + QStringLiteral("/cow-upper");
+                    const QString cowWork = m_paths.containersDir
+                        + QStringLiteral("/cow-work-%1").arg(++s_cowWorkSeq);
+                    QDir().mkpath(cowUpper);
+                    QDir().mkpath(cowWork);
+                    bwrapArgs << QStringLiteral("--overlay-src") << parentDir
+                              << QStringLiteral("--overlay") << cowUpper << cowWork << parentDir;
+                } else {
+                    bwrapArgs << QStringLiteral("--ro-bind") << parentDir << parentDir;
+                }
+            } else {
+                bwrapArgs << QStringLiteral("--ro-bind") << launcherAbs << launcherAbs;
+            }
+        }
+    }
+
+    // If caller explicitly configured a custom Wine build via WINE or WINE_BUILD under an excluded root
+    // (e.g. a local developer Wine build under /home/.../wine-build), expose ONLY that directory read-only.
+    {
+        const QString userHome = QDir::cleanPath(QDir::homePath());
+        QStringList customWineRoots;
+        const QString envWineBuild = QString::fromLocal8Bit(qgetenv("WINE_BUILD")).trimmed();
+        const QString envWine = QString::fromLocal8Bit(qgetenv("WINE")).trimmed();
+        if (!envWineBuild.isEmpty() && QFileInfo(envWineBuild).isDir()) {
+            customWineRoots.append(QFileInfo(envWineBuild).absoluteFilePath());
+        }
+        if (!envWine.isEmpty() && QFileInfo(envWine).isFile()) {
+            customWineRoots.append(QFileInfo(envWine).absolutePath());
+        }
+        QSet<QString> boundCustomDirs;
+        for (const QString &dirRaw : customWineRoots) {
+            const QString dir = QDir::cleanPath(dirRaw);
+            const bool inExcluded = dir.startsWith(QLatin1String("/home/"))
+                                    || dir.startsWith(QLatin1String("/mnt/"))
+                                    || dir.startsWith(QLatin1String("/media/"));
+            const bool isBroad = (dir == QLatin1String("/") || dir == QLatin1String("/home")
+                                  || dir == QLatin1String("/mnt") || dir == QLatin1String("/media")
+                                  || dir == userHome);
+            if (inExcluded && !isBroad && !boundCustomDirs.contains(dir) && QFileInfo(dir).isDir()) {
+                bwrapArgs << QStringLiteral("--ro-bind") << dir << dir;
+                boundCustomDirs.insert(dir);
+            }
+        }
     }
 
     bwrapArgs << QStringLiteral("--die-with-parent") << QStringLiteral("--");
@@ -341,6 +478,8 @@ bool L1Sandbox::buildLaunchCommand(const AppManifest &manifest,
     env.insert(QStringLiteral("XDG_CACHE_HOME"), m_paths.xdgCacheDir);
     env.insert(QStringLiteral("XDG_RUNTIME_DIR"), m_paths.xdgRuntimeDir);
     env.insert(QStringLiteral("WV_TASK_RUN_ID"), m_runId);
+    env.insert(QStringLiteral("WV_TASK_FILES_DIR"), m_paths.taskFilesDir);
+    env.insert(QStringLiteral("WV_TASK_DOCS_DIR"), m_paths.taskFilesDir + QStringLiteral("/docs"));
     env.insert(QStringLiteral("WINEDEBUG"), QStringLiteral("err+all,+loaddll"));
 
     // For non-ExeHarbor direct_exe, assign isolated WINEPREFIX inside sandbox
@@ -385,7 +524,14 @@ bool L1Sandbox::buildHelperCommand(const AppManifest &manifest,
     args.append(helperProgram);
     args.append(helperArgs);
 
-    const QString pfx = resolveTaskPrefixPath(entry);
+    QString pfx = resolveTaskPrefixPath(entry);
+    if (entry.layoutType == QLatin1String("exeharbor")
+        && entry.releaseMode != QLatin1String("home_xdg")
+        && !entry.appRoot.isEmpty()
+        && !entry.containerKey.isEmpty()) {
+        // Match the exact in-sandbox path used by the ExeHarbor wrapper script
+        pfx = entry.appRoot + QStringLiteral("/containers/") + entry.containerKey;
+    }
     if (!pfx.isEmpty()) {
         base.environment.insert(QStringLiteral("WINEPREFIX"), pfx);
     }
@@ -442,6 +588,8 @@ CleanupStatus L1Sandbox::cleanup(bool retainDebugDir, QString *detailOut) {
         return CleanupStatus::Ok;
     }
 
+    // Restore owner permissions first (Linux overlayfs creates mode 0000 'work' subdirs)
+    restoreWritableTree(m_paths.sandboxRoot);
     const bool removed = rootDir.removeRecursively();
     if (!removed) {
         if (detailOut) *detailOut = QStringLiteral("Failed to fully remove sandbox directory: %1").arg(m_paths.sandboxRoot);

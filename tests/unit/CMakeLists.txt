@@ -52,3 +52,19 @@ target_compile_definitions(test_m1c_review_round3 PRIVATE
     WV_BUILD_DIR="${CMAKE_BINARY_DIR}"
 )
 add_test(NAME test_m1c_review_round3 COMMAND test_m1c_review_round3)
+
+add_executable(test_m1b_domain_actions test_m1b_domain_actions.cpp)
+target_link_libraries(test_m1b_domain_actions PRIVATE wineverity-core wineverity-drivers Qt5::Test)
+target_compile_definitions(test_m1b_domain_actions PRIVATE
+    WV_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    WV_BUILD_DIR="${CMAKE_BINARY_DIR}"
+)
+add_test(NAME test_m1b_domain_actions COMMAND test_m1b_domain_actions)
+
+add_executable(test_m2_probe_ai_takeover test_m2_probe_ai_takeover.cpp)
+target_link_libraries(test_m2_probe_ai_takeover PRIVATE wineverity-core wineverity-drivers Qt5::Test)
+target_compile_definitions(test_m2_probe_ai_takeover PRIVATE
+    WV_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    WV_BUILD_DIR="${CMAKE_BINARY_DIR}"
+)
+add_test(NAME test_m2_probe_ai_takeover COMMAND test_m2_probe_ai_takeover)

@@ -59,3 +59,15 @@
 - **遥测窗口与持续高负载判据（T8）**：`sample_memory_window`、`sample_cpu_window` 与 `wait_idle` 严格按生效配置采样，不静默截断计划时长；默认 `baseline_l0.json` 中 `BASE-04`（11,000 ms / 500 ms 步进，满足 5,000 ms 预热后 `>= 10` 样本）与 `BASE-05`（16,000 ms / 1,000 ms 步进，满足 15,000 ms 持续高 CPU 告警窗口）均具足量样本；`evaluateSustainedHighCpu()` 仅在连续达到 `idle_cpu_warn_duration_ms` 时触发告警，避免单点峰值误报；步骤事件明确记录 `duration_source`（`plan` / `override`）并分别报告 `process_alive` 与 `trend_determinable`。
 - **归档完整性、跨文件一致性与对比规则等价性（R5 / T3 / T7）**：`ReportWriter::publish()` 最后原子写入 `.published`；`ArchiveValidator` 除校验 `.published` 与核心产物非空外，还交叉核验 `replay_recipe.json`、`baseline_metrics.json`、`payload_locator.json` 与 `result.json` 的 `run_id`、`entry_id`、计划用例、遥测和载荷元信息一致（不一致记 `ARCHIVE_CROSS_FILE_MISMATCH`）；`ReportWriter::verifyArchivedReplay()` 要求存在合法 64 位 SHA-256 摘要（缺失记 `SOURCE_PAYLOAD_HASH_MISSING`）。`ParityComparator::compareRuns()` 按用例和步骤校验动作、断言、参数及关联阈值，规则不等价的用例标记 `NON_COMPARABLE` 并列出变更字段、排除出首次产品回归分歧，同时保留其他契约相同用例的可比性；普通历史对比仍不要求原始安装包留在原路径。
 - **无标准 File 菜单应用的适配**：`PROFILE_UTILITY_TOOL` 的 `TC-UTL-002` 前置声明了 `STANDARD_FILE_MENU`（对应带 `&File` 助记菜单栏的常规 Win32 工具及默认回归样本）。对于无标准 File 菜单的真实工具软件（如纯对话框、托盘工具或自定义无菜单栏界面），应在应用级 Profile（`profiles/apps/<app>/...`）中声明适配条件或替换为该应用真实可观测的快捷键/控件交互断言，禁止假设所有工具均具备相同菜单。
+
+---
+
+## 5. 应用级继承模板、领域动作、视觉断言与 M2 运行时探针契约（M1b + M2）
+
+- **应用级 Profile 继承（`extends`）**：`PlanCompiler` 与 `scripts/validate_profiles.py` 递归加载 `profiles/apps/**/*.json`；子模板可通过 `"extends": "<parent_profile_id>"` 继承父模板的 `default_lifecycle`、`thresholds` 与全部用例，按相同 `case_id` 精确覆写目标用例（例如 [profiles/apps/wps/writer.json](../profiles/apps/wps/writer.json) 的 `APP_WPS_WRITER` 继承 `PROFILE_OFFICE` 并细化 WPS `TC-OFF-001` 与 `ready_timeout_ms`），且自动分类时给予子模板 `+15` 特异度加分。
+- **37 个已实现注册动作（共 38 个契约动作，仅 M3 `vm_restore_snapshot` 预留 `implemented: false`）**：
+  - **文档回读（B01 / B04）**：`type_text`、`type_unique_token`、`save_document_to_task_dir`、`close_and_reopen_document`、`assert_document_contains_token`（支持 OOXML `.docx`/`.xlsx`/`.pptx`、ODF、RTF、UTF-16/UTF-8 文本与可选 UI 剪贴板回读）、`export_secondary_format`、`assert_file_nonempty`（校验 `%PDF-` / ZIP `PK\x03\x04` 魔数与最小字节数）。
+  - **本地 Mock 网络与端口观测**：`start_mock_http_server`、`assert_mock_http_hit`、`trigger_mock_download`、`assert_download_sha256`、`scan_task_listening_ports`（基于任务 PID `/proc/<pid>/fd` + `/proc/net/{tcp,tcp6,unix}`）。
+  - **多生命周期策略（`LifecycleStrategy`）**：统一支持 `GUI`、`TRAY`、`SERVICE`、`CLI` 四类应用就绪、响应与优雅退出适配（服务类自动将基线能力收敛至 `process_monitor` 而非 X11 窗口句柄）。
+  - **视觉基准匹配（B05 / P3）**：`assert_visual_match` 基于 `ImageDiff`（SSIM / diffRatio / pHash Hamming）输出 `_diff.png` 三联差异热力图；参考图缺失时按可选 `SKIP` / 必测 `BLOCKED`（`REFERENCE_IMAGE_MISSING`）处理。
+  - **HIGH 强度限时压测与运行时探索（M2）**：`stress_hotkey_burst` 与 `stress_approved_controls` 严格禁止在 `LOW` 模式执行，受 `stress_profile`（`rate_hz` / `duration_ms` / `cooldown_observe_ms` / `stop_on_focus_loss`）与 `PrivacyGuard` 实时约束；动态探索生成的 `TC-AI-EXP-*` 用例独立统计不污染固定覆盖率分母，并沉淀为强制剥离 `stress_profile` 的 `LOW` 安全回放模板（`replay_bundle/dynamic_cases.json` / `--export-dynamic-profile`）。

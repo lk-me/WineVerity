@@ -25,7 +25,11 @@ add_library(wineverity-core STATIC
     monitor/telemetry_monitor.cpp
     sandbox/l1_sandbox.h
     sandbox/l1_sandbox.cpp
+    sandbox/prepared_package.h
+    sandbox/prepared_package.cpp
     engine/display_driver_base.cpp
+    engine/mock_http_server.h
+    engine/mock_http_server.cpp
     engine/step_result.h
     engine/run_session.h
     engine/run_session.cpp
@@ -37,14 +41,34 @@ add_library(wineverity-core STATIC
     engine/step_executor.cpp
     engine/gui_lifecycle.h
     engine/gui_lifecycle.cpp
+    engine/lifecycle_strategy.h
+    engine/lifecycle_strategy.cpp
     engine/ui_actions.h
     engine/ui_actions.cpp
+    engine/document_actions.h
+    engine/document_actions.cpp
+    engine/network_actions.h
+    engine/network_actions.cpp
+    engine/stress_actions.h
+    engine/stress_actions.cpp
+    engine/high_explorer.h
+    engine/high_explorer.cpp
+    engine/vnc_takeover.h
+    engine/vnc_takeover.cpp
     engine/telemetry_actions.h
     engine/telemetry_actions.cpp
     engine/case_executor.h
     engine/case_executor.cpp
     engine/test_runner.h
     engine/test_runner.cpp
+    probe/control_probe.h
+    probe/control_probe.cpp
+    probe/som_annotator.h
+    probe/som_annotator.cpp
+    ai/privacy_guard.h
+    ai/privacy_guard.cpp
+    ai/ai_gateway.h
+    ai/ai_gateway.cpp
     parity/image_diff.h
     parity/image_diff.cpp
     parity/parity_comparator.h

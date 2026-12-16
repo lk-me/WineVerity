@@ -3,6 +3,7 @@
 #include "display/xephyr_display_driver.h"
 #include "display/xvfb_display_driver.h"
 #include "engine/test_runner.h"
+#include "engine/vnc_takeover.h"
 #include "parity/parity_comparator.h"
 #include "report/report_writer.h"
 
@@ -15,6 +16,8 @@
 #include <atomic>
 #include <csignal>
 #include <cstdio>
+#include <poll.h>
+#include <unistd.h>
 
 namespace {
 
@@ -39,7 +42,16 @@ void printUsage() {
         "    --profiles-dir <dir>        Directory containing profile JSON templates\n"
         "    --report-dir <dir>          Base directory for output run reports\n"
         "    --intensity <low|high>      Test intensity (default: low; high requires --ai)\n"
-        "    --ai                        Enable AI mode (M2+)\n"
+        "    --ai                        Enable AI mode (IP-1..IP-4, IP-6)\n"
+        "    --ai-endpoint <url>         OpenAI-compatible / Ollama API base URL\n"
+        "    --ai-model <name>           Text/chat model name\n"
+        "    --ai-vision-model <name>    Multimodal VLM model name (optional)\n"
+        "    --ai-api-key-env <VAR>      Environment variable holding API key\n"
+        "    --max-vision-calls <N>      Max VLM calls per run (default: 80)\n"
+        "    --max-explore-depth <N>     Max HIGH exploration depth (default: 4)\n"
+        "    --export-dynamic-profile <path>  Save AI-discovered cases as LOW replay profile\n"
+        "    --login <skip|manual_takeover|interactive>  Login gate strategy\n"
+        "    --vnc-timeout-ms <N>        Manual VNC login takeover timeout (default: 180000)\n"
         "    --keep-sandbox              Retain temporary sandbox after teardown\n"
         "    --verify-second-launch      Re-launch once reusing same task prefix\n"
         "    --exit-action <wm_close|return_key>\n"
@@ -161,6 +173,10 @@ int main(int argc, char **argv) {
             std::fputs("ERROR: run requires an input path\n", stderr);
             return 2;
         }
+        if (args[2] == QLatin1String("-h") || args[2] == QLatin1String("--help")) {
+            printUsage();
+            return 0;
+        }
         wv::RunOptions opts;
         opts.inputPath = args[2];
         opts.profilesDir = resolveDefaultProfilesDir();
@@ -197,6 +213,32 @@ int main(int argc, char **argv) {
                 }
             } else if (a == QLatin1String("--ai")) {
                 opts.aiEnabled = true;
+                opts.aiConfig.enabled = true;
+            } else if (a == QLatin1String("--ai-endpoint")) {
+                if (!nextVal(&opts.aiConfig.endpoint)) return 2;
+            } else if (a == QLatin1String("--ai-model")) {
+                if (!nextVal(&opts.aiConfig.model)) return 2;
+                opts.aiModel = opts.aiConfig.model;
+            } else if (a == QLatin1String("--ai-vision-model")) {
+                if (!nextVal(&opts.aiConfig.visionModel)) return 2;
+            } else if (a == QLatin1String("--ai-api-key-env")) {
+                if (!nextVal(&opts.aiConfig.apiKeyEnvVar)) return 2;
+            } else if (a == QLatin1String("--max-vision-calls")) {
+                QString v;
+                if (!nextVal(&v)) return 2;
+                opts.aiConfig.maxVisionCalls = std::max(1, v.toInt());
+            } else if (a == QLatin1String("--max-explore-depth")) {
+                QString v;
+                if (!nextVal(&v)) return 2;
+                opts.aiConfig.maxExploreDepth = std::max(1, v.toInt());
+            } else if (a == QLatin1String("--export-dynamic-profile")) {
+                if (!nextVal(&opts.exportDynamicProfilePath)) return 2;
+            } else if (a == QLatin1String("--login")) {
+                if (!nextVal(&opts.loginStrategy)) return 2;
+            } else if (a == QLatin1String("--vnc-timeout-ms")) {
+                QString v;
+                if (!nextVal(&v)) return 2;
+                opts.vncTakeoverTimeoutMs = std::max(5000, v.toInt());
             } else if (a == QLatin1String("--keep-sandbox")) {
                 opts.retainSandbox = true;
             } else if (a == QLatin1String("--verify-second-launch")) {
@@ -223,6 +265,44 @@ int main(int argc, char **argv) {
             }
         }
 
+        if (opts.loginStrategy == QLatin1String("manual_takeover")
+            || opts.loginStrategy == QLatin1String("interactive")) {
+            opts.takeoverCallback = [](const wv::VncTakeoverInfo &info) -> wv::TakeoverOutcome {
+                std::fprintf(stderr,
+                             "\n=== WineVerity Manual Login Takeover ===\n"
+                             "Login dialog  : %s\n"
+                             "VNC address   : %s:%d (localhost only)\n"
+                             "One-time pass : %s\n"
+                             "Press ENTER after completing login, or type 'skip' + ENTER to skip: ",
+                             qPrintable(info.loginWindowTitle),
+                             qPrintable(info.host), info.port,
+                             qPrintable(info.oneTimePassword));
+                std::fflush(stderr);
+
+                int remaining = info.timeoutMs;
+                while (remaining > 0) {
+                    if (g_cancelFlag.load()) return wv::TakeoverOutcome::Cancelled;
+                    pollfd pfd{};
+                    pfd.fd = STDIN_FILENO;
+                    pfd.events = POLLIN;
+                    const int rc = ::poll(&pfd, 1, 200);
+                    if (rc > 0 && (pfd.revents & POLLIN)) {
+                        char line[64] = {};
+                        if (std::fgets(line, sizeof(line), stdin)) {
+                            const QString ans = QString::fromUtf8(line).trimmed().toLower();
+                            if (ans == QLatin1String("skip") || ans == QLatin1String("s")) {
+                                return wv::TakeoverOutcome::Skipped;
+                            }
+                            return wv::TakeoverOutcome::Completed;
+                        }
+                        return wv::TakeoverOutcome::Skipped;
+                    }
+                    remaining -= 200;
+                }
+                return wv::TakeoverOutcome::TimedOut;
+            };
+        }
+
         wv::TestRunner runner([displayBackend](const QString &workDir) -> wv::IDisplayDriver * {
             if (displayBackend.compare(QLatin1String("xephyr"), Qt::CaseInsensitive) == 0) {
                 return new wv::XephyrDisplayDriver(workDir);
@@ -244,6 +324,12 @@ int main(int argc, char **argv) {
                 {"summary", outcome.result.summary.toJson()},
                 {"telemetry", outcome.result.telemetry.toJson()},
             };
+            if (!outcome.result.aiExploration.isEmpty()) {
+                out.insert(QStringLiteral("ai_exploration"), outcome.result.aiExploration);
+            }
+            if (!outcome.result.aiDiagnostics.isEmpty()) {
+                out.insert(QStringLiteral("ai_diagnostics"), outcome.result.aiDiagnostics);
+            }
             printJson(out);
         } else {
             std::printf("Run ID        : %s\n", qPrintable(outcome.result.runId));

@@ -19,7 +19,12 @@ namespace wv {
 struct StepExecutionContext {
     QString caseId;
     bool requiredCase = true;
+    const TestCaseSpec *currentCase = nullptr;
     QHash<QString, QImage> boundFrames;
+    QHash<QString, QString> boundStrings;
+    QHash<QString, QRect> boundRects;
+    QString activeDocumentPath;
+    QString lastDocumentFilename;
     bool observedMenuOpened = false;
     bool observedMenuClosedAfterOpen = false;
     bool gracefulExitDispatched = false;

@@ -15,6 +15,7 @@ struct SandboxPaths {
     QString xdgConfigDir;
     QString xdgCacheDir;
     QString xdgRuntimeDir;
+    QString tmpDir;         // task-private writable /tmp shared by target app & in-sandbox helpers (wineserver socket)
     QString taskFilesDir;
     QString logsDir;
     QString wineLogPath;
@@ -41,6 +42,9 @@ public:
 
     // Preflight checks bwrap availability & mount namespace readiness without host fallback.
     static bool preflightIsolation(QString *reasonCodeOut, QString *errorOut);
+
+    // Optional pre-extracted read-only rootfs from PreparedPackage cache (never mutated or deleted by cleanup).
+    void setPreparedRootfsDir(const QString &rootfsDir);
 
     // Extracts deb (if deb input) into isolated rootfs and creates task-only writable directories.
     bool prepare(const AppManifest &manifest,
@@ -82,6 +86,7 @@ private:
     bool m_rootCreated = false;
     bool m_prepared = false;
     bool m_cleanedUp = false;
+    bool m_usingExternalRootfs = false;
     QString m_templateSnapshotHash;
 };
 

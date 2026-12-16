@@ -4,6 +4,7 @@
 #include "report/report_writer.h"
 
 #include <QDateTime>
+#include <QDir>
 #include <QFileInfo>
 #include <QStandardPaths>
 
@@ -60,6 +61,12 @@ RunSession::RunSession(RunOptions opts, TestRunner::DisplayFactory displayFactor
     profilesDir = m_options.profilesDir.isEmpty()
         ? QStringLiteral("profiles")
         : m_options.profilesDir;
+
+    if (m_options.controlProbeFactory) {
+        m_controlProbe.reset(m_options.controlProbeFactory());
+    } else {
+        m_controlProbe = std::make_unique<Win32ControlProbe>();
+    }
 }
 
 RunSession::~RunSession() {
@@ -139,7 +146,47 @@ void RunSession::refreshAvailableCapabilities() {
     if (!m_options.disableProcessTelemetry) {
         availableCaps.insert(QStringLiteral("process_monitor"));
         availableCaps.insert(QStringLiteral("memory_telemetry"));
+        availableCaps.insert(QStringLiteral("port_monitor"));
+        availableCaps.insert(QStringLiteral("network_probe"));
     }
+    availableCaps.insert(QStringLiteral("mock_http_server"));
+    if (m_controlProbe && m_controlProbe->isAvailable()) {
+        availableCaps.insert(QStringLiteral("control_probe"));
+    }
+    if (m_options.loginStrategy == QLatin1String("manual_takeover")
+        || m_options.loginStrategy == QLatin1String("interactive")) {
+        availableCaps.insert(QStringLiteral("login_session"));
+    }
+}
+
+MockHttpServer *RunSession::ensureMockHttpServer(QString *errorOut) {
+    if (errorOut) errorOut->clear();
+    if (!m_mockHttp) {
+        m_mockHttp = std::make_unique<MockHttpServer>();
+    }
+    if (!m_mockHttp->isRunning()) {
+        if (!m_mockHttp->start(errorOut)) {
+            return nullptr;
+        }
+        runtimeVars.insert(QStringLiteral("MOCK_HTTP_URL"), m_mockHttp->baseUrl());
+    }
+    return m_mockHttp.get();
+}
+
+QString RunSession::taskDocsDir() const {
+    const QString docsDir = m_sandbox.paths().taskFilesDir + QStringLiteral("/docs");
+    QDir().mkpath(docsDir);
+    return docsDir;
+}
+
+QString RunSession::expandVariables(const QString &input) const {
+    QString out = input;
+    for (auto it = runtimeVars.constBegin(); it != runtimeVars.constEnd(); ++it) {
+        out.replace(QStringLiteral("${%1}").arg(it.key()), it.value());
+    }
+    out.replace(QStringLiteral("${TASK_DIR}"), m_sandbox.paths().taskFilesDir);
+    out.replace(QStringLiteral("${DOC_DIR}"), m_sandbox.paths().taskFilesDir + QStringLiteral("/docs"));
+    return out;
 }
 
 CleanupStatus RunSession::reclaimResources() {
@@ -148,6 +195,10 @@ CleanupStatus RunSession::reclaimResources() {
     }
     resourcesReclaimed = true;
 
+    if (m_mockHttp) {
+        m_mockHttp->stop();
+        m_mockHttp.reset();
+    }
     if (m_display) {
         m_display->releaseAllKeys();
     }

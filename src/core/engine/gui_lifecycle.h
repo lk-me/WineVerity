@@ -16,6 +16,12 @@ public:
     static bool isSplashWindow(const WindowInfo &w);
     static bool isLoginDialogWindow(const WindowInfo &w);
 
+    // Ensures session.mainWindow still exists in display->listWindows(). If the initial
+    // splash/launcher shell window was closed and replaced by a live successor main window
+    // (common in multi-stage commercial apps such as WPS Office), rebinds cleanly to the successor.
+    // Never replaces a window that still exists (preserves ANR/hang detection).
+    static bool ensureLiveMainWindow(RunSession &session, RunRecorder *recorder = nullptr);
+
     static void registerActions(StepExecutor &executor);
 
     // Individual step handlers (also directly testable)

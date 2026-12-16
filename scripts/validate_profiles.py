@@ -77,6 +77,29 @@ def validate_step_against_registry(path: Path, cid: str, sid: str, step: dict,
                 if "max" in ps and val > ps["max"]:
                     errors.append(f"{path}/{cid}/{sid}/steps.{pname}: {val} > max {ps['max']}")
                     ok = False
+        elif ptype == "double":
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                errors.append(f"{path}/{cid}/{sid}/steps.{pname}: must be number")
+                ok = False
+            else:
+                if "min" in ps and val < ps["min"]:
+                    errors.append(f"{path}/{cid}/{sid}/steps.{pname}: {val} < min {ps['min']}")
+                    ok = False
+                if "max" in ps and val > ps["max"]:
+                    errors.append(f"{path}/{cid}/{sid}/steps.{pname}: {val} > max {ps['max']}")
+                    ok = False
+        elif ptype == "int_array":
+            if not isinstance(val, list):
+                errors.append(f"{path}/{cid}/{sid}/steps.{pname}: must be array of integers")
+                ok = False
+            elif ps.get("non_empty") and not val:
+                errors.append(f"{path}/{cid}/{sid}/steps.{pname}: must not be empty")
+                ok = False
+            else:
+                for idx, item in enumerate(val):
+                    if not is_strict_int(item):
+                        errors.append(f"{path}/{cid}/{sid}/steps.{pname}[{idx}]: entry must be integer")
+                        ok = False
         elif ptype == "bool":
             if not isinstance(val, bool):
                 errors.append(f"{path}/{cid}/{sid}/steps.{pname}: must be boolean")
@@ -145,7 +168,9 @@ def validate_all(profiles_dir: Path) -> int:
     valid_keys = set(registry.get("valid_keys", []))
     actions = registry["actions"]
 
-    paths = sorted(p for p in profiles_dir.glob("*.json") if p.name != "action_registry.json")
+    root_paths = sorted(p for p in profiles_dir.glob("*.json") if p.name != "action_registry.json")
+    app_paths = sorted((profiles_dir / "apps").rglob("*.json")) if (profiles_dir / "apps").is_dir() else []
+    paths = root_paths + app_paths
     if not paths:
         print("ERROR: no profile json files found", file=sys.stderr)
         return 1
@@ -158,6 +183,14 @@ def validate_all(profiles_dir: Path) -> int:
     baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
     baseline_ids = {c["case_id"] for c in baseline.get("cases", [])}
 
+    # Index root profile case IDs so app-level profiles using "extends" can reference/override parent cases
+    profile_case_ids = {}
+    for rp in root_paths:
+        rdata = json.loads(rp.read_text(encoding="utf-8"))
+        pid = rdata.get("profile_id")
+        if pid:
+            profile_case_ids[pid] = {c.get("case_id") for c in rdata.get("cases", []) if c.get("case_id")}
+
     global_ids = set()
     errors = []
 
@@ -168,13 +201,21 @@ def validate_all(profiles_dir: Path) -> int:
         if not data.get("profile_id"):
             errors.append(f"{path}: missing profile_id")
 
+        extends_id = data.get("extends")
+        parent_ids = set()
+        if extends_id is not None:
+            if not isinstance(extends_id, str) or extends_id not in profile_case_ids:
+                errors.append(f"{path}: unknown extends profile_id={extends_id!r}")
+            else:
+                parent_ids = profile_case_ids[extends_id]
+
         cases = data.get("cases")
         if not isinstance(cases, list) or not cases:
             errors.append(f"{path}: cases must be a non-empty list")
             continue
 
         local_ids = {c.get("case_id") for c in cases}
-        known_ids = local_ids | baseline_ids
+        known_ids = local_ids | baseline_ids | parent_ids
         deps_map = {}
 
         for idx, case in enumerate(cases):
@@ -182,9 +223,10 @@ def validate_all(profiles_dir: Path) -> int:
             if not isinstance(cid, str) or not cid.strip():
                 errors.append(f"{path}#{idx}: missing case_id")
                 continue
-            if cid in global_ids:
+            if cid in global_ids and cid not in parent_ids:
                 errors.append(f"{path}/{cid}: duplicate case_id")
-            global_ids.add(cid)
+            if extends_id is None:
+                global_ids.add(cid)
 
             if not isinstance(case.get("name"), str) or not case["name"].strip():
                 errors.append(f"{path}/{cid}: missing name")
