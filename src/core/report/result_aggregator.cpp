@@ -1,5 +1,6 @@
 #include "report/result_aggregator.h"
 
+#include <QHash>
 #include <QSet>
 
 namespace wv {
@@ -45,6 +46,123 @@ QString formatRatio(int num, int den) {
     if (den <= 0) return QStringLiteral("N/A");
     const double pct = (100.0 * static_cast<double>(num)) / static_cast<double>(den);
     return QStringLiteral("%1/%2 (%3%)").arg(num).arg(den).arg(pct, 0, 'f', 1);
+}
+
+QList<CaseResult> buildAlignedCaseResults(const RunResult &run) {
+    const QString platform = run.targetPlatform.isEmpty() ? QStringLiteral("WINE") : run.targetPlatform;
+
+    // 1. Deduplicate observed results by case_id (retries keep events, counted once, ALWAYS preserving confirmed FAIL)
+    QHash<QString, CaseResult> observedById;
+    QStringList observedOrder;
+    for (const auto &cr : run.cases) {
+        if (cr.caseId.isEmpty()) continue;
+        auto it = observedById.find(cr.caseId);
+        if (it == observedById.end()) {
+            observedById.insert(cr.caseId, cr);
+            observedOrder.append(cr.caseId);
+        } else {
+            if (it.value().status == CaseStatus::Fail) {
+                for (const QString &ev : cr.evidencePaths) {
+                    if (!it.value().evidencePaths.contains(ev)) {
+                        it.value().evidencePaths.append(ev);
+                    }
+                }
+            } else if (cr.status == CaseStatus::Fail) {
+                CaseResult merged = cr;
+                for (const QString &ev : it.value().evidencePaths) {
+                    if (!merged.evidencePaths.contains(ev)) {
+                        merged.evidencePaths.prepend(ev);
+                    }
+                }
+                it.value() = merged;
+            } else if (cr.status == CaseStatus::Pass && it.value().status != CaseStatus::Pass) {
+                it.value() = cr;
+            }
+        }
+    }
+
+    QList<CaseResult> aligned;
+    if (run.plan.cases.isEmpty()) {
+        // When plan compilation failed before freezing (plan empty and cases empty), return empty (no fake coverage).
+        // When legacy/direct RunResult fixtures populate run.cases without run.plan.cases, preserve deduplicated cases.
+        aligned.reserve(observedOrder.size());
+        for (const QString &cid : observedOrder) {
+            aligned.append(observedById.value(cid));
+        }
+        return aligned;
+    }
+
+    // 2. Align strictly against frozen run.plan.cases (FIXED / MANUAL / AI_PLANNED),
+    // enforcing shared platform/lifecycle applicability (R3) and backfilling missing rows.
+    QSet<QString> handledIds;
+    aligned.reserve(run.plan.cases.size());
+    for (const TestCaseSpec &spec : run.plan.cases) {
+        if (spec.caseId.isEmpty() || handledIds.contains(spec.caseId)) {
+            continue;
+        }
+        handledIds.insert(spec.caseId);
+
+        const ApplicabilityResult app = ResultAggregator::evaluateApplicability(spec, platform, run.plan.lifecycle);
+        if (!app.applicable) {
+            CaseResult naRow;
+            naRow.caseId = spec.caseId;
+            naRow.name = spec.name;
+            naRow.category = spec.category;
+            naRow.severity = spec.severity;
+            naRow.required = spec.required;
+            naRow.source = spec.source;
+            naRow.status = CaseStatus::NotApplicable;
+            naRow.reasonCode = app.reasonCode;
+            naRow.detail = app.detail;
+            aligned.append(naRow);
+            continue;
+        }
+
+        auto it = observedById.constFind(spec.caseId);
+        if (it != observedById.constEnd()) {
+            CaseResult cr = it.value();
+            if (cr.name.isEmpty()) cr.name = spec.name;
+            cr.category = spec.category;
+            cr.severity = spec.severity;
+            cr.required = spec.required;
+            cr.source = spec.source;
+            aligned.append(cr);
+        } else {
+            CaseResult backfilled;
+            backfilled.caseId = spec.caseId;
+            backfilled.name = spec.name;
+            backfilled.category = spec.category;
+            backfilled.severity = spec.severity;
+            backfilled.required = spec.required;
+            backfilled.source = spec.source;
+            backfilled.durationMs = 0;
+            backfilled.assertionsPassed = 0;
+            backfilled.assertionsFailed = 0;
+
+            if (run.runStatus == RunStatus::Cancelled) {
+                backfilled.status = CaseStatus::Skip;
+                backfilled.reasonCode = QStringLiteral("CANCELLED");
+                backfilled.detail = QStringLiteral("Not executed because run was cancelled");
+            } else {
+                backfilled.status = spec.required ? CaseStatus::Blocked : CaseStatus::Skip;
+                backfilled.reasonCode = QStringLiteral("RUN_ENDED_BEFORE_EXECUTION");
+                backfilled.detail = QStringLiteral("Not executed because run ended early (run_status=%1)")
+                                        .arg(toString(run.runStatus));
+            }
+            aligned.append(backfilled);
+        }
+    }
+
+    // 3. Append runtime-expanded dynamic cases separately without inflating fixed plan denominator
+    for (const QString &cid : observedOrder) {
+        if (handledIds.contains(cid)) continue;
+        const CaseResult &cr = observedById.value(cid);
+        if (isDynamicSource(cr.source)) {
+            handledIds.insert(cid);
+            aligned.append(cr);
+        }
+    }
+    return aligned;
 }
 
 } // namespace
@@ -196,6 +314,41 @@ QJsonObject RunResult::toJson() const {
     };
 }
 
+ApplicabilityResult ResultAggregator::evaluateApplicability(const TestCaseSpec &spec,
+                                                              const QString &targetPlatform,
+                                                              LifecycleType lifecycle) {
+    ApplicabilityResult res;
+    const QString platform = targetPlatform.isEmpty() ? QStringLiteral("WINE") : targetPlatform;
+
+    if (!spec.platforms.isEmpty() && !spec.platforms.contains(platform)) {
+        res.applicable = false;
+        res.reasonCode = QStringLiteral("PLATFORM_NOT_APPLICABLE");
+        res.detail = QStringLiteral("Case platforms [%1] do not include target platform '%2'")
+                         .arg(spec.platforms.join(QStringLiteral(", ")), platform);
+        return res;
+    }
+
+    if (lifecycle == LifecycleType::Cli) {
+        const bool needsGui = spec.requiresCaps.contains(QStringLiteral("display_capture"))
+                              || spec.requiresCaps.contains(QStringLiteral("window_match"))
+                              || spec.requiresCaps.contains(QStringLiteral("window_control"))
+                              || spec.requiresCaps.contains(QStringLiteral("window_ping"));
+        if (needsGui) {
+            res.applicable = false;
+            res.reasonCode = QStringLiteral("LIFECYCLE_NOT_APPLICABLE");
+            res.detail = QStringLiteral("GUI window/display check is not applicable to CLI lifecycle");
+            return res;
+        }
+    }
+
+    return res;
+}
+
+void ResultAggregator::reconcileWithFrozenPlan(RunResult *run) {
+    if (!run || run->plan.cases.isEmpty()) return;
+    run->cases = buildAlignedCaseResults(*run);
+}
+
 AggregatedSummary ResultAggregator::aggregate(const RunResult &run) {
     AggregatedSummary out;
 
@@ -216,13 +369,8 @@ AggregatedSummary ResultAggregator::aggregate(const RunResult &run) {
         out.defectsBySeverity.insert(s, 0);
     }
 
-    QSet<QString> seenCases;
-    for (const auto &cr : run.cases) {
-        if (seenCases.contains(cr.caseId)) {
-            continue; // v0.2: each case_id counted once
-        }
-        seenCases.insert(cr.caseId);
-
+    const QList<CaseResult> alignedCases = buildAlignedCaseResults(run);
+    for (const auto &cr : alignedCases) {
         if (isDynamicSource(cr.source)) {
             tallyBucket(&out.dynamicTotal, cr.status);
             tallyBucket(&out.dynamicByCategory[cr.category], cr.status);

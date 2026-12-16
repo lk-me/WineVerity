@@ -1,0 +1,37 @@
+#pragma once
+
+#include "engine/step_executor.h"
+
+#include <QSet>
+
+namespace wv {
+
+// Implements GUI application lifecycle actions: sandbox/display prepare,
+// launch, candidate window discovery, window-size readiness assertion (R1),
+// login-dialog recognition (R2), graceful exit dispatch & residual verification (R4),
+// and optional second launch reusing the same task WINEPREFIX.
+class GuiLifecycle {
+public:
+    static bool isWineInfraWindow(const WindowInfo &w, const QSet<qint64> &wineInfraPids);
+    static bool isSplashWindow(const WindowInfo &w);
+    static bool isLoginDialogWindow(const WindowInfo &w);
+
+    static void registerActions(StepExecutor &executor);
+
+    // Individual step handlers (also directly testable)
+    static StepResult prepareSandbox(const StepSpec &step, StepExecutionContext &ctx, RunSession &session, RunRecorder &recorder);
+    static StepResult verifyOriginalEntry(const StepSpec &step, StepExecutionContext &ctx, RunSession &session, RunRecorder &recorder);
+    static StepResult assertRuntimeReady(const StepSpec &step, StepExecutionContext &ctx, RunSession &session, RunRecorder &recorder);
+
+    static StepResult launchOriginalEntry(const StepSpec &step, StepExecutionContext &ctx, RunSession &session, RunRecorder &recorder);
+    static StepResult waitBusinessReady(const StepSpec &step, StepExecutionContext &ctx, RunSession &session, RunRecorder &recorder);
+    static StepResult assertWindowReady(const StepSpec &step, StepExecutionContext &ctx, RunSession &session, RunRecorder &recorder);
+
+    static StepResult requestGracefulExit(const StepSpec &step, StepExecutionContext &ctx, RunSession &session, RunRecorder &recorder);
+    static StepResult assertCleanExitAndZeroZombies(const StepSpec &step, StepExecutionContext &ctx, RunSession &session, RunRecorder &recorder);
+
+    // Optional second launch reusing the same isolated task prefix (9.2 / A01)
+    static bool appendSecondLaunchCase(TestPlan *plan);
+};
+
+} // namespace wv

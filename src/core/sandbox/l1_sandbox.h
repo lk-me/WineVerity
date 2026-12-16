@@ -37,6 +37,7 @@ public:
     const QString &runId() const { return m_runId; }
     const SandboxPaths &paths() const { return m_paths; }
     bool isPrepared() const { return m_prepared; }
+    bool hasAllocatedResources() const { return m_prepared || m_rootCreated; }
 
     // Preflight checks bwrap availability & mount namespace readiness without host fallback.
     static bool preflightIsolation(QString *reasonCodeOut, QString *errorOut);
@@ -78,6 +79,7 @@ public:
 private:
     QString m_runId;
     SandboxPaths m_paths;
+    bool m_rootCreated = false;
     bool m_prepared = false;
     bool m_cleanedUp = false;
     QString m_templateSnapshotHash;

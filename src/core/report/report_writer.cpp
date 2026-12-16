@@ -1,11 +1,13 @@
 #include "report/report_writer.h"
 
 #include "arch/arch_probe.h"
+#include "report/archive_validator.h"
 
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QUuid>
@@ -16,29 +18,101 @@ namespace wv {
 
 namespace {
 
-bool writeFileAtomic(const QString &path, const QByteArray &bytes, QString *errorOut) {
-    const QString tmpPath = path + QStringLiteral(".tmp.%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(8));
-    QFile f(tmpPath);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        if (errorOut) *errorOut = QStringLiteral("Cannot open temporary file for write: %1").arg(tmpPath);
-        return false;
+class DefaultReportStorage final : public IReportStorage {
+public:
+    bool ensureDir(const QString &dirPath, QString *errorOut) override {
+        if (errorOut) errorOut->clear();
+        if (dirPath.isEmpty()) {
+            if (errorOut) *errorOut = QStringLiteral("Report directory path is empty");
+            return false;
+        }
+        const QFileInfo fi(dirPath);
+        if (fi.exists() && !fi.isDir()) {
+            if (errorOut) *errorOut = QStringLiteral("Path exists and is not a directory: %1").arg(dirPath);
+            return false;
+        }
+        if (!QDir().mkpath(dirPath)) {
+            if (errorOut) *errorOut = QStringLiteral("Failed to create directory: %1").arg(dirPath);
+            return false;
+        }
+        if (!QFileInfo(dirPath).isDir() || !QFileInfo(dirPath).isWritable()) {
+            if (errorOut) *errorOut = QStringLiteral("Directory is not writable: %1").arg(dirPath);
+            return false;
+        }
+        return true;
     }
-    if (f.write(bytes) != bytes.size() || !f.flush()) {
+
+    bool appendBytes(const QString &filePath, const QByteArray &bytes, QString *errorOut) override {
+        if (errorOut) errorOut->clear();
+        QFile f(filePath);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Append)) {
+            if (errorOut) *errorOut = QStringLiteral("Cannot open file for append: %1 (%2)").arg(filePath, f.errorString());
+            return false;
+        }
+        if (f.write(bytes) != bytes.size() || !f.flush()) {
+            const QString err = f.errorString();
+            f.close();
+            if (errorOut) *errorOut = QStringLiteral("Failed to append complete bytes to %1 (%2)").arg(filePath, err);
+            return false;
+        }
         f.close();
-        QFile::remove(tmpPath);
-        if (errorOut) *errorOut = QStringLiteral("Failed to write complete content to: %1").arg(tmpPath);
-        return false;
+        return true;
     }
-    f.close();
-    const QByteArray srcNative = QFile::encodeName(tmpPath);
-    const QByteArray dstNative = QFile::encodeName(path);
-    if (std::rename(srcNative.constData(), dstNative.constData()) != 0) {
-        QFile::remove(tmpPath);
-        if (errorOut) *errorOut = QStringLiteral("Atomic rename failed: %1 -> %2").arg(tmpPath, path);
-        return false;
+
+    bool writeAtomic(const QString &filePath, const QByteArray &bytes, QString *errorOut) override {
+        if (errorOut) errorOut->clear();
+        const QString tmpPath = filePath + QStringLiteral(".tmp.%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(8));
+        QFile f(tmpPath);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            if (errorOut) *errorOut = QStringLiteral("Cannot open temporary file for write: %1 (%2)").arg(tmpPath, f.errorString());
+            return false;
+        }
+        if (f.write(bytes) != bytes.size() || !f.flush()) {
+            const QString err = f.errorString();
+            f.close();
+            QFile::remove(tmpPath);
+            if (errorOut) *errorOut = QStringLiteral("Failed to write complete content to: %1 (%2)").arg(tmpPath, err);
+            return false;
+        }
+        f.close();
+        if (!renameFile(tmpPath, filePath, errorOut)) {
+            QFile::remove(tmpPath);
+            return false;
+        }
+        return true;
     }
-    return true;
-}
+
+    bool renameFile(const QString &srcPath, const QString &dstPath, QString *errorOut) override {
+        if (errorOut) errorOut->clear();
+        const QByteArray srcNative = QFile::encodeName(srcPath);
+        const QByteArray dstNative = QFile::encodeName(dstPath);
+        if (std::rename(srcNative.constData(), dstNative.constData()) != 0) {
+            if (errorOut) *errorOut = QStringLiteral("Atomic rename failed: %1 -> %2").arg(srcPath, dstPath);
+            return false;
+        }
+        return true;
+    }
+
+    bool verifyNonEmptyFile(const QString &filePath, QString *errorOut) override {
+        if (errorOut) errorOut->clear();
+        const QFileInfo fi(filePath);
+        if (!fi.isFile() || !fi.isReadable() || fi.size() <= 0) {
+            if (errorOut) *errorOut = QStringLiteral("Staged artifact missing or empty: %1").arg(filePath);
+            return false;
+        }
+        return true;
+    }
+
+    bool removeFile(const QString &filePath) override {
+        if (!QFileInfo::exists(filePath)) return true;
+        return QFile::remove(filePath);
+    }
+
+    bool removeDirRecursive(const QString &dirPath) override {
+        if (!QFileInfo::exists(dirPath)) return true;
+        return QDir(dirPath).removeRecursively();
+    }
+};
 
 QString fmtMs(qint64 ms) {
     return (ms < 0) ? QStringLiteral("未采到") : QStringLiteral("%1 ms").arg(ms);
@@ -58,6 +132,11 @@ QString categoryLabelZh(CategoryId c) {
 
 } // namespace
 
+IReportStorage &ReportWriter::defaultStorage() {
+    static DefaultReportStorage instance;
+    return instance;
+}
+
 QString ReportWriter::generateRunId(const QString &slugHint) {
     QString slug = slugHint.toLower();
     slug.replace(QRegularExpression(QStringLiteral("[^a-z0-9_-]+")), QStringLiteral("-"));
@@ -70,38 +149,35 @@ QString ReportWriter::generateRunId(const QString &slugHint) {
     return QStringLiteral("%1_%2_%3").arg(slug, ts, uniq);
 }
 
-bool ReportWriter::ensureReportTree(const QString &reportDir, QString *errorOut) {
+bool ReportWriter::ensureReportTree(const QString &reportDir,
+                                    QString *errorOut,
+                                    IReportStorage *storage) {
     if (errorOut) errorOut->clear();
-    const QDir dir(reportDir);
-    const QStringList subdirs = {
-        QStringLiteral("."),
-        QStringLiteral("replay_bundle"),
-        QStringLiteral("replay_bundle/needles"),
-        QStringLiteral("assets"),
-        QStringLiteral("assets/screenshots"),
+    IReportStorage &st = storage ? *storage : defaultStorage();
+    const QStringList dirs = {
+        reportDir,
+        reportDir + QStringLiteral("/replay_bundle"),
+        reportDir + QStringLiteral("/replay_bundle/needles"),
+        reportDir + QStringLiteral("/assets"),
+        reportDir + QStringLiteral("/assets/screenshots"),
     };
-    for (const QString &s : subdirs) {
-        if (!dir.mkpath(s)) {
-            if (errorOut) *errorOut = QStringLiteral("Failed to create report directory: %1/%2").arg(reportDir, s);
+    for (const QString &d : dirs) {
+        if (!st.ensureDir(d, errorOut)) {
             return false;
         }
     }
     return true;
 }
 
-bool ReportWriter::appendEvent(const QString &reportDir, const QJsonObject &eventObj, QString *errorOut) {
+bool ReportWriter::appendEvent(const QString &reportDir,
+                               const QJsonObject &eventObj,
+                               QString *errorOut,
+                               IReportStorage *storage) {
     if (errorOut) errorOut->clear();
-    QFile f(reportDir + QStringLiteral("/events.jsonl"));
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Append)) {
-        if (errorOut) *errorOut = QStringLiteral("Failed to open events.jsonl in %1").arg(reportDir);
-        return false;
-    }
+    IReportStorage &st = storage ? *storage : defaultStorage();
+    const QString path = reportDir + QStringLiteral("/events.jsonl");
     const QByteArray line = QJsonDocument(eventObj).toJson(QJsonDocument::Compact) + '\n';
-    if (f.write(line) != line.size() || !f.flush()) {
-        if (errorOut) *errorOut = QStringLiteral("Failed to append event to events.jsonl");
-        return false;
-    }
-    return true;
+    return st.appendBytes(path, line, errorOut);
 }
 
 QString ReportWriter::renderMarkdown(const RunResult &run) {
@@ -276,12 +352,37 @@ QString ReportWriter::renderMarkdown(const RunResult &run) {
     return md;
 }
 
-bool ReportWriter::publish(const QString &reportDir, const RunResult &run, QString *errorOut) {
-    if (!ensureReportTree(reportDir, errorOut)) {
+bool ReportWriter::publish(const QString &reportDir,
+                           const RunResult &run,
+                           QString *errorOut,
+                           IReportStorage *storage) {
+    if (errorOut) errorOut->clear();
+    IReportStorage &st = storage ? *storage : defaultStorage();
+
+    if (!ensureReportTree(reportDir, errorOut, &st)) {
         return false;
     }
 
-    // 1. Write replay_bundle/*
+    // Remove any pre-existing completion marker and stale final files before staging
+    const QString markerPath = reportDir + QStringLiteral("/.published");
+    (void)st.removeFile(markerPath);
+
+    // 1. Stage all report files inside a same-filesystem staging directory
+    const QString stageDir = reportDir + QStringLiteral("/.stage.")
+                             + QUuid::createUuid().toString(QUuid::Id128).left(8);
+    const QString stageBundleDir = stageDir + QStringLiteral("/replay_bundle");
+    if (!st.ensureDir(stageDir, errorOut) || !st.ensureDir(stageBundleDir, errorOut)) {
+        (void)st.removeDirRecursive(stageDir);
+        return false;
+    }
+
+    auto rollbackFailedPublish = [&]() {
+        (void)st.removeDirRecursive(stageDir);
+        (void)st.removeFile(markerPath);
+        (void)st.removeFile(reportDir + QStringLiteral("/result.json"));
+        (void)st.removeFile(reportDir + QStringLiteral("/report.md"));
+    };
+
     QJsonObject recipe{
         {"schema_version", QStringLiteral("0.2")},
         {"run_id", run.runId},
@@ -291,11 +392,6 @@ bool ReportWriter::publish(const QString &reportDir, const RunResult &run, QStri
         {"intensity", toString(run.intensity)},
         {"cases", run.plan.toJson().value(QLatin1String("cases"))},
     };
-    if (!writeFileAtomic(reportDir + QStringLiteral("/replay_bundle/replay_recipe.json"),
-                         QJsonDocument(recipe).toJson(QJsonDocument::Indented),
-                         errorOut)) {
-        return false;
-    }
 
     QString peSha;
     QString targetRel;
@@ -315,11 +411,6 @@ bool ReportWriter::publish(const QString &reportDir, const RunResult &run, QStri
         {"target_exe_rel", targetRel},
         {"payload_availability", run.manifest.inputSha256.isEmpty() ? QStringLiteral("missing") : QStringLiteral("source_referenced")},
     };
-    if (!writeFileAtomic(reportDir + QStringLiteral("/replay_bundle/payload_locator.json"),
-                         QJsonDocument(locator).toJson(QJsonDocument::Indented),
-                         errorOut)) {
-        return false;
-    }
 
     QJsonObject baselineMetrics{
         {"schema_version", QStringLiteral("0.2")},
@@ -327,40 +418,86 @@ bool ReportWriter::publish(const QString &reportDir, const RunResult &run, QStri
         {"telemetry", run.telemetry.toJson()},
         {"telemetry_csv", QStringLiteral("assets/telemetry.csv")},
     };
-    if (!writeFileAtomic(reportDir + QStringLiteral("/replay_bundle/baseline_metrics.json"),
-                         QJsonDocument(baselineMetrics).toJson(QJsonDocument::Indented),
-                         errorOut)) {
-        return false;
-    }
 
-    // 2. Write result.json atomically
-    const QByteArray resJson = QJsonDocument(run.toJson()).toJson(QJsonDocument::Indented);
-    if (!writeFileAtomic(reportDir + QStringLiteral("/result.json"), resJson, errorOut)) {
-        return false;
-    }
-
-    // 3. Render & atomically write report.md
+    const QByteArray recipeBytes = QJsonDocument(recipe).toJson(QJsonDocument::Indented);
+    const QByteArray locatorBytes = QJsonDocument(locator).toJson(QJsonDocument::Indented);
+    const QByteArray baselineBytes = QJsonDocument(baselineMetrics).toJson(QJsonDocument::Indented);
+    const QByteArray resJsonBytes = QJsonDocument(run.toJson()).toJson(QJsonDocument::Indented);
     const QByteArray mdBytes = renderMarkdown(run).toUtf8();
-    if (!writeFileAtomic(reportDir + QStringLiteral("/report.md"), mdBytes, errorOut)) {
+
+    struct ArtifactItem {
+        QString relPath;
+        QByteArray bytes;
+    };
+    const QList<ArtifactItem> artifacts = {
+        {QStringLiteral("replay_bundle/replay_recipe.json"), recipeBytes},
+        {QStringLiteral("replay_bundle/payload_locator.json"), locatorBytes},
+        {QStringLiteral("replay_bundle/baseline_metrics.json"), baselineBytes},
+        {QStringLiteral("result.json"), resJsonBytes},
+        {QStringLiteral("report.md"), mdBytes},
+    };
+
+    // 2. Write every artifact into staging directory and verify non-empty
+    for (const auto &art : artifacts) {
+        const QString stagedPath = stageDir + QLatin1Char('/') + art.relPath;
+        if (!st.writeAtomic(stagedPath, art.bytes, errorOut)) {
+            rollbackFailedPublish();
+            return false;
+        }
+        if (!st.verifyNonEmptyFile(stagedPath, errorOut)) {
+            rollbackFailedPublish();
+            return false;
+        }
+    }
+
+    // 3. Publish staged artifacts atomically into final reportDir (report.md before result.json)
+    const QStringList publishOrder = {
+        QStringLiteral("replay_bundle/replay_recipe.json"),
+        QStringLiteral("replay_bundle/payload_locator.json"),
+        QStringLiteral("replay_bundle/baseline_metrics.json"),
+        QStringLiteral("report.md"),
+        QStringLiteral("result.json"),
+    };
+    for (const QString &rel : publishOrder) {
+        const QString src = stageDir + QLatin1Char('/') + rel;
+        const QString dst = reportDir + QLatin1Char('/') + rel;
+        if (!st.renameFile(src, dst, errorOut)) {
+            rollbackFailedPublish();
+            return false;
+        }
+    }
+
+    // 4. Write completion marker LAST so readers can distinguish a complete publish from partial state
+    QJsonArray fileList;
+    for (const QString &rel : publishOrder) fileList.append(rel);
+    const QJsonObject markerObj{
+        {"schema_version", QStringLiteral("0.2")},
+        {"run_id", run.runId},
+        {"verdict", toString(run.summary.verdict)},
+        {"published_at", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
+        {"files", fileList},
+    };
+    if (!st.writeAtomic(markerPath, QJsonDocument(markerObj).toJson(QJsonDocument::Compact) + '\n', errorOut)) {
+        rollbackFailedPublish();
         return false;
     }
 
+    (void)st.removeDirRecursive(stageDir);
     return true;
 }
 
 ReplayCheckResult ReportWriter::verifyArchivedReplay(const QString &reportDir,
                                                      const QString &overrideSourcePath) {
     ReplayCheckResult res;
-    const QString resultPath = reportDir + QStringLiteral("/result.json");
-    const QString mdPath = reportDir + QStringLiteral("/report.md");
-    const QString locatorPath = reportDir + QStringLiteral("/replay_bundle/payload_locator.json");
-
-    if (!QFileInfo(resultPath).isFile() || !QFileInfo(mdPath).isFile()) {
-        res.reasonCode = QStringLiteral("REPORT_ARCHIVE_INCOMPLETE");
-        res.message = QStringLiteral("Missing archived result.json or report.md");
+    const ArchiveValidationResult arch =
+        ArchiveValidator::validateReportDir(reportDir, ArchivePolicy::StrictPublished);
+    if (!arch.ok) {
+        res.reasonCode = arch.reasonCode;
+        res.message = arch.message;
         return res;
     }
 
+    const QString locatorPath = reportDir + QStringLiteral("/replay_bundle/payload_locator.json");
     QFile lf(locatorPath);
     if (!lf.open(QIODevice::ReadOnly)) {
         res.reasonCode = QStringLiteral("REPLAY_BUNDLE_MISSING");
@@ -379,8 +516,26 @@ ReplayCheckResult ReportWriter::verifyArchivedReplay(const QString &reportDir,
         return res;
     }
 
+    // T7: Require a valid 64-hex SHA-256 digest in archived payload_locator.json before approving replay!
+    auto isValidSha256Hex = [](const QString &hex) -> bool {
+        if (hex.size() != 64) return false;
+        for (const QChar ch : hex) {
+            const bool isHex = (ch >= QLatin1Char('0') && ch <= QLatin1Char('9'))
+                            || (ch >= QLatin1Char('a') && ch <= QLatin1Char('f'))
+                            || (ch >= QLatin1Char('A') && ch <= QLatin1Char('F'));
+            if (!isHex) return false;
+        }
+        return true;
+    };
+    if (!isValidSha256Hex(res.recordedSourceSha256)) {
+        res.reasonCode = QStringLiteral("SOURCE_PAYLOAD_HASH_MISSING");
+        res.message = QStringLiteral("Archived payload_locator.json is missing a valid SHA-256 digest; cannot verify source payload");
+        return res;
+    }
+
     res.actualSourceSha256 = ArchProbe::sha256File(checkPath);
-    if (!res.recordedSourceSha256.isEmpty() && res.actualSourceSha256 != res.recordedSourceSha256) {
+    if (res.actualSourceSha256.isEmpty()
+        || res.actualSourceSha256.compare(res.recordedSourceSha256, Qt::CaseInsensitive) != 0) {
         res.reasonCode = QStringLiteral("SOURCE_PAYLOAD_HASH_MISMATCH");
         res.message = QStringLiteral("Source payload SHA-256 mismatch (recorded=%1, actual=%2)")
                           .arg(res.recordedSourceSha256.left(16), res.actualSourceSha256.left(16));

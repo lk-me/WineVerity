@@ -138,7 +138,7 @@ L1Sandbox::L1Sandbox(QString runId)
 }
 
 L1Sandbox::~L1Sandbox() {
-    if (m_prepared && !m_cleanedUp) {
+    if ((m_prepared || m_rootCreated) && !m_cleanedUp) {
         QString ignored;
         (void)cleanup(false, &ignored);
     }
@@ -197,6 +197,10 @@ bool L1Sandbox::prepare(const AppManifest &manifest,
             if (reasonCodeOut) *reasonCodeOut = QStringLiteral("SANDBOX_PREPARE_FAILED");
             if (errorOut) *errorOut = QStringLiteral("Failed to create sandbox directory: %1").arg(d);
             return false;
+        }
+        if (d == m_paths.sandboxRoot) {
+            m_rootCreated = true;
+            m_cleanedUp = false;
         }
     }
     QFile::setPermissions(m_paths.xdgRuntimeDir,
@@ -411,7 +415,7 @@ bool L1Sandbox::verifyTemplateUntouched(const CandidateEntry &entry) const {
 
 CleanupStatus L1Sandbox::cleanup(bool retainDebugDir, QString *detailOut) {
     if (detailOut) detailOut->clear();
-    if (!m_prepared) {
+    if (!m_prepared && !m_rootCreated) {
         return CleanupStatus::NotNeeded;
     }
     if (m_cleanedUp) {

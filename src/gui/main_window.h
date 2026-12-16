@@ -6,6 +6,7 @@
 #include "widgets/parity_compare_widget.h"
 
 #include <QCheckBox>
+#include <QCloseEvent>
 #include <QComboBox>
 #include <QFutureWatcher>
 #include <QLabel>
@@ -32,19 +33,33 @@ public:
     bool validateStartPreconditions(QString *reasonOut = nullptr) const;
     void setSelectedIntensity(Intensity intensity);
     void setAiModeEnabled(bool enabled);
+    void applyRunOutcome(const RunOutcome &outcome);
+    void setDisplayFactoryForTesting(TestRunner::DisplayFactory factory);
+    void setReportBaseDirForTesting(const QString &dir);
+    void triggerStartForTesting() { onStartTestClicked(); }
+    void triggerCancelForTesting() { onCancelTestClicked(); }
+    quint64 activeRunGeneration() const { return m_activeRunGen; }
+    bool applyCaseUpdateForGeneration(quint64 runGen, const CaseResult &cr);
 
     CaseTreeModel *caseTreeModel() const { return m_treeModel; }
     CaseFilterProxyModel *filterProxy() const { return m_filterProxy; }
     QTreeView *caseTreeView() const { return m_treeView; }
     ParityCompareWidget *parityWidget() const { return m_parityWidget; }
     QString summaryBannerText() const { return m_summaryLabel ? m_summaryLabel->text() : QString(); }
+    QString lastStatusMessage() const { return m_lastStatusMessage; }
+    QString reportViewText() const { return m_reportView ? m_reportView->toPlainText() : QString(); }
     QString startButtonText() const { return m_btnStart ? m_btnStart->text() : QString(); }
     QString analyzeButtonText() const { return m_btnAnalyze ? m_btnAnalyze->text() : QString(); }
+    QPushButton *startButton() const { return m_btnStart; }
+    QLineEdit *inputLineEdit() const { return m_editInput; }
     int entryComboCount() const { return m_comboEntry ? m_comboEntry->count() : 0; }
     bool isRunningTask() const { return m_running; }
 
 public slots:
     void retranslateUi();
+
+protected:
+    void closeEvent(QCloseEvent *event) override;
 
 private slots:
     void onBrowseInput();
@@ -63,16 +78,26 @@ private:
     void setupUi();
     void rebuildPlanPreview();
     void updateSummaryBanner();
+    void updateStartButtonState();
     void setRunningState(bool running);
 
     QString m_profilesDir;
+    QString m_analyzedInputPath;
     AppManifest m_manifest;
     TestPlan m_previewPlan;
+    bool m_planValid = false;
+    QString m_planErrorHint;
     RunOutcome m_lastOutcome;
+    QString m_lastStatusMessage;
     bool m_hasOutcome = false;
     bool m_running = false;
+    bool m_closing = false;
+    quint64 m_activeRunGen = 0;
+    quint64 m_watcherRunGen = 0;
     std::atomic<bool> m_cancelFlag{false};
     QFutureWatcher<RunOutcome> m_runWatcher;
+    TestRunner::DisplayFactory m_testDisplayFactory;
+    QString m_reportBaseDirOverride;
 
     // Top bar & language switcher
     QLabel *m_lblHeaderTitle = nullptr;

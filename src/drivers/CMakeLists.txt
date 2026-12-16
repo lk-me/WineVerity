@@ -13,7 +13,13 @@ target_include_directories(wineverity-drivers PUBLIC
 target_link_libraries(wineverity-drivers PUBLIC
     Qt5::Core
     Qt5::Gui
-    PkgConfig::XCB_DEPS
 )
+
+if(WINEVERITY_ENABLE_XCB)
+    target_link_libraries(wineverity-drivers PUBLIC PkgConfig::XCB_DEPS)
+    target_compile_definitions(wineverity-drivers PUBLIC WINEVERITY_HAS_XCB=1)
+else()
+    target_compile_definitions(wineverity-drivers PUBLIC WINEVERITY_HAS_XCB=0)
+endif()
 
 target_compile_options(wineverity-drivers PRIVATE -Wall -Wextra)

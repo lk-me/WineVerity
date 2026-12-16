@@ -46,7 +46,7 @@
       "source": "FIXED",
       "depends_on": ["BASE-01"],
       "platforms": ["WINE", "WINDOWS"],
-      "requires": ["display_capture", "window_match", "process_monitor"],
+      "requires": ["display_capture", "window_match"],
       "preconditions": ["SANDBOX_READY"],
       "steps": [
         { "id": "s1", "action": "launch_original_entry", "timeout_ms": 30000 },
@@ -85,7 +85,7 @@
       "requires": ["process_monitor", "memory_telemetry"],
       "preconditions": ["APP_BUSINESS_READY"],
       "steps": [
-        { "id": "s1", "action": "sample_memory_window", "phase": "steady", "duration_ms": 6000, "interval_ms": 1000 },
+        { "id": "s1", "action": "sample_memory_window", "phase": "steady", "duration_ms": 11000, "interval_ms": 500 },
         { "id": "s2", "action": "assert_no_oom_crash", "timeout_ms": 2000 }
       ]
     },
@@ -102,7 +102,7 @@
       "requires": ["process_monitor", "window_ping"],
       "preconditions": ["APP_BUSINESS_READY"],
       "steps": [
-        { "id": "s1", "action": "sample_cpu_window", "duration_ms": 5000, "interval_ms": 1000 },
+        { "id": "s1", "action": "sample_cpu_window", "duration_ms": 16000, "interval_ms": 1000 },
         { "id": "s2", "action": "assert_window_responsive", "timeout_ms": 10000 }
       ]
     },

@@ -18,6 +18,8 @@ struct CaseComparisonItem {
     QString reasonA;
     QString reasonB;
     QString classification; // "MATCH_PASS", "MATCH_FAIL", "DIVERGED_A_FAIL", "DIVERGED_B_FAIL", "INCOMPLETE_SIDE", "NON_COMPARABLE"
+    bool ruleComparable = true;
+    QStringList ruleDiffs;
     bool visualComparable = false;
     QString visualNonComparableReason;
     double visualSsim = 0.0;
@@ -59,7 +61,8 @@ public:
                             const QString &reportDirB,
                             const QString &outputDir,
                             ComparisonReport *reportOut,
-                            QString *errorOut);
+                            QString *errorOut,
+                            bool allowLegacyUnmarked = false);
 
     static QString renderMarkdown(const ComparisonReport &report);
 };

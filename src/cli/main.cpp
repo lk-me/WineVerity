@@ -31,7 +31,7 @@ void printUsage() {
         "  wineverity-cli --version\n"
         "  wineverity-cli probe-host\n"
         "  wineverity-cli analyze <path-to-deb|desktop|sh|exe>\n"
-        "  wineverity-cli compare <report_dir_a> <report_dir_b> [--out <dir>] [--json]\n"
+        "  wineverity-cli compare <report_dir_a> <report_dir_b> [--out <dir>] [--allow-legacy-unmarked] [--json]\n"
         "  wineverity-cli run <input> [options]\n"
         "    --display <xvfb|xephyr>     Display backend (default: xvfb)\n"
         "    --entry <entry_id>          Select candidate entry when package has multiple entries\n"
@@ -63,7 +63,8 @@ QString resolveDefaultProfilesDir() {
         QStringLiteral(WV_DEFAULT_PROFILES_DIR),
     };
     for (const QString &c : candidates) {
-        if (QFileInfo(c + QStringLiteral("/baseline_l0.json")).isFile()) {
+        if (QFileInfo(c + QStringLiteral("/baseline_l0.json")).isFile()
+            && QFileInfo(c + QStringLiteral("/action_registry.json")).isFile()) {
             return c;
         }
     }
@@ -121,16 +122,26 @@ int main(int argc, char **argv) {
         }
         QString outDir;
         bool jsonMode = false;
+        bool allowLegacyUnmarked = false;
         for (int i = 4; i < args.size(); ++i) {
-            if (args[i] == QLatin1String("--out") && i + 1 < args.size()) {
+            if (args[i] == QLatin1String("--out")) {
+                if (i + 1 >= args.size()) {
+                    std::fputs("ERROR: missing value for --out\n", stderr);
+                    return 2;
+                }
                 outDir = args[++i];
             } else if (args[i] == QLatin1String("--json")) {
                 jsonMode = true;
+            } else if (args[i] == QLatin1String("--allow-legacy-unmarked")) {
+                allowLegacyUnmarked = true;
+            } else {
+                std::fprintf(stderr, "ERROR: unknown compare option '%s'\n", qPrintable(args[i]));
+                return 2;
             }
         }
         wv::ComparisonReport rep;
         QString err;
-        if (!wv::ParityComparator::compareRuns(args[2], args[3], outDir, &rep, &err)) {
+        if (!wv::ParityComparator::compareRuns(args[2], args[3], outDir, &rep, &err, allowLegacyUnmarked)) {
             printJson(QJsonObject{{"ok", false}, {"error", err}});
             return 1;
         }
@@ -229,6 +240,7 @@ int main(int argc, char **argv) {
                 {"cleanup_status", wv::toString(outcome.result.cleanupStatus)},
                 {"report_dir", outcome.reportDir},
                 {"published", outcome.published},
+                {"publish_error", outcome.publishError},
                 {"summary", outcome.result.summary.toJson()},
                 {"telemetry", outcome.result.telemetry.toJson()},
             };
@@ -244,11 +256,18 @@ int main(int argc, char **argv) {
             std::printf("Pass / Cover  : %s | %s\n",
                         qPrintable(outcome.result.summary.fixedExecPassRateText),
                         qPrintable(outcome.result.summary.fixedCoverageRateText));
-            std::printf("Report Dir    : %s\n", qPrintable(outcome.reportDir));
+            if (outcome.published) {
+                std::printf("Report Dir    : %s (PUBLISHED)\n", qPrintable(outcome.reportDir));
+            } else {
+                std::printf("Report Status : PUBLISH_FAILED (%s)\n", qPrintable(outcome.publishError));
+                std::printf("Target Dir    : %s (NOT PUBLISHED)\n", qPrintable(outcome.reportDir));
+            }
         }
 
-        if (outcome.result.summary.verdict == wv::Verdict::Pass
-            || outcome.result.summary.verdict == wv::Verdict::ConditionalPass) {
+        if (outcome.published
+            && outcome.result.runStatus == wv::RunStatus::Completed
+            && (outcome.result.summary.verdict == wv::Verdict::Pass
+                || outcome.result.summary.verdict == wv::Verdict::ConditionalPass)) {
             return 0;
         }
         return 1;

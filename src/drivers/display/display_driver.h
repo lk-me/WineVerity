@@ -7,6 +7,8 @@
 #include <QStringList>
 #include <QtGlobal>
 
+#include <atomic>
+
 namespace wv {
 
 struct WindowInfo {
@@ -17,6 +19,25 @@ struct WindowInfo {
     QRect geometry;
     bool supportsPing = false;
     bool supportsDelete = false;
+};
+
+struct PopupWindowInfo {
+    quint64 windowId = 0;
+    QRect geometry;
+    QString wmClass;
+    qint64 pid = -1;
+    quint64 transientFor = 0;
+    QString windowType; // e.g. "popup_menu", "dropdown_menu", "menu", "tooltip", "notification", "unknown"
+    QString title;
+    QString menuLabel;
+    QStringList menuItems;
+};
+
+struct KeyComboResult {
+    bool ok = false;
+    QString reasonCode;
+    QString detail;
+    QStringList sentEvents; // Ordered audit trace, e.g. ["DOWN:Alt", "DOWN:F", "UP:F", "UP:Alt"]
 };
 
 struct FrameBlankAnalysis {
@@ -44,15 +65,28 @@ public:
     virtual QList<WindowInfo> listWindows() = 0;
     virtual QImage captureWindow(quint64 windowId) = 0;
     virtual QImage captureScreen() = 0;
+    virtual QImage captureRegion(const QRect &rect);
 
     virtual bool pingWindow(quint64 windowId, int timeoutMs, int *elapsedMsOut = nullptr) = 0;
     virtual bool closeWindow(quint64 windowId) = 0;
     virtual bool activateWindow(quint64 windowId) = 0;
+    virtual quint64 activeWindow() { return 0; }
 
     virtual bool sendKeySym(quint32 keysym) = 0;
+    virtual bool sendKeyDown(quint32 keysym) { Q_UNUSED(keysym); return false; }
+    virtual bool sendKeyUp(quint32 keysym) { Q_UNUSED(keysym); return false; }
     virtual bool sendClick(int x, int y, int button = 1) = 0;
     virtual void releaseAllKeys() = 0;
 
+    virtual QList<PopupWindowInfo> listOverrideRedirectPopups() { return {}; }
+    virtual bool supportsPopupObservation() const { return false; }
+
+    KeyComboResult sendKeyCombo(const QStringList &keys,
+                                quint64 targetWindowId,
+                                const std::atomic<bool> *cancelFlag = nullptr);
+
+    static bool keyNameToKeySym(const QString &keyName, quint32 *keysymOut);
+    static bool isModifierKeyName(const QString &keyName);
     static FrameBlankAnalysis analyzeBlankness(const QImage &image);
 };
 

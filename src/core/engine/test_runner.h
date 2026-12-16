@@ -10,6 +10,8 @@
 
 namespace wv {
 
+class IReportStorage;
+
 struct HudEvent {
     QString caseId;
     QString caption;
@@ -43,6 +45,7 @@ struct RunOptions {
     bool simulateIsolationUnavailable = false;       // for A03 preflight acceptance test
     bool disableProcessTelemetry = false;            // for B02 visual-only driver capability boundary test
     std::atomic<bool> *cancelFlag = nullptr;
+    IReportStorage *reportStorage = nullptr;         // optional injectable report storage for deterministic G3 failure tests
     RunProgressCallbacks callbacks;
 };
 

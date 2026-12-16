@@ -15,6 +15,9 @@
 #define ID_BTN_PING  1002
 #define ID_TIMER_LEAK 2001
 #define ID_TIMER_SPLASH 2002
+#define ID_TIMER_GROW 2003
+#define ID_MENU_FILE_STATUS 3001
+#define ID_MENU_FILE_EXIT   3002
 #define MAX_LEAK_CHUNKS 128
 
 typedef enum {
@@ -29,6 +32,11 @@ typedef struct {
     DWORD delay_ms;
     BOOL refuse_close;
     BOOL high_cpu;
+    BOOL broken_menu;
+    BOOL corner_indicator;
+    BOOL corner_lit;
+    BOOL format_menu;
+    DWORD grow_after_ms;
     DWORD leak_mb_per_tick;
     wchar_t title[256];
     wchar_t receipt_path[MAX_PATH];
@@ -174,6 +182,9 @@ static LRESULT CALLBACK fixture_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         if (g_state.leak_mb_per_tick > 0) {
             SetTimer(hwnd, ID_TIMER_LEAK, 1000, NULL);
         }
+        if (g_state.grow_after_ms > 0) {
+            SetTimer(hwnd, ID_TIMER_GROW, g_state.grow_after_ms, NULL);
+        }
         return 0;
 
     case WM_PAINT: {
@@ -192,6 +203,12 @@ static LRESULT CALLBACK fixture_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                 RECT bar = {20, 118, 380, 146};
                 FillRect(hdc, &bar, accent);
                 DeleteObject(accent);
+                if (g_state.corner_indicator && g_state.corner_lit) {
+                    HBRUSH corner = CreateSolidBrush(RGB(0, 150, 0));
+                    RECT cr = {335, 159, 400, 199};
+                    FillRect(hdc, &cr, corner);
+                    DeleteObject(corner);
+                }
             }
         }
         EndPaint(hwnd, &ps);
@@ -199,11 +216,11 @@ static LRESULT CALLBACK fixture_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
     }
 
     case WM_COMMAND:
-        if (LOWORD(wparam) == ID_BTN_CLOSE) {
+        if (LOWORD(wparam) == ID_BTN_CLOSE || LOWORD(wparam) == ID_MENU_FILE_EXIT) {
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
         }
-        if (LOWORD(wparam) == ID_BTN_PING) {
+        if (LOWORD(wparam) == ID_BTN_PING || LOWORD(wparam) == ID_MENU_FILE_STATUS) {
             g_state.click_count += 1;
             wchar_t status[96];
             _snwprintf(status, sizeof(status) / sizeof(status[0]),
@@ -214,7 +231,28 @@ static LRESULT CALLBACK fixture_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         }
         break;
 
+    case WM_SYSKEYDOWN:
+        if (g_state.corner_indicator && (wparam == 'F' || wparam == 'f')) {
+            g_state.corner_lit = TRUE;
+            InvalidateRect(hwnd, NULL, TRUE);
+            return 0;
+        }
+        break;
+
+    case WM_SYSCHAR:
+        if (g_state.corner_indicator && (wparam == 'F' || wparam == 'f')) {
+            g_state.corner_lit = TRUE;
+            InvalidateRect(hwnd, NULL, TRUE);
+            return 0;
+        }
+        break;
+
     case WM_KEYDOWN:
+        if (wparam == VK_ESCAPE && g_state.corner_indicator && g_state.corner_lit) {
+            g_state.corner_lit = FALSE;
+            InvalidateRect(hwnd, NULL, TRUE);
+            return 0;
+        }
         if (wparam == VK_RETURN) {
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
@@ -225,6 +263,12 @@ static LRESULT CALLBACK fixture_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         if (wparam == ID_TIMER_SPLASH) {
             KillTimer(hwnd, ID_TIMER_SPLASH);
             DestroyWindow(hwnd);
+            return 0;
+        }
+        if (wparam == ID_TIMER_GROW) {
+            KillTimer(hwnd, ID_TIMER_GROW);
+            SetWindowPos(hwnd, NULL, 60, 40, 920, 710, SWP_NOZORDER | SWP_SHOWWINDOW);
+            InvalidateRect(hwnd, NULL, TRUE);
             return 0;
         }
         if (wparam == ID_TIMER_LEAK && g_state.leak_count < MAX_LEAK_CHUNKS) {
@@ -251,6 +295,7 @@ static LRESULT CALLBACK fixture_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
     case WM_DESTROY:
         KillTimer(hwnd, ID_TIMER_LEAK);
         KillTimer(hwnd, ID_TIMER_SPLASH);
+        KillTimer(hwnd, ID_TIMER_GROW);
         PostQuitMessage(0);
         return 0;
 
@@ -289,6 +334,14 @@ static void parse_cli(int argc, wchar_t **argv) {
             g_state.refuse_close = TRUE;
         } else if (wcscmp(argv[i], L"--high-cpu") == 0) {
             g_state.high_cpu = TRUE;
+        } else if (wcscmp(argv[i], L"--broken-menu") == 0) {
+            g_state.broken_menu = TRUE;
+        } else if (wcscmp(argv[i], L"--corner-indicator") == 0) {
+            g_state.corner_indicator = TRUE;
+        } else if (wcscmp(argv[i], L"--format-menu") == 0) {
+            g_state.format_menu = TRUE;
+        } else if (wcscmp(argv[i], L"--grow-after-ms") == 0 && i + 1 < argc) {
+            (void)parse_u32_bounded(argv[++i], 60000u, &g_state.grow_after_ms);
         } else if (wcscmp(argv[i], L"--delay-ms") == 0 && i + 1 < argc) {
             (void)parse_u32_bounded(argv[++i], 300000u, &g_state.delay_ms);
         } else if (wcscmp(argv[i], L"--leak-mb") == 0 && i + 1 < argc) {
@@ -348,15 +401,45 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
         return 6;
     }
 
+    HMENU hMenuBar = NULL;
+    if (g_state.mode == MODE_NORMAL && !g_state.broken_menu && !g_state.corner_indicator) {
+        hMenuBar = CreateMenu();
+        HMENU hDropMenu = CreatePopupMenu();
+        if (hMenuBar && hDropMenu) {
+            BOOL ok = FALSE;
+            if (g_state.format_menu) {
+                ok = AppendMenuW(hDropMenu, MF_STRING, ID_MENU_FILE_STATUS, L"&Font...")
+                     && AppendMenuW(hDropMenu, MF_SEPARATOR, 0, NULL)
+                     && AppendMenuW(hDropMenu, MF_STRING, ID_MENU_FILE_STATUS, L"&Paragraph...")
+                     && AppendMenuW(hMenuBar, MF_POPUP, (UINT_PTR)hDropMenu, L"&Format");
+            } else {
+                ok = AppendMenuW(hDropMenu, MF_STRING, ID_MENU_FILE_STATUS, L"&Status\tCtrl+I")
+                     && AppendMenuW(hDropMenu, MF_SEPARATOR, 0, NULL)
+                     && AppendMenuW(hDropMenu, MF_STRING, ID_MENU_FILE_EXIT, L"E&xit\tAlt+F4")
+                     && AppendMenuW(hMenuBar, MF_POPUP, (UINT_PTR)hDropMenu, L"&File");
+            }
+            if (!ok) {
+                DestroyMenu(hDropMenu);
+                DestroyMenu(hMenuBar);
+                hMenuBar = NULL;
+            }
+        } else {
+            if (hDropMenu) DestroyMenu(hDropMenu);
+            if (hMenuBar) DestroyMenu(hMenuBar);
+            hMenuBar = NULL;
+        }
+    }
+
     int width = (g_state.mode == MODE_SPLASH_EXIT) ? 260 : 440;
-    int height = (g_state.mode == MODE_SPLASH_EXIT) ? 140 : 230;
+    int height = (g_state.mode == MODE_SPLASH_EXIT) ? 140 : 250;
     HWND hwnd = CreateWindowExW(0,
                                 wc.lpszClassName,
                                 g_state.title,
                                 WS_OVERLAPPEDWINDOW,
                                 100, 100, width, height,
-                                NULL, NULL, inst, NULL);
+                                NULL, hMenuBar, inst, NULL);
     if (!hwnd) {
+        if (hMenuBar) DestroyMenu(hMenuBar);
         release_resources();
         return 7;
     }

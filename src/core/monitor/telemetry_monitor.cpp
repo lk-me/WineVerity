@@ -269,10 +269,13 @@ MemoryTrendEvaluation TelemetryMonitor::evaluateMemoryTrend(const QList<Telemetr
     if (pssPts.size() >= minSamples) {
         pts = &pssPts;
         eval.metricUsed = QStringLiteral("pss");
+        eval.postWarmupSamples = pssPts.size();
     } else if (rssPts.size() >= minSamples) {
         pts = &rssPts;
         eval.metricUsed = QStringLiteral("rss");
+        eval.postWarmupSamples = rssPts.size();
     } else {
+        eval.postWarmupSamples = std::max(pssPts.size(), rssPts.size());
         return eval;
     }
 
@@ -297,6 +300,48 @@ MemoryTrendEvaluation TelemetryMonitor::evaluateMemoryTrend(const QList<Telemetr
         ? QStringLiteral("suspected_growth")
         : QStringLiteral("stable");
     return eval;
+}
+
+SustainedCpuEvaluation TelemetryMonitor::evaluateSustainedHighCpu(const QList<TelemetrySample> &samples,
+                                                                  qint64 windowStartElapsedMs,
+                                                                  double thresholdPercent,
+                                                                  qint64 requiredDurationMs) {
+    SustainedCpuEvaluation out;
+    qint64 firstCpuMs = -1;
+    qint64 lastCpuMs = -1;
+    bool inHighStreak = false;
+    qint64 streakStartMs = -1;
+
+    for (const TelemetrySample &s : samples) {
+        if (s.elapsedMs < windowStartElapsedMs || !s.hasCpu) continue;
+        out.cpuSamples += 1;
+        if (firstCpuMs < 0) firstCpuMs = s.elapsedMs;
+        lastCpuMs = s.elapsedMs;
+        if (s.totalCpuPercent > out.peakCpuPercent) {
+            out.peakCpuPercent = s.totalCpuPercent;
+        }
+        if (s.totalCpuPercent >= thresholdPercent) {
+            if (!inHighStreak) {
+                inHighStreak = true;
+                streakStartMs = s.elapsedMs;
+            } else {
+                const qint64 dur = s.elapsedMs - streakStartMs;
+                if (dur > out.maxSustainedHighMs) {
+                    out.maxSustainedHighMs = dur;
+                }
+            }
+        } else {
+            inHighStreak = false;
+            streakStartMs = -1;
+        }
+    }
+
+    if (firstCpuMs >= 0 && lastCpuMs >= firstCpuMs) {
+        out.observedWindowMs = lastCpuMs - firstCpuMs;
+    }
+    out.windowSufficient = (requiredDurationMs <= 0) || (out.observedWindowMs >= requiredDurationMs);
+    out.highCpuSustained = (requiredDurationMs > 0) && (out.maxSustainedHighMs >= requiredDurationMs);
+    return out;
 }
 
 int TelemetryMonitor::terminateTaskProcesses(const QString &runId, int graceMs) {

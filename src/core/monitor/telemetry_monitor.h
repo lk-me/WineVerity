@@ -47,6 +47,16 @@ struct MemoryTrendEvaluation {
     bool hasSlope = false;
     double slopeMiBPerMin = 0.0;
     QString metricUsed; // "pss", "rss", "none"
+    int postWarmupSamples = 0;
+};
+
+struct SustainedCpuEvaluation {
+    bool highCpuSustained = false;
+    bool windowSufficient = false;
+    qint64 observedWindowMs = 0;
+    qint64 maxSustainedHighMs = 0;
+    double peakCpuPercent = 0.0;
+    int cpuSamples = 0;
 };
 
 class TelemetryMonitor {
@@ -64,11 +74,17 @@ public:
     // Writes assets/telemetry.csv
     bool writeCsv(const QString &csvPath, QString *errorOut) const;
 
-    // Evaluates memory growth trend over post-warmup samples (A10).
+    // Evaluates memory growth trend over post-warmup samples (A10 / T8).
     static MemoryTrendEvaluation evaluateMemoryTrend(const QList<TelemetrySample> &samples,
                                                      qint64 warmupMs,
                                                      int minSamples,
                                                      double slopeThresholdMiBPerMin = 32.0);
+
+    // Evaluates sustained high-CPU duration over a sampling window (ignores single-sample spikes — T8).
+    static SustainedCpuEvaluation evaluateSustainedHighCpu(const QList<TelemetrySample> &samples,
+                                                           qint64 windowStartElapsedMs,
+                                                           double thresholdPercent,
+                                                           qint64 requiredDurationMs);
 
     // Terminates only processes owned by runId (SIGTERM -> wait -> SIGKILL).
     static int terminateTaskProcesses(const QString &runId, int graceMs = 3000);

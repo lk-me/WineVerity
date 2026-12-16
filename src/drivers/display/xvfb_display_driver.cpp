@@ -1,5 +1,7 @@
 #include "xvfb_display_driver.h"
 
+#if !defined(WINEVERITY_HAS_XCB) || WINEVERITY_HAS_XCB
+
 #include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
@@ -15,6 +17,7 @@
 #include <xcb/xcb_image.h>
 #include <xcb/xtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -469,6 +472,154 @@ QImage XvfbDisplayDriver::captureScreen() {
     return captureWindow(m_rootWin);
 }
 
+QImage XvfbDisplayDriver::captureRegion(const QRect &rect) {
+    if (!m_conn || m_rootWin == 0 || !rect.isValid()) return {};
+    xcb_get_geometry_reply_t *geom =
+        xcb_get_geometry_reply(m_conn, xcb_get_geometry(m_conn, m_rootWin), nullptr);
+    if (!geom) return {};
+    const QRect rootRect(0, 0, static_cast<int>(geom->width), static_cast<int>(geom->height));
+    std::free(geom);
+
+    const QRect clamped = rect.intersected(rootRect);
+    if (clamped.x() < 0 || clamped.y() < 0 || clamped.x() > 32767 || clamped.y() > 32767
+        || clamped.width() <= 0 || clamped.height() <= 0
+        || clamped.width() > 65535 || clamped.height() > 65535) {
+        return {};
+    }
+
+    xcb_image_t *img = xcb_image_get(m_conn,
+                                     m_rootWin,
+                                     static_cast<int16_t>(clamped.x()),
+                                     static_cast<int16_t>(clamped.y()),
+                                     static_cast<uint16_t>(clamped.width()),
+                                     static_cast<uint16_t>(clamped.height()),
+                                     ~0u,
+                                     XCB_IMAGE_FORMAT_Z_PIXMAP);
+    if (!img) return {};
+
+    const int w = std::min<int>(clamped.width(), static_cast<int>(img->width));
+    const int h = std::min<int>(clamped.height(), static_cast<int>(img->height));
+    if (w <= 0 || h <= 0) {
+        xcb_image_destroy(img);
+        return {};
+    }
+    QImage qimg(w, h, QImage::Format_RGB32);
+    for (int y = 0; y < h; ++y) {
+        QRgb *dst = reinterpret_cast<QRgb *>(qimg.scanLine(y));
+        for (int x = 0; x < w; ++x) {
+            const uint32_t px = xcb_image_get_pixel(img, x, y);
+            dst[x] = qRgb((px >> 16) & 0xffu, (px >> 8) & 0xffu, px & 0xffu);
+        }
+    }
+    xcb_image_destroy(img);
+    return qimg;
+}
+
+QList<PopupWindowInfo> XvfbDisplayDriver::listOverrideRedirectPopups() {
+    QList<PopupWindowInfo> popups;
+    if (!m_conn || m_rootWin == 0) return popups;
+
+    xcb_query_tree_reply_t *trep = xcb_query_tree_reply(m_conn, xcb_query_tree(m_conn, m_rootWin), nullptr);
+    if (!trep) return popups;
+
+    const int n = xcb_query_tree_children_length(trep);
+    const xcb_window_t *ch = xcb_query_tree_children(trep);
+    for (int i = 0; i < n; ++i) {
+        xcb_get_window_attributes_reply_t *attr =
+            xcb_get_window_attributes_reply(m_conn, xcb_get_window_attributes(m_conn, ch[i]), nullptr);
+        if (!attr) continue;
+        const bool isPopup = (attr->map_state == XCB_MAP_STATE_VIEWABLE && attr->override_redirect != 0);
+        std::free(attr);
+        if (!isPopup) continue;
+
+        xcb_get_geometry_reply_t *geom =
+            xcb_get_geometry_reply(m_conn, xcb_get_geometry(m_conn, ch[i]), nullptr);
+        if (!geom) continue;
+        const int gx = geom->x;
+        const int gy = geom->y;
+        const int gw = geom->width;
+        const int gh = geom->height;
+        std::free(geom);
+
+        if (gw < 20 || gh < 16) continue;
+        PopupWindowInfo info;
+        info.windowId = ch[i];
+        info.geometry = QRect(gx, gy, gw, gh);
+        info.wmClass = queryWindowClass(ch[i]);
+        info.title = queryWindowTitle(ch[i]);
+
+        if (m_ewmh) {
+            auto *ewmh = static_cast<xcb_ewmh_connection_t *>(m_ewmh);
+            uint32_t pidVal = 0;
+            if (xcb_ewmh_get_wm_pid_reply(ewmh, xcb_ewmh_get_wm_pid(ewmh, ch[i]), &pidVal, nullptr)) {
+                info.pid = static_cast<qint64>(pidVal);
+            }
+            xcb_ewmh_get_atoms_reply_t wt{};
+            if (xcb_ewmh_get_wm_window_type_reply(ewmh, xcb_ewmh_get_wm_window_type(ewmh, ch[i]), &wt, nullptr)) {
+                for (uint32_t k = 0; k < wt.atoms_len; ++k) {
+                    const xcb_atom_t a = wt.atoms[k];
+                    if (a == ewmh->_NET_WM_WINDOW_TYPE_TOOLTIP) {
+                        info.windowType = QStringLiteral("tooltip");
+                        break;
+                    }
+                    if (a == ewmh->_NET_WM_WINDOW_TYPE_NOTIFICATION) {
+                        info.windowType = QStringLiteral("notification");
+                        break;
+                    }
+                    if (a == ewmh->_NET_WM_WINDOW_TYPE_SPLASH) {
+                        info.windowType = QStringLiteral("splash");
+                        break;
+                    }
+                    if (a == ewmh->_NET_WM_WINDOW_TYPE_DND) {
+                        info.windowType = QStringLiteral("dnd");
+                        break;
+                    }
+                    if (a == ewmh->_NET_WM_WINDOW_TYPE_POPUP_MENU) {
+                        info.windowType = QStringLiteral("popup_menu");
+                        break;
+                    }
+                    if (a == ewmh->_NET_WM_WINDOW_TYPE_DROPDOWN_MENU) {
+                        info.windowType = QStringLiteral("dropdown_menu");
+                        break;
+                    }
+                    if (a == ewmh->_NET_WM_WINDOW_TYPE_MENU) {
+                        info.windowType = QStringLiteral("menu");
+                        break;
+                    }
+                    if (a == ewmh->_NET_WM_WINDOW_TYPE_COMBO) {
+                        info.windowType = QStringLiteral("combo");
+                        break;
+                    }
+                    if (a == ewmh->_NET_WM_WINDOW_TYPE_UTILITY) {
+                        info.windowType = QStringLiteral("utility");
+                    } else if (a == ewmh->_NET_WM_WINDOW_TYPE_DIALOG) {
+                        info.windowType = QStringLiteral("dialog");
+                    } else if (a == ewmh->_NET_WM_WINDOW_TYPE_NORMAL) {
+                        info.windowType = QStringLiteral("normal");
+                    }
+                }
+                xcb_ewmh_get_atoms_reply_wipe(&wt);
+            }
+        }
+
+        xcb_get_property_reply_t *trProp = xcb_get_property_reply(
+            m_conn,
+            xcb_get_property(m_conn, 0, ch[i], XCB_ATOM_WM_TRANSIENT_FOR, XCB_ATOM_WINDOW, 0, 1),
+            nullptr);
+        if (trProp) {
+            if (xcb_get_property_value_length(trProp) >= static_cast<int>(sizeof(xcb_window_t))) {
+                const auto *val = reinterpret_cast<const xcb_window_t *>(xcb_get_property_value(trProp));
+                info.transientFor = static_cast<quint64>(*val);
+            }
+            std::free(trProp);
+        }
+
+        popups.append(info);
+    }
+    std::free(trep);
+    return popups;
+}
+
 bool XvfbDisplayDriver::pingWindow(quint64 windowId, int timeoutMs, int *elapsedMsOut) {
     if (elapsedMsOut) *elapsedMsOut = -1;
     if (!m_conn || !m_ewmh || windowId == 0) return false;
@@ -548,14 +699,44 @@ bool XvfbDisplayDriver::closeWindow(quint64 windowId) {
     return true;
 }
 
-bool XvfbDisplayDriver::activateWindow(quint64 windowId) {
-    if (!m_conn || !m_ewmh || windowId == 0) return false;
+quint64 XvfbDisplayDriver::activeWindow() {
+    if (!m_conn || !m_ewmh || xcb_connection_has_error(m_conn)) return 0;
     auto *ewmh = static_cast<xcb_ewmh_connection_t *>(m_ewmh);
+    xcb_window_t activeWin = XCB_NONE;
+    if (xcb_ewmh_get_active_window_reply(ewmh, xcb_ewmh_get_active_window(ewmh, 0), &activeWin, nullptr)
+        && activeWin != XCB_NONE) {
+        return static_cast<quint64>(activeWin);
+    }
+    xcb_get_input_focus_reply_t *frep =
+        xcb_get_input_focus_reply(m_conn, xcb_get_input_focus(m_conn), nullptr);
+    if (!frep) return 0;
+    const xcb_window_t focusWin = frep->focus;
+    std::free(frep);
+    if (focusWin == XCB_NONE || focusWin == XCB_INPUT_FOCUS_POINTER_ROOT || focusWin == m_rootWin) {
+        return 0;
+    }
+    return static_cast<quint64>(focusWin);
+}
+
+bool XvfbDisplayDriver::activateWindow(quint64 windowId) {
+    if (!m_conn || !m_ewmh || windowId == 0 || xcb_connection_has_error(m_conn)) return false;
     const xcb_window_t win = static_cast<xcb_window_t>(windowId);
+
+    // Verify target window exists before requesting focus
+    xcb_get_geometry_reply_t *geom = xcb_get_geometry_reply(m_conn, xcb_get_geometry(m_conn, win), nullptr);
+    if (!geom) return false;
+    std::free(geom);
+
+    // Preserve active window's existing popup menu focus grab if already active
+    if (activeWindow() == windowId) {
+        return true;
+    }
+
+    auto *ewmh = static_cast<xcb_ewmh_connection_t *>(m_ewmh);
     xcb_ewmh_request_change_active_window(ewmh, 0, win, XCB_EWMH_CLIENT_SOURCE_TYPE_NORMAL, XCB_CURRENT_TIME, XCB_NONE);
     xcb_set_input_focus(m_conn, XCB_INPUT_FOCUS_POINTER_ROOT, win, XCB_CURRENT_TIME);
     xcb_flush(m_conn);
-    return true;
+    return !xcb_connection_has_error(m_conn);
 }
 
 quint8 XvfbDisplayDriver::keysymToKeycode(quint32 keysym) {
@@ -588,19 +769,44 @@ quint8 XvfbDisplayDriver::keysymToKeycode(quint32 keysym) {
     return found;
 }
 
-bool XvfbDisplayDriver::sendKeySym(quint32 keysym) {
-    if (!m_conn) return false;
+bool XvfbDisplayDriver::sendKeyDown(quint32 keysym) {
+    if (!m_conn || xcb_connection_has_error(m_conn)) return false;
     const quint8 kc = keysymToKeycode(keysym);
     if (kc == 0) return false;
 
-    m_pressedKeycodes.append(kc);
-    xcb_test_fake_input(m_conn, XCB_KEY_PRESS, kc, XCB_CURRENT_TIME, m_rootWin, 0, 0, 0);
-    xcb_flush(m_conn);
-    QThread::msleep(30);
-    xcb_test_fake_input(m_conn, XCB_KEY_RELEASE, kc, XCB_CURRENT_TIME, m_rootWin, 0, 0, 0);
-    xcb_flush(m_conn);
-    m_pressedKeycodes.removeAll(kc);
+    xcb_void_cookie_t ck = xcb_test_fake_input_checked(
+        m_conn, XCB_KEY_PRESS, kc, XCB_CURRENT_TIME, m_rootWin, 0, 0, 0);
+    xcb_generic_error_t *err = xcb_request_check(m_conn, ck);
+    if (err) {
+        std::free(err);
+        return false;
+    }
+    if (!m_pressedKeycodes.contains(kc)) {
+        m_pressedKeycodes.append(kc);
+    }
     return true;
+}
+
+bool XvfbDisplayDriver::sendKeyUp(quint32 keysym) {
+    if (!m_conn || xcb_connection_has_error(m_conn)) return false;
+    const quint8 kc = keysymToKeycode(keysym);
+    if (kc == 0) return false;
+
+    xcb_void_cookie_t ck = xcb_test_fake_input_checked(
+        m_conn, XCB_KEY_RELEASE, kc, XCB_CURRENT_TIME, m_rootWin, 0, 0, 0);
+    xcb_generic_error_t *err = xcb_request_check(m_conn, ck);
+    m_pressedKeycodes.removeAll(kc);
+    if (err) {
+        std::free(err);
+        return false;
+    }
+    return true;
+}
+
+bool XvfbDisplayDriver::sendKeySym(quint32 keysym) {
+    if (!sendKeyDown(keysym)) return false;
+    QThread::msleep(30);
+    return sendKeyUp(keysym);
 }
 
 bool XvfbDisplayDriver::sendClick(int x, int y, int button) {
@@ -622,11 +828,73 @@ void XvfbDisplayDriver::releaseAllKeys() {
         m_pressedKeycodes.clear();
         return;
     }
-    for (quint8 kc : m_pressedKeycodes) {
-        xcb_test_fake_input(m_conn, XCB_KEY_RELEASE, kc, XCB_CURRENT_TIME, m_rootWin, 0, 0, 0);
+    for (int i = m_pressedKeycodes.size() - 1; i >= 0; --i) {
+        xcb_test_fake_input(m_conn, XCB_KEY_RELEASE, m_pressedKeycodes[i], XCB_CURRENT_TIME, m_rootWin, 0, 0, 0);
     }
     xcb_flush(m_conn);
     m_pressedKeycodes.clear();
 }
 
 } // namespace wv
+
+#else // WINEVERITY_HAS_XCB == 0
+
+namespace wv {
+
+XvfbDisplayDriver::XvfbDisplayDriver(QString workDir)
+    : m_workDir(std::move(workDir)) {}
+
+XvfbDisplayDriver::~XvfbDisplayDriver() {
+    stop();
+}
+
+QStringList XvfbDisplayDriver::capabilities() const { return {}; }
+
+bool XvfbDisplayDriver::start(int, int, QString *errorOut) {
+    if (errorOut) {
+        *errorOut = QStringLiteral("XCB display backend disabled at build time (WINEVERITY_ENABLE_XCB=OFF)");
+    }
+    return false;
+}
+
+void XvfbDisplayDriver::stop() {}
+bool XvfbDisplayDriver::isRunning() const { return false; }
+QList<WindowInfo> XvfbDisplayDriver::listWindows() { return {}; }
+QImage XvfbDisplayDriver::captureWindow(quint64) { return {}; }
+QImage XvfbDisplayDriver::captureScreen() { return {}; }
+QImage XvfbDisplayDriver::captureRegion(const QRect &) { return {}; }
+bool XvfbDisplayDriver::pingWindow(quint64, int, int *elapsedMsOut) {
+    if (elapsedMsOut) *elapsedMsOut = -1;
+    return false;
+}
+bool XvfbDisplayDriver::closeWindow(quint64) { return false; }
+bool XvfbDisplayDriver::activateWindow(quint64) { return false; }
+quint64 XvfbDisplayDriver::activeWindow() { return 0; }
+bool XvfbDisplayDriver::sendKeySym(quint32) { return false; }
+bool XvfbDisplayDriver::sendKeyDown(quint32) { return false; }
+bool XvfbDisplayDriver::sendKeyUp(quint32) { return false; }
+bool XvfbDisplayDriver::sendClick(int, int, int) { return false; }
+void XvfbDisplayDriver::releaseAllKeys() { m_pressedKeycodes.clear(); }
+QList<PopupWindowInfo> XvfbDisplayDriver::listOverrideRedirectPopups() { return {}; }
+bool XvfbDisplayDriver::prepareXauthAndPipe(int[2], QString *errorOut) {
+    if (errorOut) *errorOut = QStringLiteral("XCB disabled");
+    return false;
+}
+bool XvfbDisplayDriver::finishServerStartup(int, QString *errorOut) {
+    if (errorOut) *errorOut = QStringLiteral("XCB disabled");
+    return false;
+}
+bool XvfbDisplayDriver::createXauthCookie(const QString &, QString *) { return false; }
+bool XvfbDisplayDriver::connectXcb(QString *) { return false; }
+QString XvfbDisplayDriver::queryWindowTitle(quint32) { return {}; }
+QString XvfbDisplayDriver::queryWindowClass(quint32) { return {}; }
+void XvfbDisplayDriver::queryWindowProtocols(quint32, bool *p, bool *d) {
+    if (p) *p = false;
+    if (d) *d = false;
+}
+quint32 XvfbDisplayDriver::internAtom(const char *) { return 0; }
+quint8 XvfbDisplayDriver::keysymToKeycode(quint32) { return 0; }
+
+} // namespace wv
+
+#endif

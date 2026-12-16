@@ -27,6 +27,7 @@ Testing/
 moc_*.cpp
 qrc_*.cpp
 ui_*.h
+!src/core/engine/ui_actions.h
 compile_commands.json
 
 # IDE & Editor files

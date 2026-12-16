@@ -1,0 +1,356 @@
+{
+  "schema_version": "0.2",
+  "registry_id": "WINEVERITY_ACTION_REGISTRY",
+  "description": "Single source of truth for WineVerity v0.2 step actions, parameter schemas, capabilities, and implementation status (shared by C++ PlanCompiler/TestRunner and scripts/validate_profiles.py).",
+  "valid_keys": [
+    "Alt", "Ctrl", "Shift", "Super",
+    "Escape", "Return", "Tab", "Space", "Backspace", "Delete",
+    "Up", "Down", "Left", "Right", "Home", "End", "PageUp", "PageDown",
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+    "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"
+  ],
+  "actions": {
+    "prepare_sandbox": {
+      "is_assertion": false,
+      "implemented": true,
+      "required_capabilities": ["sandbox_l1"],
+      "params": {
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 600000 }
+      }
+    },
+    "verify_original_entry": {
+      "is_assertion": false,
+      "implemented": true,
+      "required_capabilities": ["package_manifest"],
+      "params": {
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 600000 }
+      }
+    },
+    "assert_runtime_ready": {
+      "is_assertion": true,
+      "implemented": true,
+      "required_capabilities": ["sandbox_l1"],
+      "params": {
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 600000 }
+      }
+    },
+    "launch_original_entry": {
+      "is_assertion": false,
+      "implemented": true,
+      "required_capabilities": ["sandbox_l1"],
+      "params": {
+        "attempt": { "type": "int", "required": false, "min": 1, "max": 10 },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 600000 }
+      }
+    },
+    "wait_business_ready": {
+      "is_assertion": false,
+      "implemented": true,
+      "required_capabilities": ["display_capture", "window_match"],
+      "params": {
+        "attempt": { "type": "int", "required": false, "min": 1, "max": 10 },
+        "exclude_splash": { "type": "bool", "required": false },
+        "exclude_blank": { "type": "bool", "required": false },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 600000 }
+      }
+    },
+    "assert_window_ready": {
+      "is_assertion": true,
+      "implemented": true,
+      "required_capabilities": ["display_capture", "window_match"],
+      "params": {
+        "attempt": { "type": "int", "required": false, "min": 1, "max": 10 },
+        "min_width": { "type": "int", "required": false, "min": 1, "max": 16384 },
+        "min_height": { "type": "int", "required": false, "min": 1, "max": 16384 },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 600000 }
+      }
+    },
+    "snapshot_process_tree": {
+      "is_assertion": false,
+      "implemented": true,
+      "required_capabilities": ["process_monitor"],
+      "params": {
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 600000 }
+      }
+    },
+    "wait_idle": {
+      "is_assertion": false,
+      "implemented": true,
+      "required_capabilities": [],
+      "params": {
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 600000 }
+      }
+    },
+    "assert_business_process_alive": {
+      "is_assertion": true,
+      "implemented": true,
+      "required_capabilities": ["process_monitor"],
+      "params": {
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 600000 }
+      }
+    },
+    "sample_memory_window": {
+      "is_assertion": false,
+      "implemented": true,
+      "required_capabilities": ["memory_telemetry"],
+      "params": {
+        "phase": { "type": "string", "required": false, "non_empty": true },
+        "duration_ms": { "type": "int", "required": false, "min": 100, "max": 600000 },
+        "interval_ms": { "type": "int", "required": false, "min": 50, "max": 60000 },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 600000 }
+      }
+    },
+    "assert_no_oom_crash": {
+      "is_assertion": true,
+      "implemented": true,
+      "required_capabilities": ["memory_telemetry"],
+      "params": {
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 600000 }
+      }
+    },
+    "sample_cpu_window": {
+      "is_assertion": false,
+      "implemented": true,
+      "required_capabilities": ["process_monitor"],
+      "params": {
+        "duration_ms": { "type": "int", "required": false, "min": 100, "max": 600000 },
+        "interval_ms": { "type": "int", "required": false, "min": 50, "max": 60000 },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 600000 }
+      }
+    },
+    "assert_window_responsive": {
+      "is_assertion": true,
+      "implemented": true,
+      "required_capabilities": [],
+      "params": {
+        "attempt": { "type": "int", "required": false, "min": 1, "max": 10 },
+        "target_window": { "type": "string", "required": false, "enum": ["main"] },
+        "allow_ui_roundtrip_fallback": { "type": "bool", "required": false },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 120000 }
+      }
+    },
+    "request_graceful_exit": {
+      "is_assertion": false,
+      "implemented": true,
+      "required_capabilities": ["window_control"],
+      "params": {
+        "attempt": { "type": "int", "required": false, "min": 1, "max": 10 },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 600000 }
+      }
+    },
+    "assert_clean_exit_and_zero_zombies": {
+      "is_assertion": true,
+      "implemented": true,
+      "required_capabilities": ["process_monitor"],
+      "params": {
+        "attempt": { "type": "int", "required": false, "min": 1, "max": 10 },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 600000 }
+      }
+    },
+    "capture_frame": {
+      "is_assertion": false,
+      "implemented": true,
+      "required_capabilities": ["display_capture"],
+      "params": {
+        "tag": { "type": "string", "required": false, "non_empty": true },
+        "redact_sensitive": { "type": "bool", "required": false },
+        "bind": { "type": "string", "required": false, "non_empty": true },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 600000 }
+      }
+    },
+    "assert_frame_not_blank": {
+      "is_assertion": true,
+      "implemented": true,
+      "required_capabilities": ["display_capture"],
+      "params": {
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 600000 }
+      }
+    },
+    "hotkey": {
+      "is_assertion": false,
+      "implemented": true,
+      "required_capabilities": ["keyboard", "window_match"],
+      "params": {
+        "keys": { "type": "key_array", "required": true, "non_empty": true },
+        "target_window": { "type": "string", "required": false, "enum": ["main"] },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 60000 }
+      }
+    },
+    "assert_menu_state": {
+      "is_assertion": true,
+      "implemented": true,
+      "required_capabilities": ["display_capture", "window_match"],
+      "params": {
+        "expected": { "type": "string", "required": true, "enum": ["open", "closed"] },
+        "target_window": { "type": "string", "required": false, "enum": ["main"] },
+        "menu_name": { "type": "string", "required": false, "non_empty": true },
+        "expected_menu_names": { "type": "string_array", "required": false, "non_empty": true },
+        "expected_menu_items": { "type": "string_array", "required": false, "non_empty": true },
+        "bind": { "type": "string", "required": false, "non_empty": true },
+        "baseline_ref": { "type": "string", "required": false, "non_empty": true },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 60000 }
+      }
+    },
+    "click": {
+      "is_assertion": false,
+      "implemented": false,
+      "required_capabilities": ["pointer"],
+      "params": {
+        "target_ref": { "type": "string", "required": false, "non_empty": true },
+        "x": { "type": "int", "required": false, "min": 0, "max": 16384 },
+        "y": { "type": "int", "required": false, "min": 0, "max": 16384 },
+        "button": { "type": "int", "required": false, "min": 1, "max": 5 },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 60000 }
+      }
+    },
+    "assert_visible": {
+      "is_assertion": true,
+      "implemented": false,
+      "required_capabilities": ["display_capture"],
+      "params": {
+        "target_ref": { "type": "string", "required": false, "non_empty": true },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 60000 }
+      }
+    },
+    "type_text": {
+      "is_assertion": false,
+      "implemented": false,
+      "required_capabilities": ["keyboard"],
+      "params": {
+        "text": { "type": "string", "required": true, "non_empty": true },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 60000 }
+      }
+    },
+    "type_unique_token": {
+      "is_assertion": false,
+      "implemented": false,
+      "required_capabilities": ["keyboard"],
+      "params": {
+        "prefix": { "type": "string", "required": true, "non_empty": true },
+        "bind": { "type": "string", "required": true, "non_empty": true },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 60000 }
+      }
+    },
+    "save_document_to_task_dir": {
+      "is_assertion": false,
+      "implemented": false,
+      "required_capabilities": ["task_filesystem"],
+      "params": {
+        "filename": { "type": "string", "required": true, "non_empty": true },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 120000 }
+      }
+    },
+    "close_and_reopen_document": {
+      "is_assertion": false,
+      "implemented": false,
+      "required_capabilities": ["task_filesystem"],
+      "params": {
+        "filename": { "type": "string", "required": true, "non_empty": true },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 120000 }
+      }
+    },
+    "assert_document_contains_token": {
+      "is_assertion": true,
+      "implemented": false,
+      "required_capabilities": ["task_filesystem"],
+      "params": {
+        "token_ref": { "type": "string", "required": true, "non_empty": true },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 120000 }
+      }
+    },
+    "export_secondary_format": {
+      "is_assertion": false,
+      "implemented": false,
+      "required_capabilities": ["task_filesystem"],
+      "params": {
+        "format": { "type": "string", "required": true, "non_empty": true },
+        "output_name": { "type": "string", "required": true, "non_empty": true },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 120000 }
+      }
+    },
+    "assert_file_nonempty": {
+      "is_assertion": true,
+      "implemented": false,
+      "required_capabilities": ["task_filesystem"],
+      "params": {
+        "filename": { "type": "string", "required": true, "non_empty": true },
+        "min_bytes": { "type": "int", "required": false, "min": 1, "max": 1073741824 },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 120000 }
+      }
+    },
+    "start_mock_http_server": {
+      "is_assertion": false,
+      "implemented": false,
+      "required_capabilities": ["mock_http_server"],
+      "params": {
+        "route": { "type": "string", "required": true, "non_empty": true },
+        "body": { "type": "string", "required": true },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 60000 }
+      }
+    },
+    "assert_mock_http_hit": {
+      "is_assertion": true,
+      "implemented": false,
+      "required_capabilities": ["mock_http_server"],
+      "params": {
+        "route": { "type": "string", "required": true, "non_empty": true },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 120000 }
+      }
+    },
+    "trigger_mock_download": {
+      "is_assertion": false,
+      "implemented": false,
+      "required_capabilities": ["mock_http_server"],
+      "params": {
+        "route": { "type": "string", "required": true, "non_empty": true },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 120000 }
+      }
+    },
+    "assert_download_sha256": {
+      "is_assertion": true,
+      "implemented": false,
+      "required_capabilities": ["mock_http_server"],
+      "params": {
+        "route": { "type": "string", "required": true, "non_empty": true },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 120000 }
+      }
+    },
+    "resize_window": {
+      "is_assertion": false,
+      "implemented": false,
+      "required_capabilities": ["window_control"],
+      "params": {
+        "width": { "type": "int", "required": true, "min": 64, "max": 16384 },
+        "height": { "type": "int", "required": true, "min": 64, "max": 16384 },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 60000 }
+      }
+    },
+    "scan_task_listening_ports": {
+      "is_assertion": false,
+      "implemented": false,
+      "required_capabilities": ["network_probe"],
+      "params": {
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 60000 }
+      }
+    },
+    "stress_approved_controls": {
+      "is_assertion": false,
+      "implemented": false,
+      "required_capabilities": ["pointer"],
+      "params": {
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 120000 }
+      }
+    },
+    "stress_hotkey_burst": {
+      "is_assertion": false,
+      "implemented": false,
+      "required_capabilities": ["keyboard"],
+      "params": {
+        "combos": { "type": "combo_array", "required": true, "non_empty": true },
+        "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 120000 }
+      }
+    }
+  }
+}

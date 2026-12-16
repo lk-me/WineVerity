@@ -122,88 +122,305 @@ void TestPlanAndReport::testInvalidContractRejectionA09() {
 }
 
 void TestPlanAndReport::testAggregationExampleAndAllSkippedA07() {
-    // v0.2 Section 7.2 numerical example:
-    // 10 fixed applicable: 8 PASS, 1 optional SKIP (login), 1 required BLOCKED (missing probe)
-    // => exec pass rate = 8/8 (100.0%), coverage = 8/10 (80.0%), verdict = INCOMPLETE, defects = 0
-    wv::RunResult run;
-    run.runId = QStringLiteral("a07-demo");
-    run.runStatus = wv::RunStatus::Completed;
-    run.cleanupStatus = wv::CleanupStatus::Ok;
+    auto buildFrozenPlan10 = [](bool opt9, bool req10, bool includeNa11) -> wv::TestPlan {
+        wv::TestPlan plan;
+        plan.appProfile = QStringLiteral("PROFILE_UTILITY_TOOL");
+        for (int i = 1; i <= 10; ++i) {
+            wv::TestCaseSpec sp;
+            sp.caseId = QStringLiteral("TC-%1").arg(i);
+            sp.name = QStringLiteral("Planned Case %1").arg(i);
+            sp.category = (i <= 4) ? wv::CategoryId::Lifecycle
+                                   : ((i <= 9) ? wv::CategoryId::Interaction : wv::CategoryId::Service);
+            sp.severity = (i <= 2) ? wv::Severity::P0
+                                   : ((i <= 5) ? wv::Severity::P1 : ((i <= 7) ? wv::Severity::P2 : wv::Severity::P3));
+            sp.required = (i == 9) ? !opt9 : ((i == 10) ? req10 : true);
+            sp.source = (i == 7) ? wv::CaseSource::Manual
+                                 : ((i == 8) ? wv::CaseSource::AiPlanned : wv::CaseSource::Fixed);
+            sp.platforms = QStringList{QStringLiteral("WINE"), QStringLiteral("WINDOWS")};
+            plan.cases.append(sp);
+        }
+        if (includeNa11) {
+            wv::TestCaseSpec na;
+            na.caseId = QStringLiteral("TC-11");
+            na.name = QStringLiteral("Windows-Only Check");
+            na.category = wv::CategoryId::Lifecycle;
+            na.severity = wv::Severity::P2;
+            na.required = false;
+            na.source = wv::CaseSource::Fixed;
+            na.platforms = QStringList{QStringLiteral("WINDOWS")};
+            plan.cases.append(na);
+        }
+        return plan;
+    };
 
-    for (int i = 1; i <= 8; ++i) {
-        wv::CaseResult cr;
-        cr.caseId = QStringLiteral("TC-%1").arg(i);
-        cr.name = QStringLiteral("Pass %1").arg(i);
-        cr.category = (i <= 4) ? wv::CategoryId::Lifecycle : wv::CategoryId::Interaction;
-        cr.severity = (i <= 2) ? wv::Severity::P0 : (i <= 5 ? wv::Severity::P1 : (i <= 7 ? wv::Severity::P2 : wv::Severity::P3));
-        cr.required = true;
-        cr.source = wv::CaseSource::Fixed;
-        cr.status = wv::CaseStatus::Pass;
-        run.cases.append(cr);
-    }
+    auto verifyCategorySeverityTotals = [](const wv::AggregatedSummary &s, int expectedTotalWithNa) {
+        int catTotal = 0, sevTotal = 0;
+        int catPass = 0, sevPass = 0;
+        int catFail = 0, sevFail = 0;
+        int catBlocked = 0, sevBlocked = 0;
+        int catSkip = 0, sevSkip = 0;
+        for (const auto &b : s.fixedByCategory) {
+            catTotal += b.applicable + b.na;
+            catPass += b.pass;
+            catFail += b.fail;
+            catBlocked += b.blocked;
+            catSkip += b.skip;
+        }
+        for (const auto &b : s.fixedBySeverity) {
+            sevTotal += b.applicable + b.na;
+            sevPass += b.pass;
+            sevFail += b.fail;
+            sevBlocked += b.blocked;
+            sevSkip += b.skip;
+        }
+        QCOMPARE(catTotal, expectedTotalWithNa);
+        QCOMPARE(sevTotal, expectedTotalWithNa);
+        QCOMPARE(catPass, s.fixedTotal.pass);
+        QCOMPARE(sevPass, s.fixedTotal.pass);
+        QCOMPARE(catFail, s.fixedTotal.fail);
+        QCOMPARE(sevFail, s.fixedTotal.fail);
+        QCOMPARE(catBlocked, s.fixedTotal.blocked);
+        QCOMPARE(sevBlocked, s.fixedTotal.blocked);
+        QCOMPARE(catSkip, s.fixedTotal.skip);
+        QCOMPARE(sevSkip, s.fixedTotal.skip);
+    };
+
+    // Scenario 2 (Original v0.2 Section 7.2 A07 8/10 example with explicit frozen plan):
+    // 10 applicable (+1 N/A): 8 PASS, 1 optional SKIP, 1 required BLOCKED
     {
+        wv::RunResult run;
+        run.runId = QStringLiteral("a07-demo");
+        run.runStatus = wv::RunStatus::Completed;
+        run.cleanupStatus = wv::CleanupStatus::Ok;
+        run.plan = buildFrozenPlan10(true, true, true);
+
+        for (int i = 1; i <= 8; ++i) {
+            wv::CaseResult cr;
+            cr.caseId = QStringLiteral("TC-%1").arg(i);
+            cr.status = wv::CaseStatus::Pass;
+            cr.assertionsPassed = 1;
+            run.cases.append(cr);
+        }
         wv::CaseResult optSkip;
         optSkip.caseId = QStringLiteral("TC-9");
-        optSkip.category = wv::CategoryId::Interaction;
-        optSkip.severity = wv::Severity::P1;
-        optSkip.required = false;
-        optSkip.source = wv::CaseSource::Fixed;
         optSkip.status = wv::CaseStatus::Skip;
         optSkip.reasonCode = QStringLiteral("LOGIN_REQUIRED");
         run.cases.append(optSkip);
-    }
-    {
+
         wv::CaseResult reqBlocked;
         reqBlocked.caseId = QStringLiteral("TC-10");
-        reqBlocked.category = wv::CategoryId::Service;
-        reqBlocked.severity = wv::Severity::P1;
-        reqBlocked.required = true;
-        reqBlocked.source = wv::CaseSource::Fixed;
         reqBlocked.status = wv::CaseStatus::Blocked;
         reqBlocked.reasonCode = QStringLiteral("CAPABILITY_MISSING");
         run.cases.append(reqBlocked);
+
+        // TC-11 omitted from run.cases -> backfilled as N/A from frozen platforms=["WINDOWS"]
+        wv::ResultAggregator::reconcileWithFrozenPlan(&run);
+        QCOMPARE(run.cases.size(), 11);
+        QCOMPARE(wv::toString(run.cases.last().status), QStringLiteral("N/A"));
+
+        const wv::AggregatedSummary sum = wv::ResultAggregator::aggregate(run);
+        QCOMPARE(sum.fixedTotal.applicable, 10);
+        QCOMPARE(sum.fixedTotal.na, 1);
+        QCOMPARE(sum.fixedExecPassRateText, QStringLiteral("8/8 (100.0%)"));
+        QCOMPARE(sum.fixedCoverageRateText, QStringLiteral("8/10 (80.0%)"));
+        QCOMPARE(wv::toString(sum.verdict), QStringLiteral("INCOMPLETE"));
+        QCOMPARE(sum.totalUniqueDefects, 0);
+        verifyCategorySeverityTotals(sum, 11);
+
+        // Verify rendered Markdown matches frozen summary
+        run.summary = sum;
+        const QString md = wv::ReportWriter::renderMarkdown(run);
+        QVERIFY(md.contains(QStringLiteral("8/8 (100.0%)")));
+        QVERIFY(md.contains(QStringLiteral("8/10 (80.0%)")));
+        QVERIFY(md.contains(QStringLiteral("INCOMPLETE")));
     }
+
+    // G2 Table Row 1: 10 applicable required, 1 PASS then BLOCKED -> 1/1 (100.0%), 1/10 (10.0%), INCOMPLETE
     {
-        // N/A item must not enter applicable denominator
-        wv::CaseResult naItem;
-        naItem.caseId = QStringLiteral("TC-11");
-        naItem.category = wv::CategoryId::Lifecycle;
-        naItem.severity = wv::Severity::P2;
-        naItem.required = false;
-        naItem.source = wv::CaseSource::Fixed;
-        naItem.status = wv::CaseStatus::NotApplicable;
-        naItem.reasonCode = QStringLiteral("PLATFORM_NOT_APPLICABLE");
-        run.cases.append(naItem);
+        wv::RunResult run;
+        run.runId = QStringLiteral("g2-row1");
+        run.runStatus = wv::RunStatus::Blocked;
+        run.cleanupStatus = wv::CleanupStatus::Ok;
+        run.plan = buildFrozenPlan10(false, true, false);
+
+        wv::CaseResult first;
+        first.caseId = QStringLiteral("TC-1");
+        first.status = wv::CaseStatus::Pass;
+        first.assertionsPassed = 1;
+        run.cases.append(first);
+
+        wv::ResultAggregator::reconcileWithFrozenPlan(&run);
+        QCOMPARE(run.cases.size(), 10);
+        for (int i = 1; i < 10; ++i) {
+            QCOMPARE(wv::toString(run.cases[i].status), QStringLiteral("BLOCKED"));
+            QCOMPARE(run.cases[i].reasonCode, QStringLiteral("RUN_ENDED_BEFORE_EXECUTION"));
+        }
+
+        const wv::AggregatedSummary sum = wv::ResultAggregator::aggregate(run);
+        QCOMPARE(sum.fixedTotal.applicable, 10);
+        QCOMPARE(sum.fixedTotal.pass, 1);
+        QCOMPARE(sum.fixedTotal.blocked, 9);
+        QCOMPARE(sum.fixedExecPassRateText, QStringLiteral("1/1 (100.0%)"));
+        QCOMPARE(sum.fixedCoverageRateText, QStringLiteral("1/10 (10.0%)"));
+        QCOMPARE(wv::toString(sum.verdict), QStringLiteral("INCOMPLETE"));
+        verifyCategorySeverityTotals(sum, 10);
+
+        run.summary = sum;
+        const QString md = wv::ReportWriter::renderMarkdown(run);
+        QVERIFY(md.contains(QStringLiteral("1/1 (100.0%)")));
+        QVERIFY(md.contains(QStringLiteral("1/10 (10.0%)")));
     }
 
-    const wv::AggregatedSummary sum = wv::ResultAggregator::aggregate(run);
-    QCOMPARE(sum.fixedTotal.applicable, 10);
-    QCOMPARE(sum.fixedTotal.na, 1);
-    QCOMPARE(sum.fixedExecPassRateText, QStringLiteral("8/8 (100.0%)"));
-    QCOMPARE(sum.fixedCoverageRateText, QStringLiteral("8/10 (80.0%)"));
-    QCOMPARE(wv::toString(sum.verdict), QStringLiteral("INCOMPLETE"));
-    QCOMPARE(sum.totalUniqueDefects, 0);
+    // G2 Table Row 3: 10 applicable, 9 PASS + 1 optional SKIP, no other anomaly -> 9/9, 9/10, CONDITIONAL_PASS
+    {
+        wv::RunResult run;
+        run.runId = QStringLiteral("g2-row3");
+        run.runStatus = wv::RunStatus::Completed;
+        run.cleanupStatus = wv::CleanupStatus::Ok;
+        run.plan = buildFrozenPlan10(true, true, false);
 
-    // Cross-view total equality check: sum(byCategory) == sum(bySeverity)
-    int catSum = 0, sevSum = 0;
-    for (const auto &b : sum.fixedByCategory) catSum += b.applicable + b.na;
-    for (const auto &b : sum.fixedBySeverity) sevSum += b.applicable + b.na;
-    QCOMPARE(catSum, sevSum);
-    QCOMPARE(catSum, 11);
+        for (int i = 1; i <= 10; ++i) {
+            if (i == 9) continue; // optional TC-9 skipped
+            wv::CaseResult cr;
+            cr.caseId = QStringLiteral("TC-%1").arg(i);
+            cr.status = wv::CaseStatus::Pass;
+            cr.assertionsPassed = 1;
+            run.cases.append(cr);
+        }
+        wv::CaseResult optSkip;
+        optSkip.caseId = QStringLiteral("TC-9");
+        optSkip.status = wv::CaseStatus::Skip;
+        optSkip.reasonCode = QStringLiteral("OPTIONAL_SKIPPED");
+        run.cases.append(optSkip);
 
-    // All-skipped plan must show exec pass rate N/A and must NOT be PASS
-    wv::RunResult allSkip;
-    allSkip.runStatus = wv::RunStatus::Completed;
-    allSkip.cleanupStatus = wv::CleanupStatus::Ok;
-    wv::CaseResult s1;
-    s1.caseId = QStringLiteral("S-1");
-    s1.required = false;
-    s1.status = wv::CaseStatus::Skip;
-    s1.reasonCode = QStringLiteral("LOGIN_REQUIRED");
-    allSkip.cases.append(s1);
-    const wv::AggregatedSummary skipSum = wv::ResultAggregator::aggregate(allSkip);
-    QCOMPARE(skipSum.fixedExecPassRateText, QStringLiteral("N/A"));
-    QCOMPARE(wv::toString(skipSum.verdict), QStringLiteral("INCOMPLETE"));
+        const wv::AggregatedSummary sum = wv::ResultAggregator::aggregate(run);
+        QCOMPARE(sum.fixedTotal.applicable, 10);
+        QCOMPARE(sum.fixedTotal.pass, 9);
+        QCOMPARE(sum.fixedTotal.skip, 1);
+        QCOMPARE(sum.fixedExecPassRateText, QStringLiteral("9/9 (100.0%)"));
+        QCOMPARE(sum.fixedCoverageRateText, QStringLiteral("9/10 (90.0%)"));
+        QCOMPARE(wv::toString(sum.verdict), QStringLiteral("CONDITIONAL_PASS"));
+        verifyCategorySeverityTotals(sum, 10);
+    }
+
+    // G2 Table Row 4: 10 applicable, 9 PASS + 1 P3 valid assertion FAIL -> 9/10, 10/10, FAIL
+    {
+        wv::RunResult run;
+        run.runId = QStringLiteral("g2-row4");
+        run.runStatus = wv::RunStatus::Completed;
+        run.cleanupStatus = wv::CleanupStatus::Ok;
+        run.plan = buildFrozenPlan10(true, true, false);
+
+        for (int i = 1; i <= 10; ++i) {
+            wv::CaseResult cr;
+            cr.caseId = QStringLiteral("TC-%1").arg(i);
+            cr.status = (i == 10) ? wv::CaseStatus::Fail : wv::CaseStatus::Pass;
+            cr.assertionsPassed = (i == 10) ? 0 : 1;
+            cr.assertionsFailed = (i == 10) ? 1 : 0;
+            run.cases.append(cr);
+        }
+
+        const wv::AggregatedSummary sum = wv::ResultAggregator::aggregate(run);
+        QCOMPARE(sum.fixedTotal.applicable, 10);
+        QCOMPARE(sum.fixedTotal.pass, 9);
+        QCOMPARE(sum.fixedTotal.fail, 1);
+        QCOMPARE(sum.fixedBySeverity[wv::Severity::P3].fail, 1);
+        QCOMPARE(sum.fixedExecPassRateText, QStringLiteral("9/10 (90.0%)"));
+        QCOMPARE(sum.fixedCoverageRateText, QStringLiteral("10/10 (100.0%)"));
+        QCOMPARE(wv::toString(sum.verdict), QStringLiteral("FAIL"));
+        verifyCategorySeverityTotals(sum, 10);
+    }
+
+    // G2 Table Row 5: Plan frozen (10 applicable), cancelled BEFORE first case runs -> N/A, 0/10 (0.0%), INCOMPLETE
+    {
+        wv::RunResult run;
+        run.runId = QStringLiteral("g2-row5");
+        run.runStatus = wv::RunStatus::Cancelled;
+        run.cleanupStatus = wv::CleanupStatus::Ok;
+        run.plan = buildFrozenPlan10(true, true, false);
+
+        wv::ResultAggregator::reconcileWithFrozenPlan(&run);
+        QCOMPARE(run.cases.size(), 10);
+        for (const auto &cr : run.cases) {
+            QCOMPARE(wv::toString(cr.status), QStringLiteral("SKIP"));
+            QCOMPARE(cr.reasonCode, QStringLiteral("CANCELLED"));
+        }
+
+        const wv::AggregatedSummary sum = wv::ResultAggregator::aggregate(run);
+        QCOMPARE(sum.fixedTotal.applicable, 10);
+        QCOMPARE(sum.fixedTotal.skip, 10);
+        QCOMPARE(sum.fixedExecPassRateText, QStringLiteral("N/A"));
+        QCOMPARE(sum.fixedCoverageRateText, QStringLiteral("0/10 (0.0%)"));
+        QCOMPARE(wv::toString(sum.verdict), QStringLiteral("INCOMPLETE"));
+        verifyCategorySeverityTotals(sum, 10);
+    }
+
+    // G2 Extra 1: Plan compilation failed (no frozen plan) -> NO fake coverage (both rates N/A, INCOMPLETE)
+    {
+        wv::RunResult compileFailed;
+        compileFailed.runId = QStringLiteral("g2-no-plan");
+        compileFailed.runStatus = wv::RunStatus::Blocked;
+        compileFailed.cleanupStatus = wv::CleanupStatus::NotNeeded;
+        const wv::AggregatedSummary sum = wv::ResultAggregator::aggregate(compileFailed);
+        QCOMPARE(sum.fixedTotal.applicable, 0);
+        QCOMPARE(sum.fixedExecPassRateText, QStringLiteral("N/A"));
+        QCOMPARE(sum.fixedCoverageRateText, QStringLiteral("N/A"));
+        QVERIFY(!sum.hasFixedCoverageRate);
+        QCOMPARE(wv::toString(sum.verdict), QStringLiteral("INCOMPLETE"));
+    }
+
+    // G2 Extra 2: Retries counted once & preserve confirmed FAIL; runtime dynamic cases counted separately
+    {
+        wv::RunResult run;
+        run.runId = QStringLiteral("g2-retry-and-dynamic");
+        run.runStatus = wv::RunStatus::Completed;
+        run.cleanupStatus = wv::CleanupStatus::Ok;
+        run.plan = buildFrozenPlan10(false, true, false);
+
+        // Attempt 1 fails TC-1, Attempt 2 passes TC-1 -> confirmed FAIL must be preserved!
+        wv::CaseResult failTry;
+        failTry.caseId = QStringLiteral("TC-1");
+        failTry.status = wv::CaseStatus::Fail;
+        failTry.assertionsFailed = 1;
+        run.cases.append(failTry);
+
+        wv::CaseResult passRetry;
+        passRetry.caseId = QStringLiteral("TC-1");
+        passRetry.status = wv::CaseStatus::Pass;
+        passRetry.assertionsPassed = 1;
+        run.cases.append(passRetry);
+
+        for (int i = 2; i <= 10; ++i) {
+            wv::CaseResult cr;
+            cr.caseId = QStringLiteral("TC-%1").arg(i);
+            cr.status = wv::CaseStatus::Pass;
+            cr.assertionsPassed = 1;
+            run.cases.append(cr);
+        }
+
+        // Dynamic runtime-expanded case must NOT inflate fixed plan denominator 10
+        wv::CaseResult dyn;
+        dyn.caseId = QStringLiteral("AI-DYN-001");
+        dyn.name = QStringLiteral("Runtime Explored Button");
+        dyn.category = wv::CategoryId::Interaction;
+        dyn.severity = wv::Severity::P2;
+        dyn.required = false;
+        dyn.source = wv::CaseSource::AiRuntimeExpanded;
+        dyn.status = wv::CaseStatus::Pass;
+        dyn.assertionsPassed = 1;
+        run.cases.append(dyn);
+
+        const wv::AggregatedSummary sum = wv::ResultAggregator::aggregate(run);
+        QCOMPARE(sum.fixedTotal.applicable, 10);
+        QCOMPARE(sum.fixedTotal.fail, 1);
+        QCOMPARE(sum.fixedTotal.pass, 9);
+        QCOMPARE(sum.fixedExecPassRateText, QStringLiteral("9/10 (90.0%)"));
+        QCOMPARE(sum.fixedCoverageRateText, QStringLiteral("10/10 (100.0%)"));
+        QCOMPARE(sum.dynamicTotal.applicable, 1);
+        QCOMPARE(sum.dynamicTotal.pass, 1);
+        QCOMPARE(sum.dynamicExecPassRateText, QStringLiteral("1/1 (100.0%)"));
+        QCOMPARE(wv::toString(sum.verdict), QStringLiteral("FAIL"));
+    }
 }
 
 void TestPlanAndReport::testCrossSeveritySingleDefect() {

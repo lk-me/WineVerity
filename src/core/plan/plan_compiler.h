@@ -84,17 +84,29 @@ struct ProfileMatchResult {
     QStringList matchedSignals;
 };
 
+class ActionRegistry;
+
 class PlanCompiler {
 public:
     static bool parseCaseJson(const QJsonObject &obj,
                               TestCaseSpec *out,
                               QList<ValidationError> *errorsOut);
 
+    static bool parseCaseJson(const QJsonObject &obj,
+                              TestCaseSpec *out,
+                              QList<ValidationError> *errorsOut,
+                              const ActionRegistry *registry);
+
     static bool validateCases(const QList<TestCaseSpec> &cases,
                               QList<ValidationError> *errorsOut);
 
     static bool validatePlan(const TestPlan &plan,
                              QList<ValidationError> *errorsOut);
+
+    // Deterministic execution stage assignment & stable intra-stage topological sort (T6)
+    static int caseExecutionStage(const QString &caseId);
+    static QList<const TestCaseSpec *> sortStageCasesTopologically(
+        const QList<const TestCaseSpec *> &stageCases);
 
     static ProfileMatchResult classifyEntry(const CandidateEntry &entry,
                                             const QString &profilesDir);
@@ -105,6 +117,18 @@ public:
                         Intensity intensity,
                         bool aiEnabled,
                         const QString &loginStrategy,
+                        TestPlan *planOut,
+                        QList<ValidationError> *errorsOut,
+                        QString *blockReasonCodeOut,
+                        QString *blockMessageOut);
+
+    static bool compile(const CandidateEntry &entry,
+                        const QString &profilesDir,
+                        const QString &explicitProfileId,
+                        Intensity intensity,
+                        bool aiEnabled,
+                        const QString &loginStrategy,
+                        const ActionRegistry *registry,
                         TestPlan *planOut,
                         QList<ValidationError> *errorsOut,
                         QString *blockReasonCodeOut,

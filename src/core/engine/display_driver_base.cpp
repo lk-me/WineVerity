@@ -1,11 +1,223 @@
 #include "display/display_driver.h"
 
+#include <QElapsedTimer>
 #include <QHash>
+#include <QPair>
+#include <QThread>
 
 #include <algorithm>
 #include <cmath>
 
 namespace wv {
+
+QImage IDisplayDriver::captureRegion(const QRect &rect) {
+    const QImage screen = captureScreen();
+    if (screen.isNull() || rect.isEmpty()) {
+        return {};
+    }
+    const QRect clamped = rect.intersected(screen.rect());
+    if (clamped.isEmpty()) {
+        // Fallback when mock driver returns window-sized image without root offset
+        return screen;
+    }
+    return screen.copy(clamped);
+}
+
+bool IDisplayDriver::isModifierKeyName(const QString &keyName) {
+    return keyName == QLatin1String("Alt")
+        || keyName == QLatin1String("Ctrl")
+        || keyName == QLatin1String("Shift")
+        || keyName == QLatin1String("Super");
+}
+
+bool IDisplayDriver::keyNameToKeySym(const QString &keyName, quint32 *keysymOut) {
+    if (keysymOut) *keysymOut = 0;
+    if (keyName.isEmpty()) return false;
+
+    static const QHash<QString, quint32> kSpecial = {
+        {QStringLiteral("Alt"),       0xffe9u}, // XK_Alt_L
+        {QStringLiteral("Ctrl"),      0xffe3u}, // XK_Control_L
+        {QStringLiteral("Shift"),     0xffe1u}, // XK_Shift_L
+        {QStringLiteral("Super"),     0xffebu}, // XK_Super_L
+        {QStringLiteral("Escape"),    0xff1bu}, // XK_Escape
+        {QStringLiteral("Return"),    0xff0du}, // XK_Return
+        {QStringLiteral("Tab"),       0xff09u}, // XK_Tab
+        {QStringLiteral("Space"),     0x0020u}, // XK_space
+        {QStringLiteral("Backspace"), 0xff08u}, // XK_BackSpace
+        {QStringLiteral("Delete"),    0xffffu}, // XK_Delete
+        {QStringLiteral("Home"),      0xff50u}, // XK_Home
+        {QStringLiteral("Left"),      0xff51u}, // XK_Left
+        {QStringLiteral("Up"),        0xff52u}, // XK_Up
+        {QStringLiteral("Right"),     0xff53u}, // XK_Right
+        {QStringLiteral("Down"),      0xff54u}, // XK_Down
+        {QStringLiteral("PageUp"),    0xff55u}, // XK_Page_Up
+        {QStringLiteral("PageDown"),  0xff56u}, // XK_Page_Down
+        {QStringLiteral("End"),       0xff57u}, // XK_End
+        {QStringLiteral("F1"),        0xffbeu},
+        {QStringLiteral("F2"),        0xffbfu},
+        {QStringLiteral("F3"),        0xffc0u},
+        {QStringLiteral("F4"),        0xffc1u},
+        {QStringLiteral("F5"),        0xffc2u},
+        {QStringLiteral("F6"),        0xffc3u},
+        {QStringLiteral("F7"),        0xffc4u},
+        {QStringLiteral("F8"),        0xffc5u},
+        {QStringLiteral("F9"),        0xffc6u},
+        {QStringLiteral("F10"),       0xffc7u},
+        {QStringLiteral("F11"),       0xffc8u},
+        {QStringLiteral("F12"),       0xffc9u},
+    };
+
+    auto it = kSpecial.constFind(keyName);
+    if (it != kSpecial.constEnd()) {
+        if (keysymOut) *keysymOut = it.value();
+        return true;
+    }
+
+    if (keyName.size() == 1) {
+        const QChar ch = keyName.at(0);
+        if (ch >= QLatin1Char('A') && ch <= QLatin1Char('Z')) {
+            // Use lowercase X11 keysym so Alt+F / Ctrl+N maps to base keycode without implicit Shift
+            if (keysymOut) *keysymOut = static_cast<quint32>(ch.toLower().unicode());
+            return true;
+        }
+        if (ch >= QLatin1Char('0') && ch <= QLatin1Char('9')) {
+            if (keysymOut) *keysymOut = static_cast<quint32>(ch.unicode());
+            return true;
+        }
+    }
+    return false;
+}
+
+KeyComboResult IDisplayDriver::sendKeyCombo(const QStringList &keys,
+                                            quint64 targetWindowId,
+                                            const std::atomic<bool> *cancelFlag) {
+    KeyComboResult res;
+    if (keys.isEmpty()) {
+        res.reasonCode = QStringLiteral("INVALID_KEY_COMBO");
+        res.detail = QStringLiteral("Key combo list is empty");
+        return res;
+    }
+
+    QList<QPair<QString, quint32>> resolved;
+    resolved.reserve(keys.size());
+    for (const QString &k : keys) {
+        quint32 ks = 0;
+        if (!keyNameToKeySym(k, &ks)) {
+            res.reasonCode = QStringLiteral("INVALID_KEY_COMBO");
+            res.detail = QStringLiteral("Unknown key name '%1'").arg(k);
+            return res;
+        }
+        resolved.append({k, ks});
+    }
+
+    auto cancelled = [&]() -> bool {
+        return cancelFlag != nullptr && cancelFlag->load();
+    };
+
+    if (cancelled()) {
+        res.reasonCode = QStringLiteral("CANCELLED");
+        res.detail = QStringLiteral("Cancelled before activating target window");
+        return res;
+    }
+
+    // Confirm target window activation & focus before sending any key events
+    if (targetWindowId != 0) {
+        if (!activateWindow(targetWindowId)) {
+            res.reasonCode = QStringLiteral("WINDOW_ACTIVATE_FAILED");
+            res.detail = QStringLiteral("activateWindow(0x%1) returned false").arg(targetWindowId, 0, 16);
+            return res;
+        }
+
+        QElapsedTimer focusTimer;
+        focusTimer.start();
+        bool focused = (activeWindow() == targetWindowId);
+        while (!focused && focusTimer.elapsed() < 500) {
+            if (cancelled()) {
+                res.reasonCode = QStringLiteral("CANCELLED");
+                res.detail = QStringLiteral("Cancelled while waiting for window focus");
+                return res;
+            }
+            QThread::msleep(25);
+            focused = (activeWindow() == targetWindowId);
+        }
+        if (!focused) {
+            res.reasonCode = QStringLiteral("WINDOW_ACTIVATE_FAILED");
+            res.detail = QStringLiteral("Target window 0x%1 did not become active (actual=0x%2)")
+                             .arg(targetWindowId, 0, 16)
+                             .arg(activeWindow(), 0, 16);
+            return res;
+        }
+    }
+
+    QList<QPair<QString, quint32>> pressed;
+    pressed.reserve(resolved.size());
+
+    auto releasePressedReverse = [&]() -> bool {
+        bool allReleased = true;
+        for (int i = pressed.size() - 1; i >= 0; --i) {
+            const bool upOk = sendKeyUp(pressed[i].second);
+            res.sentEvents.append(QStringLiteral("UP:%1").arg(pressed[i].first));
+            if (!upOk) {
+                allReleased = false;
+            }
+        }
+        pressed.clear();
+        return allReleased;
+    };
+
+    for (int i = 0; i < resolved.size(); ++i) {
+        if (cancelled()) {
+            (void)releasePressedReverse();
+            res.reasonCode = QStringLiteral("CANCELLED");
+            res.detail = QStringLiteral("Cancelled mid-combo before pressing '%1'").arg(resolved[i].first);
+            return res;
+        }
+        if (targetWindowId != 0 && activeWindow() != targetWindowId) {
+            (void)releasePressedReverse();
+            res.reasonCode = QStringLiteral("WINDOW_FOCUS_LOST");
+            res.detail = QStringLiteral("Focus lost mid-combo before pressing '%1' (expected=0x%2, actual=0x%3)")
+                             .arg(resolved[i].first)
+                             .arg(targetWindowId, 0, 16)
+                             .arg(activeWindow(), 0, 16);
+            return res;
+        }
+        if (!sendKeyDown(resolved[i].second)) {
+            (void)releasePressedReverse();
+            res.reasonCode = QStringLiteral("KEY_SEND_FAILED");
+            res.detail = QStringLiteral("Driver rejected key press '%1' (keysym=0x%2)")
+                             .arg(resolved[i].first)
+                             .arg(resolved[i].second, 0, 16);
+            return res;
+        }
+        pressed.append(resolved[i]);
+        res.sentEvents.append(QStringLiteral("DOWN:%1").arg(resolved[i].first));
+
+        if (i + 1 < resolved.size()) {
+            QThread::msleep(25);
+        }
+    }
+
+    QThread::msleep(35);
+    const bool cancelledBeforeRelease = cancelled();
+    const bool releaseOk = releasePressedReverse();
+
+    if (cancelledBeforeRelease) {
+        res.reasonCode = QStringLiteral("CANCELLED");
+        res.detail = QStringLiteral("Cancelled during key combo; all pressed keys released");
+        return res;
+    }
+    if (!releaseOk) {
+        res.reasonCode = QStringLiteral("KEY_RELEASE_FAILED");
+        res.detail = QStringLiteral("Driver reported failure releasing one or more keys in combo [%1]")
+                         .arg(keys.join(QLatin1Char('+')));
+        return res;
+    }
+
+    res.ok = true;
+    res.detail = QStringLiteral("Sent key combo [%1] (%2)")
+                     .arg(keys.join(QLatin1Char('+')), res.sentEvents.join(QStringLiteral(", ")));
+    return res;
+}
 
 FrameBlankAnalysis IDisplayDriver::analyzeBlankness(const QImage &image) {
     FrameBlankAnalysis out;

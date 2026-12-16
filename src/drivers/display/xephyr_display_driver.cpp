@@ -13,6 +13,14 @@ XephyrDisplayDriver::XephyrDisplayDriver(QString workDir, quint64 embedParentWin
 
 bool XephyrDisplayDriver::start(int width, int height, QString *errorOut) {
     if (errorOut) errorOut->clear();
+#if defined(WINEVERITY_HAS_XCB) && !WINEVERITY_HAS_XCB
+    Q_UNUSED(width);
+    Q_UNUSED(height);
+    if (errorOut) {
+        *errorOut = QStringLiteral("Xephyr XCB display backend disabled at build time (WINEVERITY_ENABLE_XCB=OFF)");
+    }
+    return false;
+#else
     stop();
 
     m_width = width;
@@ -59,6 +67,7 @@ bool XephyrDisplayDriver::start(int width, int height, QString *errorOut) {
     }
 
     return finishServerStartup(pipeFds[0], errorOut);
+#endif
 }
 
 } // namespace wv

@@ -1,0 +1,783 @@
+#include "engine/ui_actions.h"
+
+#include "parity/image_diff.h"
+
+#include <QColor>
+#include <QElapsedTimer>
+#include <QJsonArray>
+#include <QPainter>
+#include <QProcess>
+#include <QStandardPaths>
+#include <QTemporaryFile>
+#include <QThread>
+
+#include <algorithm>
+
+namespace wv {
+
+namespace {
+
+QJsonArray toJsonStringArray(const QStringList &list) {
+    QJsonArray arr;
+    for (const QString &s : list) arr.append(s);
+    return arr;
+}
+
+QStringList readStringArrayParam(const QJsonObject &params, const QString &key) {
+    QStringList out;
+    const QJsonArray arr = params.value(key).toArray();
+    for (const QJsonValue &v : arr) {
+        const QString s = v.toString().trimmed();
+        if (!s.isEmpty()) out.append(s);
+    }
+    return out;
+}
+
+QRect menuObserveRectFor(const WindowInfo &win) {
+    const int x = std::max(0, win.geometry.x());
+    const int y = std::max(0, win.geometry.y());
+    const int w = std::max(1, win.geometry.width() + 120);
+    const int h = std::max(1, win.geometry.height() + 200);
+    return QRect(x, y, w, h);
+}
+
+bool isRejectedPopupRole(const PopupWindowInfo &p) {
+    const QString wt = p.windowType.toLower();
+    if (wt == QLatin1String("tooltip")
+        || wt == QLatin1String("notification")
+        || wt == QLatin1String("splash")
+        || wt == QLatin1String("dnd")
+        || wt == QLatin1String("desktop")
+        || wt == QLatin1String("dock")) {
+        return true;
+    }
+    const QString cls = p.wmClass.toLower();
+    if (cls.contains(QStringLiteral("tooltip"))) {
+        return true;
+    }
+    return false;
+}
+
+// Filters X11 override_redirect popups to those anchored to the target window's
+// top-left menu bar zone, owned by the target process/window, and excluding tooltips (R2 / T4).
+QList<PopupWindowInfo> matchingAnchoredMenuPopups(IDisplayDriver *display, const WindowInfo &win) {
+    QList<PopupWindowInfo> hits;
+    if (!display) return hits;
+
+    const int anchorLeftMin = win.geometry.left() - 16;
+    const int anchorLeftMax = win.geometry.left() + std::max(win.geometry.width() / 2, 220);
+    const int anchorTopMin = win.geometry.top() - 8;
+    const int anchorTopMax = win.geometry.top() + 90;
+    const QRect nearWin = win.geometry.adjusted(-24, -24, 160, 220);
+
+    for (const auto &p : display->listOverrideRedirectPopups()) {
+        if (isRejectedPopupRole(p)) continue;
+        if (p.pid > 0 && win.pid > 0 && p.pid != win.pid) continue;
+        if (p.transientFor != 0 && win.windowId != 0 && p.transientFor != win.windowId) continue;
+        if (!p.geometry.intersects(nearWin)) continue;
+        if (p.geometry.width() < 40 || p.geometry.height() < 20) continue;
+        if (p.geometry.left() < anchorLeftMin || p.geometry.left() > anchorLeftMax) continue;
+        if (p.geometry.top() < anchorTopMin || p.geometry.top() > anchorTopMax) continue;
+        hits.append(p);
+    }
+    return hits;
+}
+
+QImage preprocessMenuCropForOcr(const QImage &src) {
+    if (src.isNull() || src.width() < 8 || src.height() < 8) return {};
+    const QImage rgb = src.convertToFormat(QImage::Format_RGB32);
+    QImage gray(rgb.size(), QImage::Format_Grayscale8);
+    for (int y = 0; y < rgb.height(); ++y) {
+        const QRgb *line = reinterpret_cast<const QRgb *>(rgb.constScanLine(y));
+        int minHx = rgb.width();
+        int maxHx = -1;
+        int hCount = 0;
+        for (int x = 0; x < rgb.width(); ++x) {
+            const int r = qRed(line[x]);
+            const int b = qBlue(line[x]);
+            if (b - r > 35 && b > 140) {
+                if (x < minHx) minHx = x;
+                if (x > maxHx) maxHx = x;
+                hCount += 1;
+            }
+        }
+        const bool hasHighlight = (hCount >= 8);
+        uchar *out = gray.scanLine(y);
+        for (int x = 0; x < rgb.width(); ++x) {
+            const int r = qRed(line[x]);
+            const int g = qGreen(line[x]);
+            const int b = qBlue(line[x]);
+            const int l = static_cast<int>(0.299 * r + 0.587 * g + 0.114 * b);
+            if (hasHighlight && x >= minHx && x <= maxHx) {
+                out[x] = static_cast<uchar>((l > 175) ? 0 : 255);
+            } else {
+                out[x] = static_cast<uchar>((l < 110) ? 0 : 255);
+            }
+        }
+    }
+    const QImage scaled = gray.scaled(gray.width() * 4, gray.height() * 4,
+                                      Qt::IgnoreAspectRatio, Qt::FastTransformation);
+    QImage padded(scaled.width() + 24, scaled.height() + 24, QImage::Format_Grayscale8);
+    padded.fill(255);
+    QPainter p(&padded);
+    p.drawImage(12, 12, scaled);
+    return padded;
+}
+
+QString runMenuCropOcr(const QImage &crop) {
+    static const QString tesseractBin = QStandardPaths::findExecutable(QStringLiteral("tesseract"));
+    if (tesseractBin.isEmpty() || crop.isNull()) return {};
+
+    const QImage prep = preprocessMenuCropForOcr(crop);
+    if (prep.isNull()) return {};
+
+    QTemporaryFile tf(QStringLiteral("wv_menu_ocr_XXXXXX.png"));
+    if (!tf.open()) return {};
+    const QString path = tf.fileName();
+    tf.close();
+    if (!prep.save(path, "PNG")) return {};
+
+    QProcess p;
+    p.start(tesseractBin, {path, QStringLiteral("stdout"), QStringLiteral("-l"), QStringLiteral("eng"),
+                           QStringLiteral("--psm"), QStringLiteral("6")});
+    if (!p.waitForFinished(3000) || p.exitCode() != 0) {
+        return {};
+    }
+    return QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+}
+
+QString normalizeMenuText(const QString &raw) {
+    QString out;
+    out.reserve(raw.size());
+    for (const QChar ch : raw) {
+        if (ch == QLatin1Char('&')) continue;
+        if (ch.isLetterOrNumber() || (ch.unicode() >= 0x4E00 && ch.unicode() <= 0x9FFF)) {
+            out.append(ch.toLower());
+        } else if (ch.isSpace() || ch == QLatin1Char('-') || ch == QLatin1Char('_')) {
+            if (!out.isEmpty() && out.back() != QLatin1Char(' ')) out.append(QLatin1Char(' '));
+        }
+    }
+    return out.trimmed();
+}
+
+bool hasReadableIdentityText(const QString &text) {
+    int meaningful = 0;
+    for (const QChar ch : text) {
+        if (ch.isLetter() || (ch.unicode() >= 0x4E00 && ch.unicode() <= 0x9FFF)) {
+            meaningful += 1;
+        }
+    }
+    return meaningful >= 2;
+}
+
+bool matchesAnyExpectedToken(const QString &observed, const QStringList &expectedList) {
+    const QString normObs = normalizeMenuText(observed);
+    if (normObs.isEmpty()) return false;
+    const QStringList obsWords = normObs.split(QLatin1Char(' '));
+    for (const QString &expRaw : expectedList) {
+        const QString normExp = normalizeMenuText(expRaw);
+        if (normExp.isEmpty()) continue;
+        if (normObs == normExp || obsWords.contains(normExp)) {
+            return true;
+        }
+        if (normExp.size() >= 3 && normObs.contains(normExp)) {
+            return true;
+        }
+        // CJK single/multi-char substring match
+        if (normExp.at(0).unicode() >= 0x4E00 && normObs.contains(normExp)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+void UiActions::registerActions(StepExecutor &executor) {
+    executor.registerHandler(QStringLiteral("capture_frame"), &UiActions::captureFrame);
+    executor.registerHandler(QStringLiteral("assert_frame_not_blank"), &UiActions::assertFrameNotBlank);
+    executor.registerHandler(QStringLiteral("hotkey"), &UiActions::hotkey);
+    executor.registerHandler(QStringLiteral("assert_menu_state"), &UiActions::assertMenuState);
+    executor.registerHandler(QStringLiteral("assert_window_responsive"), &UiActions::assertWindowResponsive);
+}
+
+StepResult UiActions::captureFrame(const StepSpec &step,
+                                   StepExecutionContext &ctx,
+                                   RunSession &session,
+                                   RunRecorder &recorder) {
+    StepResult sr;
+    sr.stepId = step.id;
+    sr.action = step.action;
+    sr.expected = QStringLiteral("Captured non-null window frame");
+
+    QElapsedTimer t;
+    t.start();
+
+    IDisplayDriver *display = session.display();
+    if (!display || session.mainWindow.windowId == 0) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("NO_TARGET_WINDOW");
+        sr.observed = QStringLiteral("No active target window available for capture_frame");
+        return sr;
+    }
+
+    const QImage frame = display->captureWindow(session.mainWindow.windowId);
+    if (frame.isNull()) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("DISPLAY_CAPTURE_FAILED");
+        sr.observed = QStringLiteral("Step %1 (capture_frame) blocked: display driver returned null image").arg(step.id);
+        return sr;
+    }
+
+    const QString tag = step.params.value(QLatin1String("tag")).toString(ctx.caseId + QLatin1Char('_') + step.id);
+    const QString ev = recorder.saveScreenshot(tag, frame);
+    if (!ev.isEmpty()) {
+        sr.evidencePaths.append(ev);
+        ctx.caseEvidence.append(ev);
+    }
+
+    const QString bindKey = step.params.value(QLatin1String("bind")).toString().trimmed();
+    if (!bindKey.isEmpty()) {
+        ctx.boundFrames.insert(bindKey, frame);
+    }
+
+    recorder.emitFrame(frame, HudEvent{ctx.caseId, tag, session.mainWindow.geometry, false});
+    sr.durationMs = t.elapsed();
+    sr.outcome = StepOutcome::Pass;
+    sr.observed = QStringLiteral("Captured %1x%2 frame").arg(frame.width()).arg(frame.height());
+    return sr;
+}
+
+StepResult UiActions::assertFrameNotBlank(const StepSpec &step,
+                                          StepExecutionContext &ctx,
+                                          RunSession &session,
+                                          RunRecorder &recorder) {
+    StepResult sr;
+    sr.stepId = step.id;
+    sr.action = step.action;
+    sr.isAssertion = true;
+    sr.expected = QStringLiteral("Non-blank rendered window frame");
+
+    QElapsedTimer t;
+    t.start();
+
+    IDisplayDriver *display = session.display();
+    if (!display || session.mainWindow.windowId == 0) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("NO_TARGET_WINDOW");
+        sr.observed = QStringLiteral("No target window available for assert_frame_not_blank");
+        return sr;
+    }
+
+    const QImage frame = display->captureWindow(session.mainWindow.windowId);
+    if (frame.isNull()) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("DISPLAY_CAPTURE_FAILED");
+        sr.observed = QStringLiteral("Step %1 (assert_frame_not_blank) blocked: display returned null image").arg(step.id);
+        return sr;
+    }
+
+    const FrameBlankAnalysis b = IDisplayDriver::analyzeBlankness(frame);
+    sr.durationMs = t.elapsed();
+    sr.assertionExecuted = true;
+    if (!b.valid || b.isBlank) {
+        const QString ev = recorder.saveScreenshot(QStringLiteral("%1_%2_blank").arg(ctx.caseId, step.id), frame);
+        if (!ev.isEmpty()) {
+            sr.evidencePaths.append(ev);
+            ctx.caseEvidence.append(ev);
+        }
+        sr.outcome = StepOutcome::Fail;
+        sr.reasonCode = QStringLiteral("FRAME_BLANK");
+        sr.observed = QStringLiteral("Blank frame (dominantColorRatio=%1, lumaStdDev=%2)")
+                          .arg(b.dominantColorRatio, 0, 'f', 3)
+                          .arg(b.lumaStdDev, 0, 'f', 2);
+        return sr;
+    }
+
+    sr.outcome = StepOutcome::Pass;
+    sr.observed = QStringLiteral("Non-blank (dominantColorRatio=%1, lumaStdDev=%2)")
+                      .arg(b.dominantColorRatio, 0, 'f', 3)
+                      .arg(b.lumaStdDev, 0, 'f', 2);
+    return sr;
+}
+
+StepResult UiActions::hotkey(const StepSpec &step,
+                             StepExecutionContext &,
+                             RunSession &session,
+                             RunRecorder &) {
+    StepResult sr;
+    sr.stepId = step.id;
+    sr.action = step.action;
+
+    const QJsonArray keyArr = step.params.value(QLatin1String("keys")).toArray();
+    QStringList keys;
+    for (const QJsonValue &kv : keyArr) {
+        keys.append(kv.toString());
+    }
+
+    sr.expected = QStringLiteral("Activate window 0x%1 and send hotkey [%2]")
+                      .arg(session.mainWindow.windowId, 0, 16)
+                      .arg(keys.join(QLatin1Char('+')));
+
+    QElapsedTimer t;
+    t.start();
+
+    IDisplayDriver *display = session.display();
+    if (!display || session.mainWindow.windowId == 0) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("NO_TARGET_WINDOW");
+        sr.observed = QStringLiteral("No active target window available for hotkey");
+        return sr;
+    }
+
+    const KeyComboResult kr = display->sendKeyCombo(keys, session.mainWindow.windowId, session.options().cancelFlag);
+    sr.durationMs = t.elapsed();
+    sr.extra = QJsonObject{
+        {"keys", keyArr},
+        {"key_events", toJsonStringArray(kr.sentEvents)},
+    };
+
+    if (!kr.ok) {
+        if (kr.reasonCode == QLatin1String("CANCELLED")) {
+            session.result().runStatus = RunStatus::Cancelled;
+            sr.outcome = StepOutcome::Cancelled;
+            sr.reasonCode = QStringLiteral("CANCELLED");
+            sr.observed = kr.detail;
+        } else {
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = kr.reasonCode;
+            sr.observed = kr.detail;
+        }
+        return sr;
+    }
+
+    sr.outcome = StepOutcome::Pass;
+    sr.observed = kr.detail;
+    return sr;
+}
+
+StepResult UiActions::assertMenuState(const StepSpec &step,
+                                      StepExecutionContext &ctx,
+                                      RunSession &session,
+                                      RunRecorder &recorder) {
+    StepResult sr;
+    sr.stepId = step.id;
+    sr.action = step.action;
+    sr.isAssertion = true;
+
+    const QString expectedState = step.params.value(QLatin1String("expected")).toString();
+    const int timeoutMs = step.params.value(QLatin1String("timeout_ms")).toInt(3000);
+    const QString bindKey = step.params.value(QLatin1String("bind")).toString().trimmed();
+    const QString baselineRef = step.params.value(QLatin1String("baseline_ref")).toString().trimmed();
+
+    sr.expected = QStringLiteral("Anchored menu state '%1' on target window 0x%2 within %3 ms")
+                      .arg(expectedState)
+                      .arg(session.mainWindow.windowId, 0, 16)
+                      .arg(timeoutMs);
+
+    QElapsedTimer stepTimer;
+    stepTimer.start();
+
+    IDisplayDriver *display = session.display();
+    if (!display || session.mainWindow.windowId == 0) {
+        sr.durationMs = stepTimer.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("NO_TARGET_WINDOW");
+        sr.observed = QStringLiteral("No active target window available for assert_menu_state");
+        return sr;
+    }
+
+    // R2: Pixel diff alone is insufficient; backend MUST provide popup/menu observation probe
+    if (!display->supportsPopupObservation()) {
+        sr.durationMs = stepTimer.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("MENU_OBSERVATION_UNSUPPORTED");
+        sr.observed = QStringLiteral("Display backend does not support menu/popup observation; pixel diff alone is insufficient");
+        return sr;
+    }
+
+    QImage baselineImg;
+    if (!baselineRef.isEmpty()) {
+        baselineImg = ctx.boundFrames.value(baselineRef);
+        if (baselineImg.isNull()) {
+            sr.durationMs = stepTimer.elapsed();
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = QStringLiteral("BASELINE_EVIDENCE_MISSING");
+            sr.observed = QStringLiteral("Step %1 (assert_menu_state) missing bound baseline '%2' in current case context")
+                              .arg(step.id, baselineRef);
+            return sr;
+        }
+    }
+
+    const QRect observeRect = menuObserveRectFor(session.mainWindow);
+    const qint64 deadlineMs = session.elapsedMs() + timeoutMs;
+
+    bool matched = false;
+    QImage lastImg;
+    int lastAnchoredPopups = 0;
+    double lastOverallDiff = 0.0;
+    double lastPopupDiff = 0.0;
+    bool hadDiff = false;
+    bool lastPopupRenderedContent = false;
+    PopupWindowInfo matchedPopup;
+    QRect matchedPopupLocal;
+
+    while (true) {
+        if (session.isCancelled()) {
+            session.result().runStatus = RunStatus::Cancelled;
+            sr.durationMs = stepTimer.elapsed();
+            sr.outcome = StepOutcome::Cancelled;
+            sr.reasonCode = QStringLiteral("CANCELLED");
+            sr.observed = QStringLiteral("Cancelled while observing menu state");
+            return sr;
+        }
+
+        lastImg = display->captureRegion(observeRect);
+        if (lastImg.isNull()) {
+            sr.durationMs = stepTimer.elapsed();
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = QStringLiteral("DISPLAY_CAPTURE_FAILED");
+            sr.observed = QStringLiteral("Step %1 (assert_menu_state) blocked: captureRegion returned null image").arg(step.id);
+            return sr;
+        }
+
+        const QList<PopupWindowInfo> anchoredPopups = matchingAnchoredMenuPopups(display, session.mainWindow);
+        lastAnchoredPopups = anchoredPopups.size();
+        hadDiff = false;
+        lastOverallDiff = 0.0;
+        lastPopupDiff = 0.0;
+        lastPopupRenderedContent = false;
+        matchedPopup = PopupWindowInfo{};
+        matchedPopupLocal = QRect{};
+
+        if (!baselineImg.isNull()) {
+            const ImageDiffResult diff = ImageDiff::compare(baselineImg, lastImg);
+            if (!diff.comparable) {
+                sr.durationMs = stepTimer.elapsed();
+                sr.outcome = StepOutcome::Blocked;
+                sr.reasonCode = QStringLiteral("OBSERVATION_INCOMPARABLE");
+                sr.observed = QStringLiteral("Step %1 (assert_menu_state) blocked: %2").arg(step.id, diff.nonComparableReason);
+                return sr;
+            }
+            hadDiff = true;
+            lastOverallDiff = diff.pixelDiffRatio;
+        }
+
+        // Verify recognizable rendered content inside any anchored popup's bounds (R2 / T4)
+        for (const PopupWindowInfo &pop : anchoredPopups) {
+            const QRect popupLocal = pop.geometry
+                                         .translated(-observeRect.x(), -observeRect.y())
+                                         .intersected(lastImg.rect());
+            if (popupLocal.width() < 20 || popupLocal.height() < 16) continue;
+            const QImage popupCrop = lastImg.copy(popupLocal);
+            const FrameBlankAnalysis popupBlank = IDisplayDriver::analyzeBlankness(popupCrop);
+            if (!baselineImg.isNull()) {
+                const ImageDiffResult pd = ImageDiff::compare(baselineImg.copy(popupLocal), popupCrop);
+                if (pd.comparable) {
+                    if (pd.pixelDiffRatio > lastPopupDiff) {
+                        lastPopupDiff = pd.pixelDiffRatio;
+                    }
+                    if (popupBlank.valid && !popupBlank.isBlank
+                        && (pd.pixelDiffRatio >= 0.05 || lastOverallDiff >= 0.005)) {
+                        lastPopupRenderedContent = true;
+                        matchedPopup = pop;
+                        matchedPopupLocal = popupLocal;
+                    }
+                }
+            } else if (popupBlank.valid && !popupBlank.isBlank) {
+                lastPopupRenderedContent = true;
+                matchedPopup = pop;
+                matchedPopupLocal = popupLocal;
+            }
+        }
+
+        if (expectedState == QLatin1String("open")) {
+            // Strictly require an anchored menu popup with rendered content;
+            // arbitrary corner pixel changes or tooltips NEVER satisfy menu-open (R2 / T4)!
+            if (lastAnchoredPopups > 0 && lastPopupRenderedContent) {
+                matched = true;
+                break;
+            }
+        } else {
+            const bool noAnchoredPopup = (lastAnchoredPopups == 0);
+            const bool visualRestored = (!hadDiff) || (lastOverallDiff <= 0.002);
+            if (noAnchoredPopup && visualRestored) {
+                matched = true;
+                break;
+            }
+        }
+
+        const qint64 rem = session.remainingBudgetMs(deadlineMs);
+        if (rem <= 0) break;
+        QThread::msleep(static_cast<unsigned long>(std::min<qint64>(80, rem)));
+    }
+
+    QStringList expectedMenuNames = readStringArrayParam(step.params, QStringLiteral("expected_menu_names"));
+    const QString singleMenuName = step.params.value(QLatin1String("menu_name")).toString().trimmed();
+    if (!singleMenuName.isEmpty() && !expectedMenuNames.contains(singleMenuName)) {
+        expectedMenuNames.append(singleMenuName);
+    }
+    const QStringList expectedMenuItems = readStringArrayParam(step.params, QStringLiteral("expected_menu_items"));
+
+    QString identitySource = QStringLiteral("not_required");
+    QString observedMenuLabel;
+    QStringList observedMenuItems;
+
+    // T4: When expected menu names/items are declared on expected=open, verify menu identity!
+    if (matched && expectedState == QLatin1String("open")
+        && (!expectedMenuNames.isEmpty() || !expectedMenuItems.isEmpty())) {
+        if (!matchedPopup.menuLabel.trimmed().isEmpty() || !matchedPopup.menuItems.isEmpty()) {
+            identitySource = QStringLiteral("driver_metadata");
+            observedMenuLabel = matchedPopup.menuLabel.trimmed();
+            observedMenuItems = matchedPopup.menuItems;
+        } else {
+            // Fall back to highlight-normalized OCR on the menu bar header above popup + popup interior
+            const int barX = std::max(0, matchedPopupLocal.left() - 4);
+            const int barTop = std::max(0, matchedPopupLocal.top() - 24);
+            const int barW = std::min(std::max(90, matchedPopupLocal.width()), lastImg.width() - barX);
+            const int barH = std::max(0, matchedPopupLocal.top() - barTop);
+            if (barW >= 16 && barH >= 10) {
+                const QString rawBar = runMenuCropOcr(lastImg.copy(QRect(barX, barTop, barW, barH)));
+                if (hasReadableIdentityText(rawBar)) {
+                    observedMenuLabel = rawBar.split(QLatin1Char('\n')).first().trimmed();
+                }
+            }
+            const QRect innerPop = matchedPopupLocal.adjusted(2, 2, -2, -2).intersected(lastImg.rect());
+            if (innerPop.width() >= 16 && innerPop.height() >= 12) {
+                const QString rawPop = runMenuCropOcr(lastImg.copy(innerPop));
+                for (const QString &ln : rawPop.split(QLatin1Char('\n'))) {
+                    const QString t = ln.trimmed();
+                    if (hasReadableIdentityText(t)) {
+                        observedMenuItems.append(t);
+                    }
+                }
+            }
+            identitySource = (!observedMenuLabel.isEmpty() || !observedMenuItems.isEmpty())
+                ? QStringLiteral("ocr_menu_crop")
+                : QStringLiteral("none");
+        }
+
+        sr.durationMs = stepTimer.elapsed();
+        sr.extra = QJsonObject{
+            {"anchored_popups", lastAnchoredPopups},
+            {"pixel_diff", lastOverallDiff},
+            {"popup_diff", lastPopupDiff},
+            {"popup_rendered_content", lastPopupRenderedContent},
+            {"identity_source", identitySource},
+            {"observed_menu_label", observedMenuLabel},
+            {"observed_menu_items", toJsonStringArray(observedMenuItems)},
+        };
+
+        if (identitySource == QLatin1String("none")) {
+            const QString ev = recorder.saveScreenshot(
+                QStringLiteral("%1_%2_menu_identity_unverifiable").arg(ctx.caseId, step.id), lastImg);
+            if (!ev.isEmpty()) {
+                sr.evidencePaths.append(ev);
+                ctx.caseEvidence.append(ev);
+            }
+            sr.assertionExecuted = false;
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = QStringLiteral("MENU_IDENTITY_UNVERIFIABLE");
+            sr.observed = QStringLiteral("Menu popup opened (anchored_popups=%1), but no readable menu label/items identity signal was available")
+                              .arg(lastAnchoredPopups);
+            // Dismiss the popup we opened after evidence capture so downstream cases are not polluted
+            (void)display->sendKeyCombo(QStringList{QStringLiteral("Escape")}, session.mainWindow.windowId, session.options().cancelFlag);
+            (void)display->sendKeyCombo(QStringList{QStringLiteral("Escape")}, session.mainWindow.windowId, session.options().cancelFlag);
+            return sr;
+        }
+
+        const bool labelChecked = !expectedMenuNames.isEmpty() && !observedMenuLabel.isEmpty();
+        const bool labelMatched = labelChecked && matchesAnyExpectedToken(observedMenuLabel, expectedMenuNames);
+        const bool itemsChecked = !expectedMenuItems.isEmpty() && !observedMenuItems.isEmpty();
+        bool itemsMatched = false;
+        if (itemsChecked) {
+            for (const QString &it : observedMenuItems) {
+                if (matchesAnyExpectedToken(it, expectedMenuItems)) {
+                    itemsMatched = true;
+                    break;
+                }
+            }
+        }
+
+        const bool labelContradicts = labelChecked && !labelMatched;
+        const bool itemsContradict = itemsChecked && !itemsMatched;
+        const bool anyPositiveMatch = labelMatched || itemsMatched;
+
+        if (labelContradicts || itemsContradict || !anyPositiveMatch) {
+            const QString ev = recorder.saveScreenshot(
+                QStringLiteral("%1_%2_wrong_menu").arg(ctx.caseId, step.id), lastImg);
+            if (!ev.isEmpty()) {
+                sr.evidencePaths.append(ev);
+                ctx.caseEvidence.append(ev);
+            }
+            sr.assertionExecuted = true;
+            sr.outcome = StepOutcome::Fail;
+            sr.reasonCode = QStringLiteral("WRONG_MENU_OPENED");
+            sr.observed = QStringLiteral("Opened wrong menu (source=%1, label='%2', items=[%3]; expected names=[%4], items=[%5])")
+                              .arg(identitySource,
+                                   observedMenuLabel,
+                                   observedMenuItems.join(QStringLiteral(", ")),
+                                   expectedMenuNames.join(QStringLiteral(", ")),
+                                   expectedMenuItems.join(QStringLiteral(", ")));
+            // Dismiss the opened menu after saving failure screenshot so downstream cases (e.g. BASE-06 return_key) are unaffected
+            (void)display->sendKeyCombo(QStringList{QStringLiteral("Escape")}, session.mainWindow.windowId, session.options().cancelFlag);
+            (void)display->sendKeyCombo(QStringList{QStringLiteral("Escape")}, session.mainWindow.windowId, session.options().cancelFlag);
+            return sr;
+        }
+    }
+
+    const QString obsStr = QStringLiteral("anchored_popups=%1, pixel_diff=%2, popup_diff=%3%4%5")
+                               .arg(lastAnchoredPopups)
+                               .arg(lastOverallDiff, 0, 'f', 4)
+                               .arg(lastPopupDiff, 0, 'f', 4)
+                               .arg(hadDiff ? QString() : QStringLiteral(" (baseline capture)"))
+                               .arg(identitySource != QLatin1String("not_required")
+                                        ? QStringLiteral(", menu_id=%1[%2]").arg(identitySource,
+                                                                                 !observedMenuLabel.isEmpty()
+                                                                                     ? observedMenuLabel
+                                                                                     : observedMenuItems.join(QStringLiteral("/")))
+                                        : QString());
+
+    sr.durationMs = stepTimer.elapsed();
+    sr.assertionExecuted = true;
+    sr.extra = QJsonObject{
+        {"anchored_popups", lastAnchoredPopups},
+        {"pixel_diff", lastOverallDiff},
+        {"popup_diff", lastPopupDiff},
+        {"popup_rendered_content", lastPopupRenderedContent},
+        {"identity_source", identitySource},
+        {"observed_menu_label", observedMenuLabel},
+        {"observed_menu_items", toJsonStringArray(observedMenuItems)},
+    };
+
+    if (matched) {
+        const QString shotTag = QStringLiteral("%1_%2_menu_%3").arg(ctx.caseId, step.id, expectedState);
+        const QString ev = recorder.saveScreenshot(shotTag, lastImg);
+        if (!ev.isEmpty()) {
+            sr.evidencePaths.append(ev);
+            ctx.caseEvidence.append(ev);
+        }
+        if (!bindKey.isEmpty()) {
+            ctx.boundFrames.insert(bindKey, lastImg);
+        }
+        if (expectedState == QLatin1String("open")) {
+            ctx.observedMenuOpened = true;
+        } else if (expectedState == QLatin1String("closed") && ctx.observedMenuOpened) {
+            ctx.observedMenuClosedAfterOpen = true;
+        }
+        recorder.emitFrame(lastImg, HudEvent{ctx.caseId, QStringLiteral("Menu %1").arg(expectedState), session.mainWindow.geometry, false});
+        sr.outcome = StepOutcome::Pass;
+        sr.observed = obsStr;
+        return sr;
+    }
+
+    const QString shotTag = QStringLiteral("%1_%2_menu_%3_timeout").arg(ctx.caseId, step.id, expectedState);
+    const QString ev = recorder.saveScreenshot(shotTag, lastImg);
+    if (!ev.isEmpty()) {
+        sr.evidencePaths.append(ev);
+        ctx.caseEvidence.append(ev);
+    }
+    sr.outcome = StepOutcome::Fail;
+    sr.reasonCode = (expectedState == QLatin1String("open"))
+        ? QStringLiteral("MENU_NOT_OPENED")
+        : QStringLiteral("MENU_NOT_CLOSED");
+    sr.observed = QStringLiteral("Timed out after %1 ms (%2)").arg(stepTimer.elapsed()).arg(obsStr);
+    return sr;
+}
+
+StepResult UiActions::assertWindowResponsive(const StepSpec &step,
+                                             StepExecutionContext &ctx,
+                                             RunSession &session,
+                                             RunRecorder &) {
+    const int attempt = step.params.value(QLatin1String("attempt")).toInt(session.currentLaunchAttempt);
+    StepResult sr;
+    sr.stepId = step.id;
+    sr.action = step.action;
+    sr.isAssertion = true;
+    sr.extra = QJsonObject{{"attempt", attempt}};
+
+    const int timeoutMs = step.params.value(QLatin1String("timeout_ms")).toInt(session.result().plan.thresholds.anrTimeoutMs);
+    const bool allowUiFallback = step.params.value(QLatin1String("allow_ui_roundtrip_fallback")).toBool(false);
+
+    QElapsedTimer t;
+    t.start();
+
+    if (!session.options().disableProcessTelemetry) {
+        const auto smp = session.telemetry().sampleNow(session.elapsedMs());
+        if (smp.businessProcCount <= 0) {
+            session.result().appCrashed = true;
+            sr.durationMs = t.elapsed();
+            sr.assertionExecuted = true;
+            sr.outcome = StepOutcome::Fail;
+            sr.reasonCode = QStringLiteral("BUSINESS_PROCESS_EXITED");
+            sr.expected = QStringLiteral("Business process alive and window responsive");
+            sr.observed = QStringLiteral("0 business processes running");
+            return sr;
+        }
+    }
+
+    IDisplayDriver *display = session.display();
+    if (!display || session.mainWindow.windowId == 0) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("NO_TARGET_WINDOW");
+        sr.expected = QStringLiteral("Target window responsive");
+        sr.observed = QStringLiteral("No target window available");
+        return sr;
+    }
+
+    if (session.mainWindow.supportsPing && session.availableCaps.contains(QStringLiteral("window_ping"))) {
+        int pingMs = -1;
+        sr.expected = QStringLiteral("EWMH _NET_WM_PING reply within %1 ms").arg(timeoutMs);
+        const bool pingOk = display->pingWindow(session.mainWindow.windowId, timeoutMs, &pingMs);
+        sr.durationMs = t.elapsed();
+        sr.assertionExecuted = true;
+        if (!pingOk) {
+            session.result().telemetry.anrDetected = true;
+            sr.outcome = StepOutcome::Fail;
+            sr.reasonCode = QStringLiteral("WINDOW_UNRESPONSIVE_ANR");
+            sr.observed = QStringLiteral("EWMH _NET_WM_PING timed out after %1 ms").arg(timeoutMs);
+            return sr;
+        }
+        sr.outcome = StepOutcome::Pass;
+        sr.observed = QStringLiteral("EWMH _NET_WM_PING replied in %1 ms").arg(pingMs);
+        return sr;
+    }
+
+    if (allowUiFallback && ctx.observedMenuOpened && ctx.observedMenuClosedAfterOpen) {
+        sr.expected = QStringLiteral("Window responsive via declared UI roundtrip fallback");
+        bool windowStillMapped = false;
+        for (const auto &w : display->listWindows()) {
+            if (w.windowId == session.mainWindow.windowId) {
+                windowStillMapped = true;
+                break;
+            }
+        }
+        sr.durationMs = t.elapsed();
+        sr.assertionExecuted = true;
+        if (!windowStillMapped) {
+            sr.outcome = StepOutcome::Fail;
+            sr.reasonCode = QStringLiteral("WINDOW_CLOSED_UNEXPECTEDLY");
+            sr.observed = QStringLiteral("Main window 0x%1 no longer mapped after UI roundtrip")
+                              .arg(session.mainWindow.windowId, 0, 16);
+            return sr;
+        }
+        sr.outcome = StepOutcome::Pass;
+        sr.observed = QStringLiteral("Menu open/close UI roundtrip verified and main window still mapped");
+        return sr;
+    }
+
+    sr.durationMs = t.elapsed();
+    sr.outcome = StepOutcome::Blocked;
+    sr.reasonCode = QStringLiteral("WINDOW_PING_UNSUPPORTED");
+    sr.expected = QStringLiteral("Valid responsiveness probe (_NET_WM_PING or declared UI roundtrip)");
+    sr.observed = QStringLiteral("Window does not advertise _NET_WM_PING and no declared UI roundtrip fallback evidence exists");
+    return sr;
+}
+
+} // namespace wv

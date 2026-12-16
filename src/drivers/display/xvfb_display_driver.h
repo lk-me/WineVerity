@@ -25,14 +25,25 @@ public:
     QList<WindowInfo> listWindows() override;
     QImage captureWindow(quint64 windowId) override;
     QImage captureScreen() override;
+    QImage captureRegion(const QRect &rect) override;
 
     bool pingWindow(quint64 windowId, int timeoutMs, int *elapsedMsOut = nullptr) override;
     bool closeWindow(quint64 windowId) override;
     bool activateWindow(quint64 windowId) override;
+    quint64 activeWindow() override;
 
     bool sendKeySym(quint32 keysym) override;
+    bool sendKeyDown(quint32 keysym) override;
+    bool sendKeyUp(quint32 keysym) override;
     bool sendClick(int x, int y, int button = 1) override;
     void releaseAllKeys() override;
+
+    QList<PopupWindowInfo> listOverrideRedirectPopups() override;
+#if defined(WINEVERITY_HAS_XCB) && !WINEVERITY_HAS_XCB
+    bool supportsPopupObservation() const override { return false; }
+#else
+    bool supportsPopupObservation() const override { return true; }
+#endif
 
 protected:
     bool prepareXauthAndPipe(int pipeFds[2], QString *errorOut);

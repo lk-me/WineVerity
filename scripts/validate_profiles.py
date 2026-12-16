@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Validate WineVerity v0.2 profile JSON contracts under profiles/."""
+"""Validate WineVerity v0.2 profile JSON contracts against the shared ActionRegistry."""
 
-import glob
 import json
 import sys
 from pathlib import Path
@@ -20,8 +19,133 @@ VALID_INTENSITIES = {"LOW", "HIGH"}
 VALID_PLATFORMS = {"WINE", "WINDOWS"}
 
 
+def is_strict_int(val) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def validate_step_against_registry(path: Path, cid: str, sid: str, step: dict,
+                                   actions: dict, valid_keys: set, errors: list) -> bool:
+    action = step.get("action")
+    if not isinstance(action, str) or not action.strip():
+        errors.append(f"{path}/{cid}/{sid}/steps.action: missing action")
+        return False
+
+    spec = actions.get(action)
+    if spec is None:
+        errors.append(f"{path}/{cid}/{sid}/steps.action: unregistered action {action!r} not in ActionRegistry")
+        return False
+
+    params_schema = spec.get("params", {})
+    ok = True
+
+    for key in step:
+        if key in ("id", "action"):
+            continue
+        if key not in params_schema:
+            errors.append(f"{path}/{cid}/{sid}/steps.{key}: unknown parameter {key!r} for action {action!r}")
+            ok = False
+
+    for pname, ps in params_schema.items():
+        if pname not in step:
+            if ps.get("required", False):
+                errors.append(f"{path}/{cid}/{sid}/steps.{pname}: missing required parameter {pname!r}")
+                ok = False
+            continue
+
+        val = step[pname]
+        ptype = ps.get("type")
+        if ptype == "string":
+            if not isinstance(val, str):
+                errors.append(f"{path}/{cid}/{sid}/steps.{pname}: must be string")
+                ok = False
+            else:
+                if ps.get("non_empty") and not val.strip():
+                    errors.append(f"{path}/{cid}/{sid}/steps.{pname}: must be non-empty string")
+                    ok = False
+                enum_vals = ps.get("enum")
+                if enum_vals and val not in enum_vals:
+                    errors.append(f"{path}/{cid}/{sid}/steps.{pname}: value {val!r} must be one of {enum_vals}")
+                    ok = False
+        elif ptype == "int":
+            if not is_strict_int(val):
+                errors.append(f"{path}/{cid}/{sid}/steps.{pname}: must be integer")
+                ok = False
+            else:
+                if "min" in ps and val < ps["min"]:
+                    errors.append(f"{path}/{cid}/{sid}/steps.{pname}: {val} < min {ps['min']}")
+                    ok = False
+                if "max" in ps and val > ps["max"]:
+                    errors.append(f"{path}/{cid}/{sid}/steps.{pname}: {val} > max {ps['max']}")
+                    ok = False
+        elif ptype == "bool":
+            if not isinstance(val, bool):
+                errors.append(f"{path}/{cid}/{sid}/steps.{pname}: must be boolean")
+                ok = False
+        elif ptype == "string_array":
+            if not isinstance(val, list):
+                errors.append(f"{path}/{cid}/{sid}/steps.{pname}: must be array of strings")
+                ok = False
+            elif ps.get("non_empty") and not val:
+                errors.append(f"{path}/{cid}/{sid}/steps.{pname}: must not be empty")
+                ok = False
+            else:
+                for idx, s in enumerate(val):
+                    if not isinstance(s, str) or not s.strip():
+                        errors.append(f"{path}/{cid}/{sid}/steps.{pname}[{idx}]: entry must be non-empty string")
+                        ok = False
+        elif ptype == "key_array":
+            if not isinstance(val, list):
+                errors.append(f"{path}/{cid}/{sid}/steps.{pname}: must be array of key names")
+                ok = False
+            elif ps.get("non_empty") and not val:
+                errors.append(f"{path}/{cid}/{sid}/steps.{pname}: must not be empty")
+                ok = False
+            else:
+                for idx, k in enumerate(val):
+                    if not isinstance(k, str) or not k.strip():
+                        errors.append(f"{path}/{cid}/{sid}/steps.{pname}[{idx}]: key must be non-empty string")
+                        ok = False
+                    elif valid_keys and k not in valid_keys:
+                        errors.append(f"{path}/{cid}/{sid}/steps.{pname}[{idx}]: unknown key name {k!r}")
+                        ok = False
+        elif ptype == "combo_array":
+            if not isinstance(val, list):
+                errors.append(f"{path}/{cid}/{sid}/steps.{pname}: must be array of key combos")
+                ok = False
+            elif ps.get("non_empty") and not val:
+                errors.append(f"{path}/{cid}/{sid}/steps.{pname}: must not be empty")
+                ok = False
+            else:
+                for c_idx, combo in enumerate(val):
+                    if not isinstance(combo, list) or not combo:
+                        errors.append(f"{path}/{cid}/{sid}/steps.{pname}[{c_idx}]: combo must be non-empty key array")
+                        ok = False
+                        continue
+                    for k_idx, k in enumerate(combo):
+                        if not isinstance(k, str) or not k.strip():
+                            errors.append(f"{path}/{cid}/{sid}/steps.{pname}[{c_idx}][{k_idx}]: key must be non-empty string")
+                            ok = False
+                        elif valid_keys and k not in valid_keys:
+                            errors.append(f"{path}/{cid}/{sid}/steps.{pname}[{c_idx}][{k_idx}]: unknown key name {k!r}")
+                            ok = False
+
+    return ok
+
+
 def validate_all(profiles_dir: Path) -> int:
-    paths = sorted(profiles_dir.glob("*.json"))
+    registry_path = profiles_dir / "action_registry.json"
+    if not registry_path.is_file():
+        print("ERROR: missing action_registry.json", file=sys.stderr)
+        return 1
+
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    if registry.get("schema_version") != "0.2" or not isinstance(registry.get("actions"), dict) or not registry["actions"]:
+        print("ERROR: invalid action_registry.json", file=sys.stderr)
+        return 1
+    valid_keys = set(registry.get("valid_keys", []))
+    actions = registry["actions"]
+
+    paths = sorted(p for p in profiles_dir.glob("*.json") if p.name != "action_registry.json")
     if not paths:
         print("ERROR: no profile json files found", file=sys.stderr)
         return 1
@@ -109,29 +233,34 @@ def validate_all(profiles_dir: Path) -> int:
             bound = set()
             has_assertion = False
             for s_idx, step in enumerate(steps):
+                if not isinstance(step, dict):
+                    errors.append(f"{path}/{cid}/steps[{s_idx}]: step entry must be object")
+                    continue
                 sid = step.get("id")
                 if not isinstance(sid, str) or not sid.strip():
                     errors.append(f"{path}/{cid}/steps[{s_idx}]: missing step id")
+                    sid_label = f"#{s_idx}"
                 elif sid in step_ids:
                     errors.append(f"{path}/{cid}/{sid}: duplicate step id")
+                    sid_label = sid
                 else:
                     step_ids.add(sid)
+                    sid_label = sid
 
+                step_ok = validate_step_against_registry(path, cid, sid_label, step, actions, valid_keys, errors)
                 action = step.get("action")
-                if not isinstance(action, str) or not action.strip():
-                    errors.append(f"{path}/{cid}/{sid}: missing action")
-                elif action.startswith("assert_"):
+                if step_ok and isinstance(action, str) and actions.get(action, {}).get("is_assertion", False):
                     has_assertion = True
 
-                for ref_key in ("target_ref", "token_ref"):
+                for ref_key in ("target_ref", "token_ref", "baseline_ref"):
                     if ref_key in step and step[ref_key] not in bound:
-                        errors.append(f"{path}/{cid}/{sid}: unbound {ref_key}={step[ref_key]!r}")
+                        errors.append(f"{path}/{cid}/{sid_label}/steps.{ref_key}: unbound {ref_key}={step[ref_key]!r}")
 
-                if "bind" in step:
-                    bound.add(step["bind"])
+                if "bind" in step and isinstance(step["bind"], str) and step["bind"].strip():
+                    bound.add(step["bind"].strip())
 
             if not has_assertion:
-                errors.append(f"{path}/{cid}: case must include at least one assert_* step")
+                errors.append(f"{path}/{cid}/steps: case must include at least one registered assertion step")
 
         # Cycle detection within profile + baseline graph
         visiting = set()
@@ -161,7 +290,7 @@ def validate_all(profiles_dir: Path) -> int:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
 
-    print(f"OK: validated {len(paths)} profile files, {len(global_ids)} cases against v0.2 contract")
+    print(f"OK: validated {len(paths)} profile files, {len(global_ids)} cases against ActionRegistry ({len(actions)} actions)")
     return 0
 
 

@@ -1,30 +1,137 @@
 #include "parity/parity_comparator.h"
 
+#include "report/archive_validator.h"
+
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
 #include <QJsonDocument>
+#include <QSet>
+
+#include <algorithm>
 
 namespace wv {
 
 namespace {
 
-bool loadJsonObj(const QString &path, QJsonObject *out, QString *errOut) {
-    if (out) *out = QJsonObject{};
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly)) {
-        if (errOut) *errOut = QStringLiteral("Cannot open JSON file: %1").arg(path);
-        return false;
+QString jsonValueBrief(const QJsonValue &v) {
+    if (v.isUndefined()) return QStringLiteral("<unset>");
+    if (v.isNull()) return QStringLiteral("null");
+    if (v.isBool()) return v.toBool() ? QStringLiteral("true") : QStringLiteral("false");
+    if (v.isDouble()) return QString::number(v.toDouble());
+    if (v.isString()) return v.toString();
+    if (v.isArray()) return QString::fromUtf8(QJsonDocument(v.toArray()).toJson(QJsonDocument::Compact));
+    if (v.isObject()) return QString::fromUtf8(QJsonDocument(v.toObject()).toJson(QJsonDocument::Compact));
+    return QStringLiteral("?");
+}
+
+QHash<QString, QJsonObject> indexPlanCases(const QJsonObject &planObj) {
+    QHash<QString, QJsonObject> m;
+    for (const QJsonValue &v : planObj.value(QLatin1String("cases")).toArray()) {
+        const QJsonObject o = v.toObject();
+        const QString cid = o.value(QLatin1String("case_id")).toString();
+        if (!cid.isEmpty()) m.insert(cid, o);
     }
-    QJsonParseError pe{};
-    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &pe);
-    if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
-        if (errOut) *errOut = QStringLiteral("Invalid JSON in %1: %2").arg(path, pe.errorString());
-        return false;
+    return m;
+}
+
+QStringList relevantThresholdKeysForCase(const QString &caseId) {
+    if (caseId == QLatin1String("BASE-02")) {
+        return {QStringLiteral("ready_timeout_ms"), QStringLiteral("cross_arch_ready_timeout_ms")};
     }
-    if (out) *out = doc.object();
-    return true;
+    if (caseId == QLatin1String("BASE-04")) {
+        return {QStringLiteral("memory_warmup_ms"), QStringLiteral("memory_min_samples"), QStringLiteral("telemetry_interval_ms")};
+    }
+    if (caseId == QLatin1String("BASE-05")) {
+        return {QStringLiteral("anr_timeout_ms"), QStringLiteral("idle_cpu_warn_percent"),
+                QStringLiteral("idle_cpu_warn_duration_ms"), QStringLiteral("telemetry_interval_ms")};
+    }
+    if (caseId == QLatin1String("BASE-06")) {
+        return {QStringLiteral("graceful_exit_timeout_ms")};
+    }
+    if (caseId == QLatin1String("BASE-02-REUSE")) {
+        return {QStringLiteral("ready_timeout_ms"), QStringLiteral("cross_arch_ready_timeout_ms"),
+                QStringLiteral("anr_timeout_ms"), QStringLiteral("graceful_exit_timeout_ms")};
+    }
+    return {};
+}
+
+// Compares per-case and per-step executable contract (actions, assertions, parameters, thresholds)
+// without comparing run_id, timestamps, or host-specific paths (T3).
+QStringList diffCaseContract(const QString &caseId,
+                             const QJsonObject &specA,
+                             const QJsonObject &specB,
+                             const QJsonObject &threshA,
+                             const QJsonObject &threshB) {
+    QStringList diffs;
+    if (specA.isEmpty() && specB.isEmpty()) {
+        return diffs;
+    }
+    if (specA.isEmpty() != specB.isEmpty()) {
+        diffs.append(QStringLiteral("plan_spec (%1 -> %2)")
+                         .arg(specA.isEmpty() ? QStringLiteral("absent") : QStringLiteral("present"),
+                              specB.isEmpty() ? QStringLiteral("absent") : QStringLiteral("present")));
+        return diffs;
+    }
+
+    const QStringList caseFields = {
+        QStringLiteral("category_id"),
+        QStringLiteral("severity"),
+        QStringLiteral("required"),
+        QStringLiteral("intensity"),
+        QStringLiteral("depends_on"),
+        QStringLiteral("platforms"),
+        QStringLiteral("requires"),
+        QStringLiteral("preconditions"),
+        QStringLiteral("stress_profile"),
+    };
+    for (const QString &field : caseFields) {
+        const QJsonValue va = specA.value(field);
+        const QJsonValue vb = specB.value(field);
+        if (va != vb) {
+            diffs.append(QStringLiteral("%1 (%2 -> %3)").arg(field, jsonValueBrief(va), jsonValueBrief(vb)));
+        }
+    }
+
+    const QJsonArray stepsA = specA.value(QLatin1String("steps")).toArray();
+    const QJsonArray stepsB = specB.value(QLatin1String("steps")).toArray();
+    if (stepsA.size() != stepsB.size()) {
+        diffs.append(QStringLiteral("steps.length (%1 -> %2)").arg(stepsA.size()).arg(stepsB.size()));
+    }
+
+    const int nSteps = std::min(stepsA.size(), stepsB.size());
+    for (int i = 0; i < nSteps; ++i) {
+        const QJsonObject sa = stepsA[i].toObject();
+        const QJsonObject sb = stepsB[i].toObject();
+        QStringList keys = sa.keys();
+        for (const QString &k : sb.keys()) {
+            if (!keys.contains(k)) keys.append(k);
+        }
+        std::sort(keys.begin(), keys.end());
+        const QString stepLabel = sa.value(QLatin1String("id")).toString();
+        for (const QString &k : keys) {
+            const QJsonValue va = sa.value(k);
+            const QJsonValue vb = sb.value(k);
+            if (va != vb) {
+                const QString prefix = stepLabel.isEmpty()
+                    ? QStringLiteral("steps[%1].%2").arg(i).arg(k)
+                    : QStringLiteral("steps[%1](%2).%3").arg(i).arg(stepLabel, k);
+                diffs.append(QStringLiteral("%1 (%2 -> %3)").arg(prefix, jsonValueBrief(va), jsonValueBrief(vb)));
+            }
+        }
+    }
+
+    if (!threshA.isEmpty() && !threshB.isEmpty()) {
+        for (const QString &tk : relevantThresholdKeysForCase(caseId)) {
+            const QJsonValue va = threshA.value(tk);
+            const QJsonValue vb = threshB.value(tk);
+            if (va != vb) {
+                diffs.append(QStringLiteral("thresholds.%1 (%2 -> %3)").arg(tk, jsonValueBrief(va), jsonValueBrief(vb)));
+            }
+        }
+    }
+    return diffs;
 }
 
 QString firstImageEvidence(const QJsonObject &caseObj) {
@@ -52,6 +159,8 @@ QString envOneLine(const QJsonObject &resObj) {
 } // namespace
 
 QJsonObject CaseComparisonItem::toJson() const {
+    QJsonArray diffArr;
+    for (const QString &d : ruleDiffs) diffArr.append(d);
     return QJsonObject{
         {"case_id", caseId},
         {"name", name},
@@ -61,6 +170,8 @@ QJsonObject CaseComparisonItem::toJson() const {
         {"reason_a", reasonA},
         {"reason_b", reasonB},
         {"classification", classification},
+        {"rule_comparable", ruleComparable},
+        {"rule_diffs", diffArr},
         {"visual_comparable", visualComparable},
         {"visual_non_comparable_reason", visualNonComparableReason},
         {"visual_ssim", visualComparable ? QJsonValue(visualSsim) : QJsonValue(QJsonValue::Null)},
@@ -98,13 +209,32 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
                                    const QString &reportDirB,
                                    const QString &outputDir,
                                    ComparisonReport *reportOut,
-                                   QString *errorOut) {
+                                   QString *errorOut,
+                                   bool allowLegacyUnmarked) {
     if (reportOut) *reportOut = ComparisonReport{};
     if (errorOut) errorOut->clear();
 
-    QJsonObject resA, resB;
-    if (!loadJsonObj(reportDirA + QStringLiteral("/result.json"), &resA, errorOut)) return false;
-    if (!loadJsonObj(reportDirB + QStringLiteral("/result.json"), &resB, errorOut)) return false;
+    const ArchivePolicy policy = allowLegacyUnmarked
+        ? ArchivePolicy::AllowLegacyUnmarked
+        : ArchivePolicy::StrictPublished;
+
+    const ArchiveValidationResult valA = ArchiveValidator::validateReportDir(reportDirA, policy);
+    if (!valA.ok) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("Run A archive invalid [%1]: %2").arg(valA.reasonCode, valA.message);
+        }
+        return false;
+    }
+    const ArchiveValidationResult valB = ArchiveValidator::validateReportDir(reportDirB, policy);
+    if (!valB.ok) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("Run B archive invalid [%1]: %2").arg(valB.reasonCode, valB.message);
+        }
+        return false;
+    }
+
+    const QJsonObject &resA = valA.resultJson;
+    const QJsonObject &resB = valB.resultJson;
 
     ComparisonReport rep;
     rep.runIdA = resA.value(QLatin1String("run_id")).toString();
@@ -129,6 +259,10 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
     const QString profB = planB.value(QLatin1String("app_profile")).toString();
     const QString tplA = planA.value(QLatin1String("template_version")).toString();
     const QString tplB = planB.value(QLatin1String("template_version")).toString();
+    const QString intA = resA.value(QLatin1String("intensity")).toString();
+    const QString intB = resB.value(QLatin1String("intensity")).toString();
+    const QString loginA = resA.value(QLatin1String("login_strategy")).toString();
+    const QString loginB = resB.value(QLatin1String("login_strategy")).toString();
 
     QStringList nonCompReasons;
     if (!shaA.isEmpty() && !shaB.isEmpty() && shaA != shaB) {
@@ -140,27 +274,24 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
     if (profA != profB || tplA != tplB) {
         nonCompReasons.append(QStringLiteral("PLAN_TEMPLATE_MISMATCH (%1/%2 vs %3/%4)").arg(profA, tplA, profB, tplB));
     }
-
-    if (nonCompReasons.isEmpty()) {
-        rep.functionalComparable = true;
-    } else {
-        rep.functionalComparable = false;
-        rep.functionalNonComparableReason = nonCompReasons.join(QStringLiteral("; "));
+    if (!intA.isEmpty() && !intB.isEmpty() && intA != intB) {
+        nonCompReasons.append(QStringLiteral("INTENSITY_MISMATCH (%1 vs %2)").arg(intA, intB));
     }
+    if (!loginA.isEmpty() && !loginB.isEmpty() && loginA != loginB) {
+        nonCompReasons.append(QStringLiteral("LOGIN_STRATEGY_MISMATCH (%1 vs %2)").arg(loginA, loginB));
+    }
+
+    const bool runLevelComparable = nonCompReasons.isEmpty();
+    const QHash<QString, QJsonObject> planCasesA = indexPlanCases(planA);
+    const QHash<QString, QJsonObject> planCasesB = indexPlanCases(planB);
+    const QJsonObject threshA = planA.value(QLatin1String("thresholds")).toObject();
+    const QJsonObject threshB = planB.value(QLatin1String("thresholds")).toObject();
 
     // Check performance comparability (metric availability & same timing category)
     const QJsonObject telA = resA.value(QLatin1String("telemetry")).toObject();
     const QJsonObject telB = resB.value(QLatin1String("telemetry")).toObject();
     const bool hasReadyA = !telA.value(QLatin1String("first_ready_ms")).isNull();
     const bool hasReadyB = !telB.value(QLatin1String("first_ready_ms")).isNull();
-    if (rep.functionalComparable && hasReadyA && hasReadyB) {
-        rep.performanceComparable = true;
-    } else {
-        rep.performanceComparable = false;
-        rep.performanceNonComparableReason = !rep.functionalComparable
-            ? rep.functionalNonComparableReason
-            : QStringLiteral("MISSING_TIMING_METRICS");
-    }
 
     rep.performanceComparison = QJsonObject{
         {"first_ready_ms_a", telA.value(QLatin1String("first_ready_ms"))},
@@ -176,6 +307,10 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
     };
 
     // Prepare output directory (independent from original reports so originals are NEVER overwritten)
+    if (valA.isLegacyUnmarked || valB.isLegacyUnmarked) {
+        rep.attributionNote += QStringLiteral(" [Legacy unmarked archive mode enabled; verify archive integrity manually.]");
+    }
+
     if (!outputDir.isEmpty()) {
         QDir().mkpath(outputDir + QStringLiteral("/diff_images"));
     }
@@ -202,6 +337,7 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
 
     int comparableVisualCount = 0;
     QStringList visualIssues;
+    QStringList ruleMismatchReasons;
 
     for (const QString &cid : orderedIds) {
         const QJsonObject oA = mapA.value(cid);
@@ -216,8 +352,14 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
         item.reasonA = oA.value(QLatin1String("reason_code")).toString();
         item.reasonB = oB.value(QLatin1String("reason_code")).toString();
 
-        if (!rep.functionalComparable) {
+        item.ruleDiffs = diffCaseContract(cid, planCasesA.value(cid), planCasesB.value(cid), threshA, threshB);
+        item.ruleComparable = runLevelComparable && item.ruleDiffs.isEmpty();
+
+        if (!runLevelComparable) {
             item.classification = QStringLiteral("NON_COMPARABLE");
+        } else if (!item.ruleComparable) {
+            item.classification = QStringLiteral("NON_COMPARABLE");
+            ruleMismatchReasons.append(QStringLiteral("%1 [%2]").arg(cid, item.ruleDiffs.join(QStringLiteral(", "))));
         } else if (item.statusA == QLatin1String("PASS") && item.statusB == QLatin1String("PASS")) {
             item.classification = QStringLiteral("MATCH_PASS");
         } else if (item.statusA == QLatin1String("FAIL") && item.statusB == QLatin1String("FAIL")) {
@@ -230,7 +372,8 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
             item.classification = QStringLiteral("INCOMPLETE_SIDE");
         }
 
-        if (rep.functionalComparable && rep.firstDivergenceCaseId.isEmpty()
+        // Only cases with equivalent contract & rules may be reported as product regression divergence (T3)
+        if (item.ruleComparable && rep.firstDivergenceCaseId.isEmpty()
             && (item.classification == QLatin1String("DIVERGED_A_FAIL")
                 || item.classification == QLatin1String("DIVERGED_B_FAIL"))) {
             rep.firstDivergenceCaseId = cid;
@@ -241,10 +384,15 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
                                                  item.reasonB.isEmpty() ? QString() : QStringLiteral(" [") + item.reasonB + QLatin1Char(']'));
         }
 
-        // Visual comparison when both sides have screenshot evidence
+        // Visual comparison when both sides have screenshot evidence and case rules are equivalent
         const QString evA = firstImageEvidence(oA);
         const QString evB = firstImageEvidence(oB);
-        if (!evA.isEmpty() && !evB.isEmpty()) {
+        if (!item.ruleComparable) {
+            item.visualComparable = false;
+            item.visualNonComparableReason = !runLevelComparable
+                ? nonCompReasons.join(QStringLiteral("; "))
+                : QStringLiteral("CASE_RULE_MISMATCH (%1)").arg(item.ruleDiffs.join(QStringLiteral(", ")));
+        } else if (!evA.isEmpty() && !evB.isEmpty()) {
             const QImage imgA(reportDirA + QLatin1Char('/') + evA);
             const QImage imgB(reportDirB + QLatin1Char('/') + evB);
             const ImageDiffResult diff = ImageDiff::compare(imgA, imgB);
@@ -269,11 +417,31 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
         rep.cases.append(item);
     }
 
-    if (rep.functionalComparable && comparableVisualCount > 0) {
+    if (runLevelComparable && ruleMismatchReasons.isEmpty()) {
+        rep.functionalComparable = true;
+    } else {
+        rep.functionalComparable = false;
+        QStringList allReasons = nonCompReasons;
+        if (!ruleMismatchReasons.isEmpty()) {
+            allReasons.append(QStringLiteral("CASE_RULE_MISMATCH: ") + ruleMismatchReasons.join(QStringLiteral("; ")));
+        }
+        rep.functionalNonComparableReason = allReasons.join(QStringLiteral("; "));
+    }
+
+    if (rep.functionalComparable && hasReadyA && hasReadyB) {
+        rep.performanceComparable = true;
+    } else {
+        rep.performanceComparable = false;
+        rep.performanceNonComparableReason = !rep.functionalComparable
+            ? rep.functionalNonComparableReason
+            : QStringLiteral("MISSING_TIMING_METRICS");
+    }
+
+    if (runLevelComparable && comparableVisualCount > 0) {
         rep.visualComparable = true;
     } else {
         rep.visualComparable = false;
-        rep.visualNonComparableReason = !rep.functionalComparable
+        rep.visualNonComparableReason = !runLevelComparable
             ? rep.functionalNonComparableReason
             : (visualIssues.isEmpty() ? QStringLiteral("NO_PAIRED_SCREENSHOTS") : visualIssues.join(QStringLiteral("; ")));
     }
@@ -288,6 +456,10 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
                                   .arg(rep.firstDivergenceCaseId);
     } else {
         rep.attributionNote = QStringLiteral("No functional pass/fail divergence observed across aligned comparable cases.");
+    }
+
+    if (valA.isLegacyUnmarked || valB.isLegacyUnmarked) {
+        rep.attributionNote += QStringLiteral(" [Legacy unmarked archive mode enabled; verify archive integrity manually.]");
     }
 
     if (!outputDir.isEmpty()) {
@@ -336,8 +508,11 @@ QString ParityComparator::renderMarkdown(const ComparisonReport &report) {
         const QString ssimCell = c.visualComparable
             ? QStringLiteral("%1 (diff %2%)").arg(c.visualSsim, 0, 'f', 4).arg(c.visualDiffRatio * 100.0, 0, 'f', 2)
             : (c.visualNonComparableReason.isEmpty() ? QStringLiteral("-") : QStringLiteral("不可比: ") + c.visualNonComparableReason);
-        md += QStringLiteral("| `%1` %2 | `%3` | `%4` | `%5` | `%6` | %7 | %8 |\n")
-                  .arg(c.caseId, c.name, c.severity, c.statusA, c.statusB, c.classification,
+        const QString clsCell = (!c.ruleComparable && !c.ruleDiffs.isEmpty())
+            ? QStringLiteral("`%1` (%2)").arg(c.classification, c.ruleDiffs.join(QStringLiteral("; ")))
+            : QStringLiteral("`%1`").arg(c.classification);
+        md += QStringLiteral("| `%1` %2 | `%3` | `%4` | `%5` | %6 | %7 | %8 |\n")
+                  .arg(c.caseId, c.name, c.severity, c.statusA, c.statusB, clsCell,
                        ssimCell, c.diffImageRelPath.isEmpty() ? QStringLiteral("-") : c.diffImageRelPath);
     }
     md += QLatin1Char('\n');

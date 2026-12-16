@@ -25,3 +25,30 @@ target_compile_definitions(test_parity_and_compare PRIVATE
     WV_BUILD_DIR="${CMAKE_BINARY_DIR}"
 )
 add_test(NAME test_parity_and_compare COMMAND test_parity_and_compare)
+
+add_executable(test_m1c_g1_g3 test_m1c_g1_g3.cpp)
+target_link_libraries(test_m1c_g1_g3 PRIVATE wineverity-core wineverity-drivers Qt5::Test)
+add_dependencies(test_m1c_g1_g3 wineverity-cli)
+target_compile_definitions(test_m1c_g1_g3 PRIVATE
+    WV_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    WV_BUILD_DIR="${CMAKE_BINARY_DIR}"
+)
+add_test(NAME test_m1c_g1_g3 COMMAND test_m1c_g1_g3)
+
+add_executable(test_m1c_review_r1_r5 test_m1c_review_r1_r5.cpp)
+target_link_libraries(test_m1c_review_r1_r5 PRIVATE wineverity-core wineverity-drivers Qt5::Test)
+add_dependencies(test_m1c_review_r1_r5 wineverity-cli)
+target_compile_definitions(test_m1c_review_r1_r5 PRIVATE
+    WV_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    WV_BUILD_DIR="${CMAKE_BINARY_DIR}"
+)
+add_test(NAME test_m1c_review_r1_r5 COMMAND test_m1c_review_r1_r5)
+
+add_executable(test_m1c_review_round3 test_m1c_review_round3.cpp)
+target_link_libraries(test_m1c_review_round3 PRIVATE wineverity-core wineverity-drivers Qt5::Test)
+add_dependencies(test_m1c_review_round3 wineverity-cli)
+target_compile_definitions(test_m1c_review_round3 PRIVATE
+    WV_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    WV_BUILD_DIR="${CMAKE_BINARY_DIR}"
+)
+add_test(NAME test_m1c_review_round3 COMMAND test_m1c_review_round3)

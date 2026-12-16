@@ -1,0 +1,1022 @@
+#include "engine/gui_lifecycle.h"
+
+#include <QElapsedTimer>
+#include <QFileInfo>
+#include <QThread>
+
+#include <algorithm>
+
+namespace wv {
+
+namespace {
+
+bool isAuxiliaryToolWindow(const WindowInfo &w) {
+    const QString t = w.title.toLower();
+    const QString cls = w.wmClass.toLower();
+    return t.contains(QStringLiteral("tool palette"))
+        || t.contains(QStringLiteral("palette"))
+        || cls.contains(QStringLiteral("tool_palette"))
+        || cls.contains(QStringLiteral("toolbar"))
+        || cls.contains(QStringLiteral("tooltip"));
+}
+
+struct WindowCandidateEval {
+    WindowInfo win;
+    QImage frame;
+    bool valid = false;
+    bool nonBlank = false;
+    bool meetsSize = false;
+    bool ownedByTask = false;
+    bool notAux = true;
+    qint64 area = 0;
+
+    bool isBetterThan(const WindowCandidateEval &other) const {
+        if (!other.valid) return valid;
+        if (!valid) return false;
+        const bool okA = nonBlank && meetsSize;
+        const bool okB = other.nonBlank && other.meetsSize;
+        if (okA != okB) return okA;
+        if (nonBlank != other.nonBlank) return nonBlank;
+        if (notAux != other.notAux) return notAux;
+        if (ownedByTask != other.ownedByTask) return ownedByTask;
+        return area > other.area;
+    }
+};
+
+// Evaluates all mapped windows in one tick by entry/task ownership, role, blankness,
+// and assertion size criteria instead of locking onto enumeration order (T5).
+WindowCandidateEval selectBestWindowCandidate(const QList<WindowInfo> &wins,
+                                              const QSet<qint64> &infraPids,
+                                              const QSet<qint64> &bizPids,
+                                              IDisplayDriver *display,
+                                              int minWidth,
+                                              int minHeight,
+                                              bool excludeSplash,
+                                              bool *sawSplashOut,
+                                              bool *hadBlankOnlyOut) {
+    WindowCandidateEval best;
+    bool anyNonBlank = false;
+    bool anyCandidate = false;
+
+    for (const WindowInfo &w : wins) {
+        if (w.geometry.width() <= 0 || w.geometry.height() <= 0) continue;
+        if (GuiLifecycle::isWineInfraWindow(w, infraPids)) continue;
+        if (excludeSplash && GuiLifecycle::isSplashWindow(w)) {
+            if (sawSplashOut) *sawSplashOut = true;
+            continue;
+        }
+        anyCandidate = true;
+
+        WindowCandidateEval cur;
+        cur.win = w;
+        cur.valid = true;
+        cur.frame = display ? display->captureWindow(w.windowId) : QImage();
+        const FrameBlankAnalysis blank = IDisplayDriver::analyzeBlankness(cur.frame);
+        cur.nonBlank = (blank.valid && !blank.isBlank);
+        if (cur.nonBlank) anyNonBlank = true;
+        cur.meetsSize = (w.geometry.width() >= minWidth && w.geometry.height() >= minHeight);
+        cur.ownedByTask = (w.pid > 0 && bizPids.contains(w.pid));
+        cur.notAux = !isAuxiliaryToolWindow(w);
+        cur.area = static_cast<qint64>(w.geometry.width()) * static_cast<qint64>(w.geometry.height());
+
+        if (cur.isBetterThan(best)) {
+            best = cur;
+        }
+    }
+
+    if (hadBlankOnlyOut) {
+        *hadBlankOnlyOut = anyCandidate && !anyNonBlank;
+    }
+    return best;
+}
+
+} // namespace
+
+bool GuiLifecycle::isWineInfraWindow(const WindowInfo &w, const QSet<qint64> &wineInfraPids) {
+    if (w.pid > 0 && wineInfraPids.contains(w.pid)) {
+        return true;
+    }
+    const QString cls = w.wmClass.trimmed().toLower();
+    static const QStringList kInfraClasses = {
+        QStringLiteral("wineboot.exe"),
+        QStringLiteral("rundll32.exe"),
+        QStringLiteral("explorer.exe"),
+        QStringLiteral("winemenubuilder.exe"),
+        QStringLiteral("conhost.exe"),
+        QStringLiteral("control.exe"),
+    };
+    for (const QString &ic : kInfraClasses) {
+        if (cls.contains(ic)) return true;
+    }
+    const QString t = w.title.trimmed().toLower();
+    return t == QLatin1String("wine") || t == QLatin1String("wine configuration");
+}
+
+bool GuiLifecycle::isSplashWindow(const WindowInfo &w) {
+    // Strictly distinguish splash/tiny helper windows from legitimate small business windows (R1).
+    // Business size thresholds (min_width / min_height) are enforced by assert_window_ready!
+    if (w.geometry.width() < 32 || w.geometry.height() < 32) {
+        return true;
+    }
+    const QString t = w.title.trimmed().toLower();
+    return t == QLatin1String("splash") || t.contains(QLatin1String("splash screen"));
+}
+
+bool GuiLifecycle::isLoginDialogWindow(const WindowInfo &w) {
+    const QString t = w.title.trimmed().toLower();
+    if (t.isEmpty()) return false;
+    return t.contains(QLatin1String("sign in"))
+        || t.contains(QLatin1String("log in"))
+        || t.contains(QLatin1String("login"))
+        || t.contains(QStringLiteral("登录"))
+        || t.contains(QStringLiteral("身份验证"));
+}
+
+void GuiLifecycle::registerActions(StepExecutor &executor) {
+    executor.registerHandler(QStringLiteral("prepare_sandbox"), &GuiLifecycle::prepareSandbox);
+    executor.registerHandler(QStringLiteral("verify_original_entry"), &GuiLifecycle::verifyOriginalEntry);
+    executor.registerHandler(QStringLiteral("assert_runtime_ready"), &GuiLifecycle::assertRuntimeReady);
+    executor.registerHandler(QStringLiteral("launch_original_entry"), &GuiLifecycle::launchOriginalEntry);
+    executor.registerHandler(QStringLiteral("wait_business_ready"), &GuiLifecycle::waitBusinessReady);
+    executor.registerHandler(QStringLiteral("assert_window_ready"), &GuiLifecycle::assertWindowReady);
+    executor.registerHandler(QStringLiteral("request_graceful_exit"), &GuiLifecycle::requestGracefulExit);
+    executor.registerHandler(QStringLiteral("assert_clean_exit_and_zero_zombies"), &GuiLifecycle::assertCleanExitAndZeroZombies);
+}
+
+StepResult GuiLifecycle::prepareSandbox(const StepSpec &step,
+                                        StepExecutionContext &,
+                                        RunSession &session,
+                                        RunRecorder &recorder) {
+    StepResult sr;
+    sr.stepId = step.id;
+    sr.action = step.action;
+    sr.expected = QStringLiteral("L1 isolated sandbox prepared");
+    QElapsedTimer t;
+    t.start();
+
+    if (session.isCancelled()) {
+        session.result().runStatus = RunStatus::Cancelled;
+        sr.outcome = StepOutcome::Cancelled;
+        sr.reasonCode = QStringLiteral("CANCELLED");
+        sr.observed = QStringLiteral("Cancelled before sandbox preparation");
+        return sr;
+    }
+
+    QString prepRc, prepErr;
+    if (!session.sandbox().prepare(session.result().manifest, session.selectedEntry, &prepRc, &prepErr)) {
+        session.result().verificationScope.insert(QStringLiteral("unpack"), QStringLiteral("fail"));
+        session.result().runStatus = RunStatus::Blocked;
+        recorder.recordWarning(prepErr);
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = prepRc.isEmpty() ? QStringLiteral("SANDBOX_PREPARE_FAILED") : prepRc;
+        sr.observed = prepErr;
+        return sr;
+    }
+
+    session.sandboxPrepared = true;
+    session.result().verificationScope.insert(QStringLiteral("unpack"), QStringLiteral("pass"));
+    session.refreshAvailableCapabilities();
+    sr.durationMs = t.elapsed();
+    sr.outcome = StepOutcome::Pass;
+    sr.observed = session.sandbox().paths().sandboxRoot;
+    return sr;
+}
+
+StepResult GuiLifecycle::verifyOriginalEntry(const StepSpec &step,
+                                             StepExecutionContext &,
+                                             RunSession &session,
+                                             RunRecorder &recorder) {
+    StepResult sr;
+    sr.stepId = step.id;
+    sr.action = step.action;
+    sr.expected = QStringLiteral("Valid original entry and isolated display driver started");
+    QElapsedTimer t;
+    t.start();
+
+    if (session.isCancelled()) {
+        session.result().runStatus = RunStatus::Cancelled;
+        sr.outcome = StepOutcome::Cancelled;
+        sr.reasonCode = QStringLiteral("CANCELLED");
+        sr.observed = QStringLiteral("Cancelled before display startup");
+        return sr;
+    }
+
+    if (!session.hasSelectedEntry || !session.selectedEntry.valid) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("INVALID_ENTRY");
+        sr.observed = QStringLiteral("Selected entry is missing or invalid");
+        return sr;
+    }
+
+    if (!session.displayStarted) {
+        QString dispErr;
+        if (!session.createDisplayDriver(&dispErr)) {
+            session.result().runStatus = RunStatus::Blocked;
+            recorder.recordWarning(dispErr);
+            sr.durationMs = t.elapsed();
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = QStringLiteral("DISPLAY_UNAVAILABLE");
+            sr.observed = dispErr;
+            return sr;
+        }
+    }
+
+    sr.durationMs = t.elapsed();
+    sr.outcome = StepOutcome::Pass;
+    sr.observed = QStringLiteral("Entry '%1' verified; display %2 (%3) started")
+                      .arg(session.selectedEntry.entryId,
+                           session.display()->displayName(),
+                           session.display()->driverName());
+    return sr;
+}
+
+StepResult GuiLifecycle::assertRuntimeReady(const StepSpec &step,
+                                            StepExecutionContext &,
+                                            RunSession &session,
+                                            RunRecorder &) {
+    StepResult sr;
+    sr.stepId = step.id;
+    sr.action = step.action;
+    sr.isAssertion = true;
+    sr.expected = QStringLiteral("L1 sandbox prepared and isolated display running");
+    QElapsedTimer t;
+    t.start();
+
+    if (!session.sandboxPrepared || !session.displayStarted || !session.display() || !session.display()->isRunning()) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("RUNTIME_NOT_READY");
+        sr.observed = QStringLiteral("Sandbox or display driver is not active");
+        return sr;
+    }
+
+    session.satisfiedPreconditions.insert(QStringLiteral("SANDBOX_READY"));
+    sr.durationMs = t.elapsed();
+    sr.assertionExecuted = true;
+    sr.outcome = StepOutcome::Pass;
+    sr.observed = QStringLiteral("Sandbox & display %1 ready").arg(session.display()->displayName());
+    return sr;
+}
+
+StepResult GuiLifecycle::launchOriginalEntry(const StepSpec &step,
+                                             StepExecutionContext &,
+                                             RunSession &session,
+                                             RunRecorder &recorder) {
+    const int attempt = step.params.value(QLatin1String("attempt")).toInt(1);
+    StepResult sr;
+    sr.stepId = step.id;
+    sr.action = step.action;
+    sr.expected = QStringLiteral("Build isolated launch command and start original entry process (attempt=%1)").arg(attempt);
+    sr.extra = QJsonObject{{"attempt", attempt}};
+    QElapsedTimer t;
+    t.start();
+
+    if (session.isCancelled()) {
+        session.result().runStatus = RunStatus::Cancelled;
+        sr.outcome = StepOutcome::Cancelled;
+        sr.reasonCode = QStringLiteral("CANCELLED");
+        sr.observed = QStringLiteral("Cancelled before launching application (attempt=%1)").arg(attempt);
+        return sr;
+    }
+
+    if (!session.display()) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("DISPLAY_UNAVAILABLE");
+        sr.observed = QStringLiteral("Display driver unavailable before launch (attempt=%1)").arg(attempt);
+        return sr;
+    }
+
+    // Reset per-attempt window/readiness state cleanly
+    session.currentLaunchAttempt = attempt;
+    session.mainWindow = WindowInfo{};
+    session.mainWindowReady = false;
+    session.wrapperExitedEarly = false;
+    session.sawAnyMappedWindow = false;
+    session.sawSplashWindow = false;
+    session.sawOnlyBlankWindow = false;
+    session.loginGateDetected = false;
+    session.loginDialogTitle.clear();
+    session.launchAttemptTimer.start();
+
+    if (attempt <= 1 || !session.hasLaunchCmd) {
+        QString cmdErr;
+        if (!session.sandbox().buildLaunchCommand(session.result().manifest,
+                                                  session.selectedEntry,
+                                                  session.options().fileArgs,
+                                                  session.display()->displayName(),
+                                                  session.display()->xauthFile(),
+                                                  &session.launchCmd,
+                                                  &cmdErr)) {
+            session.result().runStatus = RunStatus::Blocked;
+            recorder.recordWarning(cmdErr);
+            sr.durationMs = t.elapsed();
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = QStringLiteral("LAUNCH_COMMAND_BUILD_FAILED");
+            sr.observed = cmdErr;
+            return sr;
+        }
+        session.hasLaunchCmd = true;
+    }
+
+    QProcess &proc = session.processForAttempt(attempt);
+    proc.setProgram(session.launchCmd.program);
+    proc.setArguments(session.launchCmd.arguments);
+    proc.setWorkingDirectory(session.launchCmd.workingDirectory);
+    proc.setProcessEnvironment(session.launchCmd.environment);
+    proc.setStandardErrorFile(session.sandbox().paths().wineLogPath, QIODevice::Append);
+    proc.setStandardOutputFile(session.sandbox().paths().logsDir + QStringLiteral("/app_stdout.log"), QIODevice::Append);
+
+    proc.start();
+    if (!proc.waitForStarted(5000)) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Fail;
+        sr.reasonCode = QStringLiteral("LAUNCH_FAILED");
+        sr.observed = QStringLiteral("Failed to spawn isolated launcher process (attempt=%1)").arg(attempt);
+        return sr;
+    }
+
+    session.appLaunched = true;
+    sr.durationMs = t.elapsed();
+    sr.outcome = StepOutcome::Pass;
+    sr.extra.insert(QStringLiteral("launcher_pid"), proc.processId());
+    sr.observed = QStringLiteral("Launcher started (attempt=%1, pid=%2)").arg(attempt).arg(proc.processId());
+    return sr;
+}
+
+StepResult GuiLifecycle::waitBusinessReady(const StepSpec &step,
+                                           StepExecutionContext &ctx,
+                                           RunSession &session,
+                                           RunRecorder &recorder) {
+    const int attempt = step.params.value(QLatin1String("attempt")).toInt(session.currentLaunchAttempt);
+    StepResult sr;
+    sr.stepId = step.id;
+    sr.action = step.action;
+    sr.extra = QJsonObject{{"attempt", attempt}};
+
+    const bool excludeSplash = step.params.value(QLatin1String("exclude_splash")).toBool(true);
+    const bool excludeBlank = step.params.value(QLatin1String("exclude_blank")).toBool(true);
+    const int stepTimeoutMs = step.params.value(QLatin1String("timeout_ms")).toInt(session.result().plan.thresholds.readyTimeoutMs);
+    const int timeoutMs = session.resolvedReadyTimeoutMs(stepTimeoutMs);
+
+    sr.expected = QStringLiteral("Candidate window mapped%1%2 within %3 ms (attempt=%4)")
+                      .arg(excludeSplash ? QStringLiteral(" (excluding splash)") : QString(),
+                           excludeBlank ? QStringLiteral(" and non-blank") : QString())
+                      .arg(timeoutMs)
+                      .arg(attempt);
+
+    QElapsedTimer stepTimer;
+    stepTimer.start();
+    const qint64 deadlineMs = session.elapsedMs() + timeoutMs;
+
+    const QString seededMarker = session.sandbox().resolveTaskPrefixPath(session.selectedEntry)
+                                 + QStringLiteral("/.exeharbor-seeded");
+    bool sawBusinessProc = false;
+    QString failReason;
+    QString failDetail;
+    WindowInfo lastCandidate;
+
+    while (true) {
+        if (session.isCancelled()) {
+            session.result().runStatus = RunStatus::Cancelled;
+            sr.durationMs = stepTimer.elapsed();
+            sr.outcome = StepOutcome::Cancelled;
+            sr.reasonCode = QStringLiteral("CANCELLED");
+            sr.observed = QStringLiteral("Run cancelled while waiting for candidate window (attempt=%1)").arg(attempt);
+            return sr;
+        }
+
+        if (!session.display()) {
+            sr.durationMs = stepTimer.elapsed();
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = QStringLiteral("DISPLAY_UNAVAILABLE");
+            sr.observed = QStringLiteral("Display driver unavailable during wait_business_ready (attempt=%1)").arg(attempt);
+            return sr;
+        }
+
+        if (attempt == 1 && session.result().telemetry.templateSeedMs < 0 && QFileInfo::exists(seededMarker)) {
+            session.result().telemetry.templateSeedMs = stepTimer.elapsed();
+        }
+
+        int bizAlive = 0;
+        QSet<qint64> infraPids;
+        QSet<qint64> bizPids;
+        if (!session.options().disableProcessTelemetry) {
+            const auto procs = session.telemetry().scanTaskProcesses();
+            for (const auto &p : procs) {
+                if (p.role == ProcessRole::WineInfra) {
+                    infraPids.insert(p.pid);
+                } else if (p.role == ProcessRole::Business && p.state != 'Z') {
+                    bizAlive += 1;
+                    bizPids.insert(p.pid);
+                    sawBusinessProc = true;
+                    if (!session.result().telemetry.observedBusinessProcesses.contains(p.comm)) {
+                        session.result().telemetry.observedBusinessProcesses.append(p.comm);
+                    }
+                }
+            }
+        }
+
+        QProcess &proc = session.processForAttempt(attempt);
+        if (proc.state() == QProcess::NotRunning || proc.waitForFinished(1)) {
+            session.wrapperExitedEarly = true;
+        }
+
+        const QList<WindowInfo> wins = session.display()->listWindows();
+        bool sawSplashThisTick = false;
+        bool hadBlankOnlyThisTick = false;
+        const WindowCandidateEval best = selectBestWindowCandidate(
+            wins, infraPids, bizPids, session.display(),
+            1, 1, excludeSplash, &sawSplashThisTick, &hadBlankOnlyThisTick);
+
+        if (sawSplashThisTick) {
+            session.sawSplashWindow = true;
+        }
+        if (best.valid) {
+            const qint64 mapElapsed = session.launchAttemptTimer.isValid()
+                ? session.launchAttemptTimer.elapsed()
+                : stepTimer.elapsed();
+            if (!session.sawAnyMappedWindow) {
+                session.sawAnyMappedWindow = true;
+                if (attempt == 1 && session.result().telemetry.firstWindowMapMs < 0) {
+                    session.result().telemetry.firstWindowMapMs = mapElapsed;
+                }
+            }
+
+            if (!excludeBlank || best.nonBlank) {
+                session.mainWindow = best.win;
+                session.mainWindowReady = true;
+                if (isLoginDialogWindow(best.win)) {
+                    session.loginGateDetected = true;
+                    session.loginDialogTitle = best.win.title;
+                }
+                const QString shotTag = (attempt >= 2)
+                    ? QStringLiteral("base02_attempt%1_candidate").arg(attempt)
+                    : QStringLiteral("base02_candidate_%1").arg(step.id);
+                const QString shot = recorder.saveScreenshot(shotTag, best.frame);
+                if (!shot.isEmpty()) {
+                    sr.evidencePaths.append(shot);
+                    ctx.caseEvidence.append(shot);
+                }
+                recorder.emitFrame(best.frame, HudEvent{ctx.caseId, best.win.title, best.win.geometry, false});
+                sr.durationMs = stepTimer.elapsed();
+                sr.outcome = StepOutcome::Pass;
+                sr.extra.insert(QStringLiteral("candidate_mapped_ms"), mapElapsed);
+                sr.observed = QStringLiteral("Candidate window '%1' (%2x%3) mapped in %4 ms (attempt=%5)%6")
+                                  .arg(best.win.title)
+                                  .arg(best.win.geometry.width())
+                                  .arg(best.win.geometry.height())
+                                  .arg(mapElapsed)
+                                  .arg(attempt)
+                                  .arg(session.loginGateDetected ? QStringLiteral(" [login_dialog]") : QString());
+                return sr;
+            }
+            lastCandidate = best.win;
+            session.mainWindow = best.win;
+        }
+
+        if (hadBlankOnlyThisTick) {
+            session.sawOnlyBlankWindow = true;
+        }
+
+        if (!session.options().disableProcessTelemetry
+            && session.wrapperExitedEarly && bizAlive == 0 && wins.isEmpty() && stepTimer.elapsed() > 800) {
+            if (session.sawSplashWindow || session.sawAnyMappedWindow) {
+                failReason = QStringLiteral("SPLASH_EXITED_BEFORE_READY");
+                failDetail = QStringLiteral("Window appeared transiently and process exited before business readiness (attempt=%1)").arg(attempt);
+            } else if (sawBusinessProc || proc.exitCode() != 0) {
+                failReason = QStringLiteral("PROCESS_EXITED_BEFORE_READY");
+                failDetail = QStringLiteral("Application exited before mapping a ready window (attempt=%1, launcher exit=%2)")
+                                 .arg(attempt)
+                                 .arg(proc.exitCode());
+            } else {
+                failReason = QStringLiteral("PROCESS_EXITED_BEFORE_READY");
+                failDetail = QStringLiteral("Launcher exited before any window mapped (attempt=%1, exit=%2)")
+                                 .arg(attempt)
+                                 .arg(proc.exitCode());
+            }
+            break;
+        }
+
+        const qint64 rem = session.remainingBudgetMs(deadlineMs);
+        if (rem <= 0) break;
+        QThread::msleep(static_cast<unsigned long>(std::min<qint64>(200, rem)));
+    }
+
+    const QImage shot = (lastCandidate.windowId != 0)
+        ? session.display()->captureWindow(lastCandidate.windowId)
+        : session.display()->captureScreen();
+    const QString failTag = (attempt >= 2)
+        ? QStringLiteral("base02_attempt%1_not_ready").arg(attempt)
+        : QStringLiteral("base02_not_ready");
+    const QString ev = recorder.saveScreenshot(failTag, shot);
+    if (!ev.isEmpty()) {
+        sr.evidencePaths.append(ev);
+        ctx.caseEvidence.append(ev);
+    }
+
+    if (failReason.isEmpty()) {
+        if (session.sawOnlyBlankWindow) {
+            failReason = QStringLiteral("BLANK_WINDOW_NOT_READY");
+            failDetail = QStringLiteral("Window mapped but remained blank/solid-color until timeout (%1 ms, attempt=%2)").arg(timeoutMs).arg(attempt);
+        } else {
+            failReason = QStringLiteral("READY_TIMEOUT");
+            failDetail = QStringLiteral("Timed out waiting %1 ms for candidate ready window (attempt=%2)").arg(timeoutMs).arg(attempt);
+        }
+    }
+
+    if (attempt == 1) {
+        session.result().verificationScope.insert(QStringLiteral("original_entry"), QStringLiteral("fail"));
+    }
+    sr.durationMs = stepTimer.elapsed();
+    sr.outcome = StepOutcome::Fail;
+    sr.reasonCode = failReason;
+    sr.observed = failDetail;
+    return sr;
+}
+
+StepResult GuiLifecycle::assertWindowReady(const StepSpec &step,
+                                           StepExecutionContext &ctx,
+                                           RunSession &session,
+                                           RunRecorder &recorder) {
+    const int attempt = step.params.value(QLatin1String("attempt")).toInt(session.currentLaunchAttempt);
+    StepResult sr;
+    sr.stepId = step.id;
+    sr.action = step.action;
+    sr.isAssertion = true;
+
+    // Strictly read min_width, min_height, timeout_ms from the frozen StepSpec (R1)!
+    const int minWidth = step.params.value(QLatin1String("min_width")).toInt(100);
+    const int minHeight = step.params.value(QLatin1String("min_height")).toInt(80);
+    const int timeoutMs = step.params.value(QLatin1String("timeout_ms")).toInt(5000);
+
+    sr.expected = QStringLiteral("Non-blank business window >=%1x%2 within %3 ms (attempt=%4)")
+                      .arg(minWidth)
+                      .arg(minHeight)
+                      .arg(timeoutMs)
+                      .arg(attempt);
+
+    QElapsedTimer stepTimer;
+    stepTimer.start();
+    const qint64 deadlineMs = session.elapsedMs() + timeoutMs;
+
+    WindowInfo lastWin = session.mainWindow;
+    bool lastNonBlank = false;
+
+    while (true) {
+        if (session.isCancelled()) {
+            session.result().runStatus = RunStatus::Cancelled;
+            sr.durationMs = stepTimer.elapsed();
+            sr.outcome = StepOutcome::Cancelled;
+            sr.reasonCode = QStringLiteral("CANCELLED");
+            sr.observed = QStringLiteral("Run cancelled during assert_window_ready");
+            return sr;
+        }
+
+        QSet<qint64> infraPids;
+        QSet<qint64> bizPids;
+        if (!session.options().disableProcessTelemetry) {
+            const auto procs = session.telemetry().scanTaskProcesses();
+            for (const auto &p : procs) {
+                if (p.role == ProcessRole::WineInfra) infraPids.insert(p.pid);
+                else if (p.role == ProcessRole::Business && p.state != 'Z') bizPids.insert(p.pid);
+            }
+        }
+
+        if (!session.display()) {
+            sr.durationMs = stepTimer.elapsed();
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = QStringLiteral("DISPLAY_UNAVAILABLE");
+            sr.observed = QStringLiteral("Display driver unavailable during assert_window_ready");
+            return sr;
+        }
+
+        // Re-evaluate ALL candidate windows every tick (never stay locked on an auxiliary small window — T5!)
+        const QList<WindowInfo> wins = session.display()->listWindows();
+        const WindowCandidateEval bestEval = selectBestWindowCandidate(
+            wins, infraPids, bizPids, session.display(),
+            minWidth, minHeight, true, nullptr, nullptr);
+
+        if (bestEval.valid) {
+            const WindowInfo &best = bestEval.win;
+            const QImage &frame = bestEval.frame;
+            lastWin = best;
+            lastNonBlank = bestEval.nonBlank;
+
+            if (bestEval.nonBlank && bestEval.meetsSize) {
+                session.mainWindow = best;
+                session.mainWindowReady = true;
+                if (isLoginDialogWindow(best)) {
+                    session.loginGateDetected = true;
+                    session.loginDialogTitle = best.title;
+                } else {
+                    session.loginGateDetected = false;
+                    session.loginDialogTitle.clear();
+                }
+
+                // Mark runtime preconditions based on verified window state (R2)
+                session.satisfiedPreconditions.insert(QStringLiteral("APP_BUSINESS_READY"));
+                if (!session.loginGateDetected) {
+                    session.satisfiedPreconditions.insert(QStringLiteral("STANDARD_FILE_MENU"));
+                } else {
+                    session.satisfiedPreconditions.insert(QStringLiteral("PRELOGIN_VISIBLE"));
+                }
+
+                const qint64 readyElapsed = session.launchAttemptTimer.isValid()
+                    ? session.launchAttemptTimer.elapsed()
+                    : stepTimer.elapsed();
+                if (attempt == 1) {
+                    session.result().telemetry.firstReadyMs = readyElapsed;
+                    session.result().verificationScope.insert(QStringLiteral("original_entry"), QStringLiteral("pass"));
+                } else if (attempt == 2) {
+                    session.result().telemetry.secondReadyMs = readyElapsed;
+                }
+
+                // Always save the actual frame that satisfied assert_window_ready and list it first for BASE-02 (T1 / T5)
+                const QString readyTag = (attempt >= 2)
+                    ? QStringLiteral("base02_attempt%1_ready_%2").arg(attempt).arg(step.id)
+                    : QStringLiteral("base02_ready_%1").arg(step.id);
+                const QString shot = recorder.saveScreenshot(readyTag, frame);
+                if (!shot.isEmpty()) {
+                    sr.evidencePaths.append(shot);
+                    ctx.caseEvidence.prepend(shot);
+                }
+                recorder.emitFrame(frame, HudEvent{ctx.caseId, best.title, best.geometry, false});
+
+                sr.durationMs = stepTimer.elapsed();
+                sr.assertionExecuted = true;
+                sr.outcome = StepOutcome::Pass;
+                sr.observed = QStringLiteral("Window '%1' (%2x%3) satisfies >=%4x%5 in %6 ms (attempt=%7)%8")
+                                  .arg(best.title)
+                                  .arg(best.geometry.width())
+                                  .arg(best.geometry.height())
+                                  .arg(minWidth)
+                                  .arg(minHeight)
+                                  .arg(readyElapsed)
+                                  .arg(attempt)
+                                  .arg(session.loginGateDetected ? QStringLiteral(" [login_dialog]") : QString());
+                sr.extra = QJsonObject{
+                    {"attempt", attempt},
+                    {"ready_ms", readyElapsed},
+                    {"planned_min_width", minWidth},
+                    {"planned_min_height", minHeight},
+                    {"observed_width", best.geometry.width()},
+                    {"observed_height", best.geometry.height()},
+                    {"login_dialog_detected", session.loginGateDetected},
+                };
+                return sr;
+            }
+        }
+
+        const qint64 rem = session.remainingBudgetMs(deadlineMs);
+        if (rem <= 0) break;
+        QThread::msleep(static_cast<unsigned long>(std::min<qint64>(100, rem)));
+    }
+
+    // Assertion failed: preserve screenshot evidence and exact planned vs observed size
+    const QImage shot = (lastWin.windowId != 0)
+        ? session.display()->captureWindow(lastWin.windowId)
+        : session.display()->captureScreen();
+    const QString failTag = (attempt >= 2)
+        ? QStringLiteral("base02_attempt%1_%2_failed").arg(attempt).arg(step.id)
+        : QStringLiteral("base02_%1_failed").arg(step.id);
+    const QString ev = recorder.saveScreenshot(failTag, shot);
+    if (!ev.isEmpty()) {
+        sr.evidencePaths.append(ev);
+        ctx.caseEvidence.append(ev);
+    }
+
+    session.mainWindowReady = false;
+    if (attempt == 1) {
+        session.result().verificationScope.insert(QStringLiteral("original_entry"), QStringLiteral("fail"));
+    }
+    sr.durationMs = stepTimer.elapsed();
+    sr.assertionExecuted = true;
+    sr.outcome = StepOutcome::Fail;
+    if (lastWin.windowId == 0) {
+        sr.reasonCode = QStringLiteral("READY_TIMEOUT");
+        sr.observed = QStringLiteral("No mapped candidate business window within %1 ms (attempt=%2)").arg(timeoutMs).arg(attempt);
+    } else if (!lastNonBlank) {
+        sr.reasonCode = QStringLiteral("BLANK_WINDOW_NOT_READY");
+        sr.observed = QStringLiteral("Window '%1' (%2x%3) remained blank after %4 ms (attempt=%5)")
+                          .arg(lastWin.title)
+                          .arg(lastWin.geometry.width())
+                          .arg(lastWin.geometry.height())
+                          .arg(stepTimer.elapsed())
+                          .arg(attempt);
+    } else {
+        sr.reasonCode = QStringLiteral("WINDOW_SIZE_BELOW_THRESHOLD");
+        sr.observed = QStringLiteral("Window '%1' stayed %2x%3 (< %4x%5) after %6 ms (attempt=%7)")
+                          .arg(lastWin.title)
+                          .arg(lastWin.geometry.width())
+                          .arg(lastWin.geometry.height())
+                          .arg(minWidth)
+                          .arg(minHeight)
+                          .arg(stepTimer.elapsed())
+                          .arg(attempt);
+    }
+    sr.extra = QJsonObject{
+        {"attempt", attempt},
+        {"planned_min_width", minWidth},
+        {"planned_min_height", minHeight},
+        {"observed_width", lastWin.geometry.width()},
+        {"observed_height", lastWin.geometry.height()},
+    };
+    return sr;
+}
+
+StepResult GuiLifecycle::requestGracefulExit(const StepSpec &step,
+                                             StepExecutionContext &ctx,
+                                             RunSession &session,
+                                             RunRecorder &) {
+    const int attempt = step.params.value(QLatin1String("attempt")).toInt(session.currentLaunchAttempt);
+    StepResult sr;
+    sr.stepId = step.id;
+    sr.action = step.action;
+    sr.extra = QJsonObject{{"attempt", attempt}};
+    const QString &exitAction = session.options().exitAction;
+    sr.expected = QStringLiteral("Dispatch graceful close (%1) to target window (attempt=%2)").arg(exitAction).arg(attempt);
+
+    QElapsedTimer t;
+    t.start();
+
+    if (session.isCancelled()) {
+        session.result().runStatus = RunStatus::Cancelled;
+        sr.outcome = StepOutcome::Cancelled;
+        sr.reasonCode = QStringLiteral("CANCELLED");
+        sr.observed = QStringLiteral("Cancelled before dispatching graceful exit");
+        return sr;
+    }
+
+    IDisplayDriver *display = session.display();
+    if (!display || session.mainWindow.windowId == 0) {
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("NO_TARGET_WINDOW");
+        sr.observed = QStringLiteral("No active target window available to dispatch graceful exit");
+        return sr;
+    }
+
+    if (exitAction == QLatin1String("return_key")) {
+        const KeyComboResult kr = display->sendKeyCombo(
+            QStringList{QStringLiteral("Return")}, session.mainWindow.windowId, session.options().cancelFlag);
+        sr.durationMs = t.elapsed();
+        if (!kr.ok) {
+            if (kr.reasonCode == QLatin1String("CANCELLED")) {
+                session.result().runStatus = RunStatus::Cancelled;
+                sr.outcome = StepOutcome::Cancelled;
+                sr.reasonCode = QStringLiteral("CANCELLED");
+                sr.observed = kr.detail;
+            } else {
+                sr.outcome = StepOutcome::Blocked;
+                sr.reasonCode = kr.reasonCode;
+                sr.observed = QStringLiteral("Failed to dispatch return_key graceful exit: %1").arg(kr.detail);
+            }
+            return sr;
+        }
+    } else {
+        if (!display->activateWindow(session.mainWindow.windowId)) {
+            sr.durationMs = t.elapsed();
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = QStringLiteral("WINDOW_ACTIVATE_FAILED");
+            sr.observed = QStringLiteral("activateWindow(0x%1) returned false before closeWindow")
+                              .arg(session.mainWindow.windowId, 0, 16);
+            return sr;
+        }
+        if (session.isCancelled()) {
+            session.result().runStatus = RunStatus::Cancelled;
+            sr.durationMs = t.elapsed();
+            sr.outcome = StepOutcome::Cancelled;
+            sr.reasonCode = QStringLiteral("CANCELLED");
+            sr.observed = QStringLiteral("Cancelled after activating window before closeWindow");
+            return sr;
+        }
+        QThread::msleep(60);
+        if (!display->closeWindow(session.mainWindow.windowId)) {
+            sr.durationMs = t.elapsed();
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = QStringLiteral("WINDOW_CLOSE_DISPATCH_FAILED");
+            sr.observed = QStringLiteral("closeWindow(0x%1) returned false; exit request not dispatched")
+                              .arg(session.mainWindow.windowId, 0, 16);
+            return sr;
+        }
+    }
+
+    // Check cancellation immediately after dispatch (R4: cancelDuringClose!)
+    if (session.isCancelled()) {
+        session.result().runStatus = RunStatus::Cancelled;
+        sr.durationMs = t.elapsed();
+        sr.outcome = StepOutcome::Cancelled;
+        sr.reasonCode = QStringLiteral("CANCELLED");
+        sr.observed = QStringLiteral("Run cancelled during graceful exit dispatch");
+        return sr;
+    }
+
+    ctx.gracefulExitDispatched = true;
+    sr.durationMs = t.elapsed();
+    sr.outcome = StepOutcome::Pass;
+    sr.observed = QStringLiteral("Dispatched exit action '%1' to window 0x%2")
+                      .arg(exitAction)
+                      .arg(session.mainWindow.windowId, 0, 16);
+    return sr;
+}
+
+StepResult GuiLifecycle::assertCleanExitAndZeroZombies(const StepSpec &step,
+                                                       StepExecutionContext &ctx,
+                                                       RunSession &session,
+                                                       RunRecorder &recorder) {
+    const int attempt = step.params.value(QLatin1String("attempt")).toInt(session.currentLaunchAttempt);
+    StepResult sr;
+    sr.stepId = step.id;
+    sr.action = step.action;
+    sr.isAssertion = true;
+    sr.extra = QJsonObject{{"attempt", attempt}};
+
+    const int stepTimeoutMs = step.params.value(QLatin1String("timeout_ms")).toInt(session.result().plan.thresholds.gracefulExitTimeoutMs);
+    const int exitTimeoutMs = session.resolvedExitTimeoutMs(stepTimeoutMs);
+    sr.expected = QStringLiteral("Application exits cleanly within %1 ms with 0 residual business procs and 0 zombies (attempt=%2)")
+                      .arg(exitTimeoutMs)
+                      .arg(attempt);
+
+    if (!ctx.gracefulExitDispatched) {
+        sr.outcome = StepOutcome::Blocked;
+        sr.reasonCode = QStringLiteral("EXIT_NOT_DISPATCHED");
+        sr.observed = QStringLiteral("Graceful exit request was not successfully dispatched");
+        return sr;
+    }
+
+    QElapsedTimer exitTimer;
+    exitTimer.start();
+    const qint64 deadlineMs = session.elapsedMs() + exitTimeoutMs;
+    bool exitedCleanly = false;
+    qint64 exitElapsed = -1;
+
+    while (true) {
+        if (session.isCancelled()) {
+            session.result().runStatus = RunStatus::Cancelled;
+            sr.durationMs = exitTimer.elapsed();
+            sr.outcome = StepOutcome::Cancelled;
+            sr.reasonCode = QStringLiteral("CANCELLED");
+            sr.observed = QStringLiteral("Cancelled while waiting for graceful exit (attempt=%1)").arg(attempt);
+            return sr;
+        }
+
+        const auto procs = session.telemetry().scanTaskProcesses();
+        int bizAlive = 0;
+        for (const auto &p : procs) {
+            if (p.role == ProcessRole::Business && p.state != 'Z') bizAlive += 1;
+        }
+        if (bizAlive == 0 && (!session.display() || session.display()->listWindows().isEmpty())) {
+            exitedCleanly = true;
+            exitElapsed = exitTimer.elapsed();
+            if (attempt == 1 || session.result().telemetry.gracefulExitMs < 0) {
+                session.result().telemetry.gracefulExitMs = exitElapsed;
+            }
+            break;
+        }
+
+        const qint64 rem = session.remainingBudgetMs(deadlineMs);
+        if (rem <= 0) break;
+        QThread::msleep(static_cast<unsigned long>(std::min<qint64>(150, rem)));
+    }
+
+    if (session.isCancelled()) {
+        session.result().runStatus = RunStatus::Cancelled;
+        sr.durationMs = exitTimer.elapsed();
+        sr.outcome = StepOutcome::Cancelled;
+        sr.reasonCode = QStringLiteral("CANCELLED");
+        sr.observed = QStringLiteral("Cancelled at end of graceful exit observation (attempt=%1)").arg(attempt);
+        return sr;
+    }
+
+    // Snapshot residual & zombie counts BEFORE framework forced cleanup (A05)
+    const auto postExitProcs = session.telemetry().scanTaskProcesses();
+    int residualBiz = 0;
+    int zombies = 0;
+    int wineserverCount = 0;
+    for (const auto &p : postExitProcs) {
+        if (p.state == 'Z') zombies += 1;
+        else if (p.role == ProcessRole::Business) residualBiz += 1;
+        else if (p.comm == QLatin1String("wineserver")) wineserverCount += 1;
+    }
+    if (attempt == 1) {
+        session.result().telemetry.residualBusinessProcsBeforeCleanup = residualBiz;
+        session.result().telemetry.zombieProcsBeforeCleanup = zombies;
+    } else {
+        session.result().telemetry.residualBusinessProcsBeforeCleanup =
+            std::max(session.result().telemetry.residualBusinessProcsBeforeCleanup, residualBiz);
+        session.result().telemetry.zombieProcsBeforeCleanup =
+            std::max(session.result().telemetry.zombieProcsBeforeCleanup, zombies);
+    }
+    session.result().telemetry.wineserverExitNote = (wineserverCount > 0)
+        ? QStringLiteral("wineserver linger active (%1 proc) before cleanup").arg(wineserverCount)
+        : QStringLiteral("wineserver exited");
+
+    sr.extra.insert(QStringLiteral("residual_business_procs"), residualBiz);
+    sr.extra.insert(QStringLiteral("zombie_procs"), zombies);
+    sr.assertionExecuted = true;
+    if (exitedCleanly && residualBiz == 0 && zombies == 0) {
+        sr.durationMs = exitElapsed;
+        sr.extra.insert(QStringLiteral("graceful_exit_ms"), exitElapsed);
+        sr.outcome = StepOutcome::Pass;
+        sr.observed = QStringLiteral("Exited cleanly in %1 ms with 0 residual business procs and 0 zombies (attempt=%2)")
+                          .arg(exitElapsed)
+                          .arg(attempt);
+        return sr;
+    }
+
+    const QImage lastImg = session.display() ? session.display()->captureScreen() : QImage();
+    const QString timeoutTag = (attempt >= 2)
+        ? QStringLiteral("base06_attempt%1_exit_timeout").arg(attempt)
+        : QStringLiteral("base06_exit_timeout");
+    const QString ev = recorder.saveScreenshot(timeoutTag, lastImg);
+    if (!ev.isEmpty()) {
+        sr.evidencePaths.append(ev);
+        ctx.caseEvidence.append(ev);
+    }
+    sr.durationMs = exitTimer.elapsed();
+    sr.outcome = StepOutcome::Fail;
+    sr.reasonCode = QStringLiteral("GRACEFUL_EXIT_TIMEOUT");
+    sr.observed = QStringLiteral("Graceful exit failed after %1 ms (attempt=%2, residual_business=%3, zombies=%4)")
+                      .arg(exitTimer.elapsed())
+                      .arg(attempt)
+                      .arg(residualBiz)
+                      .arg(zombies);
+    return sr;
+}
+
+bool GuiLifecycle::appendSecondLaunchCase(TestPlan *plan) {
+    if (!plan || plan->lifecycle != LifecycleType::Gui) return false;
+    const TestCaseSpec *base02 = nullptr;
+    const TestCaseSpec *base05 = nullptr;
+    const TestCaseSpec *base06 = nullptr;
+    for (const TestCaseSpec &c : plan->cases) {
+        if (c.caseId == QLatin1String("BASE-02-REUSE")) return false;
+        if (c.caseId == QLatin1String("BASE-02")) base02 = &c;
+        else if (c.caseId == QLatin1String("BASE-05")) base05 = &c;
+        else if (c.caseId == QLatin1String("BASE-06")) base06 = &c;
+    }
+    if (!base02 || !base06) return false;
+
+    TestCaseSpec reuse;
+    reuse.caseId = QStringLiteral("BASE-02-REUSE");
+    reuse.name = QStringLiteral("复用同任务 Prefix 二次启动、就绪、响应与优雅退出验证");
+    reuse.category = CategoryId::Lifecycle;
+    reuse.severity = Severity::P0;
+    reuse.required = true;
+    reuse.intensity = Intensity::Low;
+    reuse.source = CaseSource::Fixed;
+    reuse.dependsOn = QStringList{QStringLiteral("BASE-06")};
+    reuse.platforms = base02->platforms;
+    reuse.requiresCaps = QStringList{
+        QStringLiteral("display_capture"),
+        QStringLiteral("window_match"),
+        QStringLiteral("window_control"),
+        QStringLiteral("process_monitor"),
+    };
+    reuse.preconditions = QStringList{QStringLiteral("SANDBOX_READY")};
+
+    int nextIdx = 1;
+    auto cloneWithAttempt2 = [&](const StepSpec &src) {
+        StepSpec dst = src;
+        dst.id = QStringLiteral("s%1").arg(nextIdx++);
+        dst.params.insert(QStringLiteral("attempt"), 2);
+        return dst;
+    };
+
+    for (const StepSpec &s : base02->steps) {
+        reuse.steps.append(cloneWithAttempt2(s));
+    }
+
+    bool addedResponsive = false;
+    if (base05) {
+        for (const StepSpec &s : base05->steps) {
+            if (s.action == QLatin1String("assert_window_responsive")) {
+                reuse.steps.append(cloneWithAttempt2(s));
+                addedResponsive = true;
+                break;
+            }
+        }
+    }
+    if (!addedResponsive) {
+        StepSpec resp;
+        resp.id = QStringLiteral("s%1").arg(nextIdx++);
+        resp.action = QStringLiteral("assert_window_responsive");
+        resp.params = QJsonObject{
+            {"attempt", 2},
+            {"timeout_ms", plan->thresholds.anrTimeoutMs},
+        };
+        reuse.steps.append(resp);
+    }
+
+    for (const StepSpec &s : base06->steps) {
+        reuse.steps.append(cloneWithAttempt2(s));
+    }
+
+    plan->cases.append(reuse);
+    return true;
+}
+
+} // namespace wv

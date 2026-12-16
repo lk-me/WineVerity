@@ -1,4 +1,5 @@
 #include "plan/plan_compiler.h"
+#include "plan/action_registry.h"
 
 #include <QDir>
 #include <QFile>
@@ -6,6 +7,10 @@
 #include <QHash>
 #include <QJsonDocument>
 #include <QSet>
+
+#include <functional>
+#include <queue>
+#include <vector>
 
 namespace wv {
 
@@ -149,8 +154,16 @@ QJsonObject TestPlan::toJson() const {
 bool PlanCompiler::parseCaseJson(const QJsonObject &obj,
                                  TestCaseSpec *out,
                                  QList<ValidationError> *errorsOut) {
+    return parseCaseJson(obj, out, errorsOut, &ActionRegistry::defaultRegistry());
+}
+
+bool PlanCompiler::parseCaseJson(const QJsonObject &obj,
+                                 TestCaseSpec *out,
+                                 QList<ValidationError> *errorsOut,
+                                 const ActionRegistry *registry) {
     if (out) *out = TestCaseSpec{};
     QList<ValidationError> localErrs;
+    const ActionRegistry *reg = registry ? registry : &ActionRegistry::defaultRegistry();
 
     const QString cid = obj.value(QLatin1String("case_id")).toString().trimmed();
     auto addErr = [&](const QString &stepId, const QString &field, const QString &msg) {
@@ -293,13 +306,16 @@ bool PlanCompiler::parseCaseJson(const QJsonObject &obj,
             }
 
             const QString action = st.value(QLatin1String("action")).toString().trimmed();
-            if (action.isEmpty()) {
-                addErr(sid, QStringLiteral("steps.action"), QStringLiteral("step action is required"));
-            } else if (action.startsWith(QLatin1String("assert_"))) {
-                hasAssert = true;
+            if (!reg || !reg->isLoaded()) {
+                addErr(sid, QStringLiteral("steps.action"), QStringLiteral("ActionRegistry is not loaded"));
+            } else {
+                const bool stepValid = reg->validateStep(cid, sid, st, &localErrs);
+                if (stepValid && reg->isAssertion(action)) {
+                    hasAssert = true;
+                }
             }
 
-            for (const QString &refKey : {QStringLiteral("target_ref"), QStringLiteral("token_ref")}) {
+            for (const QString &refKey : {QStringLiteral("target_ref"), QStringLiteral("token_ref"), QStringLiteral("baseline_ref")}) {
                 if (st.contains(refKey)) {
                     const QString refVal = st.value(refKey).toString();
                     if (refVal.isEmpty() || !boundRefs.contains(refVal)) {
@@ -317,7 +333,7 @@ bool PlanCompiler::parseCaseJson(const QJsonObject &obj,
         }
 
         if (!hasAssert) {
-            addErr({}, QStringLiteral("steps"), QStringLiteral("case must contain at least one verifiable assert_* step"));
+            addErr({}, QStringLiteral("steps"), QStringLiteral("case must contain at least one registered assertion step"));
         }
     }
 
@@ -364,10 +380,19 @@ bool PlanCompiler::validateCases(const QList<TestCaseSpec> &cases,
     }
 
     for (const auto &c : cases) {
+        const int curStage = caseExecutionStage(c.caseId);
         for (const QString &dep : c.dependsOn) {
             if (!ids.contains(dep)) {
                 localErrs.append(ValidationError{c.caseId, {}, QStringLiteral("depends_on"),
                                                  QStringLiteral("dependency '%1' not registered in plan").arg(dep)});
+            } else if (caseExecutionStage(dep) > curStage) {
+                localErrs.append(ValidationError{
+                    c.caseId, {}, QStringLiteral("depends_on"),
+                    QStringLiteral("cross-stage reverse dependency: '%1' (stage %2) cannot depend on '%3' (stage %4)")
+                        .arg(c.caseId)
+                        .arg(curStage)
+                        .arg(dep)
+                        .arg(caseExecutionStage(dep))});
             }
         }
     }
@@ -395,6 +420,75 @@ bool PlanCompiler::validateCases(const QList<TestCaseSpec> &cases,
 
     if (errorsOut) errorsOut->append(localErrs);
     return localErrs.isEmpty();
+}
+
+int PlanCompiler::caseExecutionStage(const QString &caseId) {
+    if (caseId == QLatin1String("BASE-01")) return 0;
+    if (caseId == QLatin1String("BASE-02")) return 1;
+    if (caseId == QLatin1String("BASE-06")) return 3;
+    if (caseId == QLatin1String("BASE-02-REUSE")) return 4;
+    return 2;
+}
+
+QList<const TestCaseSpec *> PlanCompiler::sortStageCasesTopologically(
+    const QList<const TestCaseSpec *> &stageCases) {
+    const int n = stageCases.size();
+    if (n <= 1) return stageCases;
+
+    QHash<QString, int> idToIndex;
+    idToIndex.reserve(n);
+    for (int i = 0; i < n; ++i) {
+        if (stageCases[i]) {
+            idToIndex.insert(stageCases[i]->caseId, i);
+        }
+    }
+
+    std::vector<int> inDegree(static_cast<size_t>(n), 0);
+    std::vector<std::vector<int>> dependents(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        if (!stageCases[i]) continue;
+        QSet<int> seenDeps;
+        for (const QString &dep : stageCases[i]->dependsOn) {
+            auto it = idToIndex.constFind(dep);
+            if (it == idToIndex.constEnd()) continue;
+            const int depIdx = it.value();
+            if (depIdx == i || seenDeps.contains(depIdx)) continue;
+            seenDeps.insert(depIdx);
+            dependents[static_cast<size_t>(depIdx)].push_back(i);
+            inDegree[static_cast<size_t>(i)] += 1;
+        }
+    }
+
+    // Min-heap by original template index guarantees stable relative order among independent cases (T6)
+    std::priority_queue<int, std::vector<int>, std::greater<int>> ready;
+    for (int i = 0; i < n; ++i) {
+        if (inDegree[static_cast<size_t>(i)] == 0) {
+            ready.push(i);
+        }
+    }
+
+    QList<const TestCaseSpec *> ordered;
+    ordered.reserve(n);
+    std::vector<bool> emitted(static_cast<size_t>(n), false);
+    while (!ready.empty()) {
+        const int u = ready.top();
+        ready.pop();
+        emitted[static_cast<size_t>(u)] = true;
+        ordered.append(stageCases[u]);
+        for (int v : dependents[static_cast<size_t>(u)]) {
+            inDegree[static_cast<size_t>(v)] -= 1;
+            if (inDegree[static_cast<size_t>(v)] == 0) {
+                ready.push(v);
+            }
+        }
+    }
+
+    for (int i = 0; i < n; ++i) {
+        if (!emitted[static_cast<size_t>(i)]) {
+            ordered.append(stageCases[i]);
+        }
+    }
+    return ordered;
 }
 
 bool PlanCompiler::validatePlan(const TestPlan &plan, QList<ValidationError> *errorsOut) {
@@ -426,7 +520,7 @@ ProfileMatchResult PlanCompiler::classifyEntry(const CandidateEntry &entry, cons
     const QString dispLower = entry.displayName.toLower();
 
     for (const QString &fn : files) {
-        if (fn == QLatin1String("baseline_l0.json")) continue;
+        if (fn == QLatin1String("baseline_l0.json") || fn == QLatin1String("action_registry.json")) continue;
         QJsonObject prof;
         QString err;
         if (!loadJsonFile(dir.filePath(fn), &prof, &err)) continue;
@@ -488,6 +582,21 @@ bool PlanCompiler::compile(const CandidateEntry &entry,
                            QList<ValidationError> *errorsOut,
                            QString *blockReasonCodeOut,
                            QString *blockMessageOut) {
+    return compile(entry, profilesDir, explicitProfileId, intensity, aiEnabled, loginStrategy,
+                   nullptr, planOut, errorsOut, blockReasonCodeOut, blockMessageOut);
+}
+
+bool PlanCompiler::compile(const CandidateEntry &entry,
+                           const QString &profilesDir,
+                           const QString &explicitProfileId,
+                           Intensity intensity,
+                           bool aiEnabled,
+                           const QString &loginStrategy,
+                           const ActionRegistry *registryOverride,
+                           TestPlan *planOut,
+                           QList<ValidationError> *errorsOut,
+                           QString *blockReasonCodeOut,
+                           QString *blockMessageOut) {
     if (planOut) *planOut = TestPlan{};
     if (errorsOut) errorsOut->clear();
     if (blockReasonCodeOut) blockReasonCodeOut->clear();
@@ -516,11 +625,32 @@ bool PlanCompiler::compile(const CandidateEntry &entry,
     plan.loginStrategy = loginStrategy.isEmpty() ? QStringLiteral("skip") : loginStrategy;
     plan.thresholds = parseThresholds(baseObj.value(QLatin1String("thresholds")).toObject());
 
+    ActionRegistry loadedReg;
+    const ActionRegistry *activeRegistry = registryOverride;
+    if (!activeRegistry) {
+        QString regErr;
+        loadedReg = ActionRegistry::loadForProfilesDir(profilesDir, &regErr);
+        if (!loadedReg.isLoaded()) {
+            if (blockReasonCodeOut) *blockReasonCodeOut = QStringLiteral("ACTION_REGISTRY_LOAD_FAILED");
+            if (blockMessageOut) {
+                *blockMessageOut = regErr.isEmpty()
+                    ? QStringLiteral("Failed to load ActionRegistry from %1").arg(profilesDir)
+                    : regErr;
+            }
+            return false;
+        }
+        activeRegistry = &loadedReg;
+    } else if (!activeRegistry->isLoaded()) {
+        if (blockReasonCodeOut) *blockReasonCodeOut = QStringLiteral("ACTION_REGISTRY_LOAD_FAILED");
+        if (blockMessageOut) *blockMessageOut = QStringLiteral("Provided ActionRegistry snapshot is empty");
+        return false;
+    }
+
     QList<ValidationError> errs;
     auto ingestCases = [&](const QJsonArray &arr) {
         for (const QJsonValue &v : arr) {
             TestCaseSpec spec;
-            if (!parseCaseJson(v.toObject(), &spec, &errs)) {
+            if (!parseCaseJson(v.toObject(), &spec, &errs, activeRegistry)) {
                 continue;
             }
             // In LOW intensity, exclude HIGH-only (e.g. stress) cases
@@ -546,7 +676,7 @@ bool PlanCompiler::compile(const CandidateEntry &entry,
     QJsonObject domainObj;
     bool foundDomain = false;
     for (const QString &fn : dir.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name)) {
-        if (fn == QLatin1String("baseline_l0.json")) continue;
+        if (fn == QLatin1String("baseline_l0.json") || fn == QLatin1String("action_registry.json")) continue;
         QJsonObject cand;
         if (!loadJsonFile(dir.filePath(fn), &cand, nullptr)) continue;
         if (cand.value(QLatin1String("profile_id")).toString() == wantedProfile) {

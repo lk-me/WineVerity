@@ -32,6 +32,11 @@ if(WINEVERITY_BUILD_GUI)
     add_subdirectory(src/gui)
 endif()
 
+# Install frozen v0.2 profile templates and ActionRegistry alongside binaries (T9)
+install(DIRECTORY ${CMAKE_SOURCE_DIR}/profiles/
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/wineverity/profiles
+        FILES_MATCHING PATTERN "*.json")
+
 if(BUILD_TESTING)
     find_package(Qt5 5.11 REQUIRED COMPONENTS Test)
     add_subdirectory(tests/unit)

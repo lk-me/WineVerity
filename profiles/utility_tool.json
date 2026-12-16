@@ -31,7 +31,7 @@
     },
     {
       "case_id": "TC-UTL-002",
-      "name": "菜单与常用快捷键响应及控件枚举校验",
+      "name": "File 菜单快捷键（Alt+F / Escape）开闭与窗口响应校验",
       "category_id": "CAT_INTERACTION",
       "severity": "P1",
       "required": true,
@@ -39,12 +39,16 @@
       "source": "FIXED",
       "depends_on": ["BASE-02"],
       "platforms": ["WINE", "WINDOWS"],
-      "requires": ["keyboard", "window_ping"],
-      "preconditions": ["APP_BUSINESS_READY"],
+      "requires": ["display_capture", "window_match", "keyboard"],
+      "preconditions": ["APP_BUSINESS_READY", "STANDARD_FILE_MENU"],
       "steps": [
-        { "id": "s1", "action": "hotkey", "keys": ["Alt", "F"], "timeout_ms": 3000 },
-        { "id": "s2", "action": "hotkey", "keys": ["Escape"], "timeout_ms": 3000 },
-        { "id": "s3", "action": "assert_window_responsive", "timeout_ms": 5000 }
+        { "id": "s1", "action": "assert_menu_state", "target_window": "main", "expected": "closed", "bind": "before_menu", "timeout_ms": 2000 },
+        { "id": "s2", "action": "hotkey", "target_window": "main", "keys": ["Alt", "F"], "timeout_ms": 3000 },
+        { "id": "s3", "action": "assert_menu_state", "target_window": "main", "expected": "open", "baseline_ref": "before_menu", "expected_menu_names": ["File", "文件"], "expected_menu_items": ["Status", "Exit", "Quit", "Close", "Open", "Save", "New", "退出", "关闭", "打开", "保存", "新建"], "timeout_ms": 3000 },
+        { "id": "s4", "action": "hotkey", "target_window": "main", "keys": ["Escape"], "timeout_ms": 3000 },
+        { "id": "s5", "action": "hotkey", "target_window": "main", "keys": ["Escape"], "timeout_ms": 3000 },
+        { "id": "s6", "action": "assert_menu_state", "target_window": "main", "expected": "closed", "baseline_ref": "before_menu", "timeout_ms": 3000 },
+        { "id": "s7", "action": "assert_window_responsive", "target_window": "main", "allow_ui_roundtrip_fallback": true, "timeout_ms": 5000 }
       ]
     },
     {

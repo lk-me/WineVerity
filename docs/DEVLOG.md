@@ -116,3 +116,45 @@
 
 ### M1b-3：中英文双语 README 与文档同步
 - 完善中文 [README.md](../README.md) 并新增完整英文版 [README.en.md](../README.en.md)，补充双向语言切换链接、Debian/Ubuntu/Loongnix 构建依赖、CLI/GUI 快速上手、国际化启动与热切换用法、以及全部 5 套前后端 QtTest 与端到端验收回归指南。
+
+### M1c：G1–G3 契约与归档加固、R1–R5 复核修复与执行引擎模块化拆分
+- **G1–G3 基础设施**：
+  - 新增 `profiles/action_registry.json` 与 `src/core/plan/action_registry.{h,cpp}`，与 `PlanCompiler` 及 `scripts/validate_profiles.py` 同步强校验 36 个动作契约（参数类型/范围、引用绑定顺序、真实 `is_assertion`）；扩展 `IDisplayDriver` / `XvfbDisplayDriver` 支持严格修饰键序的 `sendKeyCombo`、`activeWindow`、`captureRegion` 与 `listOverrideRedirectPopups`。
+  - `ResultAggregator::reconcileWithFrozenPlan()` 固定覆盖率分母并对齐早停未执行用例（G2）；`ReportWriter::publish()` 采用同文件系统 staging + `.published` 最后落盘 + 失败回滚，并支持 `IReportStorage` 注入校验（G3）。
+- **执行引擎模块化拆分（原 1,555 行 `test_runner.cpp` → 9 个职责单一模块，`test_runner.cpp` 精简至 ~258 行纯阶段编排）**：
+  - `src/core/engine/step_result.h`：统一 `StepOutcome` / `StepResult`；
+  - `src/core/engine/run_session.{h,cpp}`：单次 `run_id` 独占资源、冻结 `ActionRegistry`、单调时钟预算与幂等资源回收（并修复 `L1Sandbox` 部分初始化失败后目录泄漏）；
+  - `src/core/engine/run_recorder.{h,cpp}`：事件序号、`events.jsonl` 写入、截图落盘、I/O 错误追踪、用例终态去重回调与强制清理前证据归档；
+  - `src/core/engine/run_finalizer.{h,cpp}`：幂等 `finish()`、至多一次发布与清理、G3 发布失败结论重算；
+  - `src/core/engine/step_executor.{h,cpp}`：按 `ActionRegistry` 统一分发全部 19 个已实现 M1 动作，维护用例级隔离的 `StepExecutionContext`；
+  - `src/core/engine/gui_lifecycle.{h,cpp}`：沙箱准备、原入口校验、启动、就绪/尺寸校验（R1）、登录窗识别（R2）、优雅退出与二次启动（R4）；
+  - `src/core/engine/ui_actions.{h,cpp}`：截帧、非白屏、热键、锚定弹窗菜单校验（R2）与统一 `assert_window_responsive`（`BASE-05` 与领域用例共享）；
+  - `src/core/engine/telemetry_actions.{h,cpp}`：进程快照、稳态等待、存活、内存/CPU 采样与 OOM 断言；
+  - `src/core/engine/case_executor.{h,cpp}`：统一适用性预检（R3）、取消/依赖/登录前置门禁（R2/R4）、能力与动作实现预检、用例执行与缺陷落库；
+  - `src/core/report/archive_validator.{h,cpp}`：共享归档完整性校验器（R5），由 `ReportWriter::verifyArchivedReplay()` 与 `ParityComparator::compareRuns()` 共同调用，CLI 新增 `compare --allow-legacy-unmarked` 显式旧版兼容开关；
+  - `src/gui/main_window.{h,cpp}`：增加运行代次 `m_activeRunGen` 过滤过期异步回调与 `closeEvent` / 析构期安全取消等待收尾。
+- **验证结果（Debian 13 trixie `x86_64` · GCC 14.2.0 · Qt 5.15.15 · Wine 10.0）**：
+  - `python3 -B scripts/validate_profiles.py`：7 份模板、30 条用例、36 个动作契约 100% 通过。
+  - `build/m1c`（Debug + GUI + XCB）：**7/7 CTest 全部通过**（`test_analyzer`、`test_plan_and_report`、`test_telemetry_and_display`、`test_parity_and_compare`、`test_m1c_g1_g3`、`test_m1c_review_r1_r5` [10/10]、`test_gui_workbench` [10/10]），零编译警告。
+  - `build/fixtures`（MinGW 交叉编译含 `--corner-indicator`）+ `build/m1a` + `python3 -B tests/acceptance/run_m1a_acceptance.py`：**6/6 单元测试 + 9.2 + A01–A10 + R1–R5 真实 Wine 端到端回归全部通过**（R1 `s3_custom`/`800x600` 失败、R2 `--corner-indicator` 拒绝误报且 `--login-dialog` `BLOCKED/LOGIN_REQUIRED` 零缺陷、R3 `WINDOWS` 用例 `N/A` 零截图覆盖率 `8/8 (100.0%)`、R5 裸 `result.json` `compare` 非零退出且完整发布包正常比对）。
+
+### M1c 第三轮复核修复（T1–T9 全闭环）
+保留现有执行引擎模块化架构，按三个批次先写失败复现测试再完成修复并验证：
+- **第一批（T1–T3）**：
+  - **T1（二次启动真实闭环）**：`--verify-second-launch` 在冻结计划阶段自动挂载独立用例 `BASE-02-REUSE`（依赖 `BASE-06`），复用 `GuiLifecycle` / `UiActions` 同一套候选窗、尺寸、非白屏、响应与优雅退出判据并记录 `attempt=1/2`；二次启动退出码 42 / 无窗口 / 白屏 / 尺寸不足 / 拒绝关闭 / 退出超时 / 取消均不再静默通过，且不重复计数 `BASE-02` / `BASE-06`。
+  - **T2（GUI 首次导入开始按钮状态）**：在 `MainWindow` 统一 `validateStartPreconditions()` 与 `updateStartButtonState()`，分析成功/失败、路径编辑、切换入口/模板/策略/强度/AI 及任务结束均实时刷新按钮启用状态；离屏 QtTest 直接检查实际开始按钮并模拟鼠标点击触发单次运行。
+  - **T3（对比器按用例与步骤校验规则等价性）**：`ParityComparator::compareRuns()` 新增 `diffCaseContract()` 按用例与步骤比对动作、断言、参数及关联阈值；规则变更的用例标记 `rule_comparable=false` / `NON_COMPARABLE`、列出具体变更字段并排除出首次产品回归分歧，同时保留其余契约一致用例的正常可比性与真实回归检出。
+- **第二批（T4–T7）**：
+  - **T4（菜单身份校验与提示窗过滤）**：扩展 `PopupWindowInfo` 与 `XvfbDisplayDriver::listOverrideRedirectPopups()` 采集 `_NET_WM_PID`、`WM_TRANSIENT_FOR`、`_NET_WM_WINDOW_TYPE` 与标题；排除 `tooltip`/`notification`/`splash`/`dnd` 与跨进程/跨父窗弹窗；`action_registry.json` 与 `utility_tool.json` 支持声明 `expected_menu_names` / `expected_menu_items`（`string_array` 类型校验），`UiActions::assertMenuState()` 结合驱动元数据或高亮归一化裁剪 OCR 核验菜单身份，精确区分 `File`（`PASS`）、`Format`（`FAIL/WRONG_MENU_OPENED`）、无身份信号（`BLOCKED/MENU_IDENTITY_UNVERIFIABLE`、0 缺陷），并在失败/受阻留证后自动 `Escape` 收尾不污染后续用例；`fixture_app.c` 独立新增 `--format-menu`。
+  - **T5（窗口成长截图更新与多窗候选重评估）**：`GuiLifecycle` 抽离 `selectBestWindowCandidate()` 每次轮询综合评估入口归属、窗口角色（排除辅助工具面板）、非空白与断言尺寸，不再锁定首个小工具窗；`assert_window_ready` 始终保存满足断言时的当前帧并置为 `BASE-02` 主证据，`s2`/`s3` 分别记录 `first_window_map_ms` 与 `first_ready_ms`；`fixture_app.c` 新增 `--grow-after-ms`。
+  - **T6（阶段内稳定拓扑排序与跨阶段逆依赖拒绝）**：`PlanCompiler::validateCases()` 在编译期拒绝跨阶段逆向依赖与循环依赖；`PlanCompiler::sortStageCasesTopologically()` 采用最小堆稳定 Kahn 拓扑排序，独立用例保持模板原相对顺序。
+  - **T7（归档跨文件一致性与回放强制摘要校验）**：`ArchiveValidator::validateReportDir()` 交叉校验 `replay_recipe.json`、`baseline_metrics.json`、`payload_locator.json` 与 `result.json` 的 `run_id`/`entry_id`/计划用例/遥测/载荷元信息（混用记 `ARCHIVE_CROSS_FILE_MISMATCH`）；`ReportWriter::verifyArchivedReplay()` 强制要求 64 位十六进制 SHA-256（缺失记 `SOURCE_PAYLOAD_HASH_MISSING`）。
+- **第三批（T8–T9）**：
+  - **T8（遥测去静默截断、真实预热与持续 CPU 窗口）**：移除 `telemetry_actions.cpp` 3s/2s/1s 静默截断；`baseline_l0.json` 调整为 `BASE-04` 11s/500ms（5s 预热后 `>=10` 样本）、`BASE-05` 16s/1s（满足 15s 持续高负载窗口）；`TelemetryMonitor::evaluateSustainedHighCpu()` 仅对连续达标高 CPU 告警（消除单点峰值误报）；事件显式记录 `duration_source`（`plan`/`override`）并分别输出 `process_alive` 与 `trend_determinable`。
+  - **T9（安装规则与无 XCB 构建）**：根 `CMakeLists.txt` 补齐 `share/wineverity/profiles/*.json`（含 `action_registry.json`）安装规则；`src/drivers/CMakeLists.txt` 与 `XvfbDisplayDriver`/`XephyrDisplayDriver` 按 `WINEVERITY_ENABLE_XCB` 条件链接与编译桩实现，关闭 XCB 后无直接 `xcb` 依赖且非显示类 CLI 命令（`--version`/`probe-host`/`analyze`/`compare`）全部可用。
+- **全量验证结果（Debian 13 trixie `x86_64` · GCC 14.2.0 · Qt 5.15.15 · Wine 10.0 · Xvfb · Openbox · bwrap）**：
+  - 模板契约校验：`python3 -B scripts/validate_profiles.py` 通过（7 文件、30 用例、36 动作）。
+  - Debug 全量单元测试（`build/m1c` + GUI + XCB）：**8/8 CTest 全部通过**（含新增 `test_m1c_review_round3` 覆盖 T1、T3–T8 及 `test_gui_workbench` T2 离屏 GUI 实测点击）。
+  - 真实 Wine 端到端验收（重编 `build/fixtures` + `build/m1a` + `python3 -B tests/acceptance/run_m1a_acceptance.py`）：**7/7 单元测试 + 9.2 + A01–A10 + R1–R5 + T1–T8 全部通过**（含实机 Wine 下二次启动退出 42 判 `FAIL`、阈值变更对比排除回归、`--format-menu` 判 `WRONG_MENU_OPENED`、`--grow-after-ms 1200` 产出 `912x676` `s3_custom` 截图、逆序依赖 `9/9 PASS`、混用归档判 `ARCHIVE_CROSS_FILE_MISMATCH`、默认计划遥测产出 `memory_trend=stable` 与 16s CPU 窗口）。
+  - 部署与无 XCB 验证：`-DWINEVERITY_BUILD_GUI=OFF -DWINEVERITY_ENABLE_XCB=OFF -DBUILD_TESTING=OFF` 零警告编过、`readelf -d` 无直接 `xcb` 依赖、`--version`/`probe-host`/`analyze`/`compare` 全通；`cmake --install` 正确安装全部 8 份 `share/wineverity/profiles/*.json`，隔离目录运行验证通过。
+  - 未实机验证项：真实桌面前台 `Xephyr` 交互、WPS 等大型商业安装包、LoongArch64/ARM64 宿主机及 Windows 原生后端仍待后续阶段验证。

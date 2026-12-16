@@ -124,6 +124,7 @@ struct RunResult {
     qint64 durationMs = 0;
 
     QString displayMode = QStringLiteral("headless_xvfb");
+    QString targetPlatform = QStringLiteral("WINE");
     Intensity intensity = Intensity::Low;
     bool aiEnabled = false;
     QString aiModel;
@@ -154,8 +155,23 @@ struct RunResult {
     QJsonObject toJson() const;
 };
 
+struct ApplicabilityResult {
+    bool applicable = true;
+    QString reasonCode;
+    QString detail;
+};
+
 class ResultAggregator {
 public:
+    // Shared platform & lifecycle applicability rule used by both CaseExecutor and aggregation (R3).
+    static ApplicabilityResult evaluateApplicability(const TestCaseSpec &spec,
+                                                     const QString &targetPlatform,
+                                                     LifecycleType lifecycle);
+
+    // Aligns run->cases against the frozen run->plan.cases, deduplicating retries (preserving confirmed FAIL)
+    // and backfilling any unexecuted planned cases with BLOCKED/SKIP/N/A according to run status & requiredness.
+    static void reconcileWithFrozenPlan(RunResult *run);
+
     static AggregatedSummary aggregate(const RunResult &run);
 };
 

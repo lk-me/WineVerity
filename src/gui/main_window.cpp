@@ -35,7 +35,8 @@ MainWindow::MainWindow(const QString &profilesDir, QWidget *parent)
             QStringLiteral(WV_GUI_DEFAULT_PROFILES_DIR),
         };
         for (const QString &c : candidates) {
-            if (QFileInfo(c + QStringLiteral("/baseline_l0.json")).isFile()) {
+            if (QFileInfo(c + QStringLiteral("/baseline_l0.json")).isFile()
+                && QFileInfo(c + QStringLiteral("/action_registry.json")).isFile()) {
                 m_profilesDir = c;
                 break;
             }
@@ -49,10 +50,40 @@ MainWindow::MainWindow(const QString &profilesDir, QWidget *parent)
 }
 
 MainWindow::~MainWindow() {
+    m_closing = true;
+    ++m_activeRunGen;
     m_cancelFlag.store(true);
     if (m_runWatcher.isRunning()) {
         m_runWatcher.waitForFinished();
     }
+}
+
+void MainWindow::closeEvent(QCloseEvent *event) {
+    m_closing = true;
+    ++m_activeRunGen;
+    m_cancelFlag.store(true);
+    if (m_runWatcher.isRunning()) {
+        m_runWatcher.waitForFinished();
+    }
+    setRunningState(false);
+    QMainWindow::closeEvent(event);
+}
+
+void MainWindow::setDisplayFactoryForTesting(TestRunner::DisplayFactory factory) {
+    m_testDisplayFactory = std::move(factory);
+}
+
+void MainWindow::setReportBaseDirForTesting(const QString &dir) {
+    m_reportBaseDirOverride = dir;
+}
+
+bool MainWindow::applyCaseUpdateForGeneration(quint64 runGen, const CaseResult &cr) {
+    if (m_closing || runGen != m_activeRunGen) {
+        return false;
+    }
+    m_treeModel->upsertCaseResult(cr);
+    m_treeView->expandAll();
+    return true;
 }
 
 void MainWindow::setupUi() {
@@ -218,8 +249,10 @@ void MainWindow::setupUi() {
     connect(m_btnHostEnv, &QPushButton::clicked, this, &MainWindow::onShowHostEnvClicked);
     connect(m_btnBrowse, &QPushButton::clicked, this, &MainWindow::onBrowseInput);
     connect(m_btnAnalyze, &QPushButton::clicked, this, &MainWindow::onAnalyzeClicked);
+    connect(m_editInput, &QLineEdit::textChanged, this, [this](const QString &) { updateStartButtonState(); });
     connect(m_comboEntry, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onEntryChanged);
     connect(m_comboProfile, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { rebuildPlanPreview(); });
+    connect(m_comboLogin, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { rebuildPlanPreview(); });
     connect(m_comboIntensity, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { onIntensityOrAiChanged(); });
     connect(m_chkAiEnabled, &QCheckBox::toggled, this, [this](bool) { onIntensityOrAiChanged(); });
     connect(m_btnStart, &QPushButton::clicked, this, &MainWindow::onStartTestClicked);
@@ -366,20 +399,44 @@ void MainWindow::onAnalyzeClicked() {
 
 bool MainWindow::analyzeInputPath(const QString &path, QString *errorOut) {
     if (errorOut) errorOut->clear();
-    if (path.isEmpty()) {
+    const QString trimmed = path.trimmed();
+    auto resetInvalidAnalysis = [&]() {
+        m_analyzedInputPath.clear();
+        m_manifest = AppManifest{};
+        m_previewPlan = TestPlan{};
+        m_planValid = false;
+        m_planErrorHint.clear();
+        m_hasOutcome = false;
+        m_btnExportMd->setEnabled(false);
+        {
+            const QSignalBlocker blocker(m_comboEntry);
+            m_comboEntry->clear();
+        }
+        m_treeModel->clear();
+        updateSummaryBanner();
+        updateStartButtonState();
+    };
+
+    if (trimmed.isEmpty()) {
+        resetInvalidAnalysis();
         if (errorOut) *errorOut = trBi("请先指定被测 .deb 或程序入口路径。", "Please specify a .deb or entry path first.");
         return false;
     }
-    m_editInput->setText(path);
+    m_editInput->setText(trimmed);
 
     AppManifest manifest;
     QString err;
-    if (!PackageAnalyzer::analyze(path, &manifest, &err)) {
+    if (!PackageAnalyzer::analyze(trimmed, &manifest, &err)) {
+        resetInvalidAnalysis();
+        m_planErrorHint = err;
+        updateStartButtonState();
         if (errorOut) *errorOut = err;
         return false;
     }
 
     m_manifest = manifest;
+    m_analyzedInputPath = trimmed;
+    ++m_activeRunGen;
     m_hasOutcome = false;
     m_btnExportMd->setEnabled(false);
 
@@ -429,41 +486,84 @@ bool MainWindow::validateStartPreconditions(QString *reasonOut) const {
         }
         return false;
     }
-    if (m_editInput->text().trimmed().isEmpty()) {
+    const QString currentInput = m_editInput->text().trimmed();
+    if (currentInput.isEmpty()) {
         if (reasonOut) {
             *reasonOut = trBi("请先导入并分析被测程序。", "Please import and analyze a target application first.");
+        }
+        return false;
+    }
+    if (m_analyzedInputPath.isEmpty() || currentInput != m_analyzedInputPath || m_manifest.entries.isEmpty()) {
+        if (reasonOut) {
+            *reasonOut = trBi("当前路径尚未完成有效静态分析，请点击“静态分析”。",
+                              "Current input path has not been analyzed; click Analyze first.");
+        }
+        return false;
+    }
+    const int idx = m_comboEntry->currentIndex();
+    if (idx < 0 || idx >= m_manifest.entries.size() || !m_manifest.entries[idx].valid) {
+        if (reasonOut) {
+            *reasonOut = m_planErrorHint.isEmpty()
+                ? trBi("当前选中的启动入口无效，无法开始测试。", "Selected launch entry is invalid; cannot start test.")
+                : m_planErrorHint;
+        }
+        return false;
+    }
+    if (!m_planValid || m_previewPlan.cases.isEmpty()) {
+        if (reasonOut) {
+            *reasonOut = m_planErrorHint.isEmpty()
+                ? trBi("测试计划编译未通过，请检查配置或入口。", "Test plan compilation failed; check configuration or entry.")
+                : m_planErrorHint;
         }
         return false;
     }
     return true;
 }
 
-void MainWindow::onIntensityOrAiChanged() {
+void MainWindow::updateStartButtonState() {
     QString reason;
     const bool ok = validateStartPreconditions(&reason);
     const auto intensity = static_cast<Intensity>(m_comboIntensity->currentData().toInt());
     if (intensity == Intensity::High && !m_chkAiEnabled->isChecked()) {
         m_lblConstraintHint->setText(reason);
+    } else if (!m_planErrorHint.isEmpty()) {
+        m_lblConstraintHint->setText(m_planErrorHint);
     } else {
         m_lblConstraintHint->clear();
     }
-    m_btnStart->setEnabled(!m_running && ok);
+    m_btnStart->setEnabled(!m_running && !m_closing && ok);
+}
+
+void MainWindow::onIntensityOrAiChanged() {
     rebuildPlanPreview();
 }
 
 void MainWindow::rebuildPlanPreview() {
+    m_planValid = false;
+    m_planErrorHint.clear();
+
     if (m_manifest.entries.isEmpty()) {
+        m_previewPlan = TestPlan{};
         m_treeModel->clear();
         updateSummaryBanner();
+        updateStartButtonState();
         return;
     }
     const int idx = m_comboEntry->currentIndex();
-    if (idx < 0 || idx >= m_manifest.entries.size()) return;
+    if (idx < 0 || idx >= m_manifest.entries.size()) {
+        m_previewPlan = TestPlan{};
+        m_treeModel->clear();
+        updateSummaryBanner();
+        updateStartButtonState();
+        return;
+    }
     const auto &entry = m_manifest.entries[idx];
     if (!entry.valid) {
+        m_previewPlan = TestPlan{};
         m_treeModel->clear();
-        m_lblConstraintHint->setText(QStringLiteral("%1: %2").arg(entry.reasonCode, entry.invalidReason));
+        m_planErrorHint = QStringLiteral("%1: %2").arg(entry.reasonCode, entry.invalidReason);
         updateSummaryBanner();
+        updateStartButtonState();
         return;
     }
 
@@ -474,16 +574,23 @@ void MainWindow::rebuildPlanPreview() {
     QString bCode, bMsg;
     if (PlanCompiler::compile(entry, m_profilesDir, m_comboProfile->currentData().toString(),
                               intensity, aiOn, m_comboLogin->currentData().toString(),
-                              &plan, &errs, &bCode, &bMsg)) {
+                              &plan, &errs, &bCode, &bMsg)
+        && !plan.cases.isEmpty()) {
         m_previewPlan = plan;
+        m_planValid = true;
         m_treeModel->loadPlan(plan);
         m_treeView->expandAll();
     } else {
         m_previewPlan = TestPlan{};
         m_treeModel->clear();
-        if (!bMsg.isEmpty()) m_lblConstraintHint->setText(bMsg);
+        if (!bMsg.isEmpty()) {
+            m_planErrorHint = bMsg;
+        } else if (!errs.isEmpty()) {
+            m_planErrorHint = errs.first().format();
+        }
     }
     updateSummaryBanner();
+    updateStartButtonState();
 }
 
 void MainWindow::onFiltersChanged() {
@@ -499,9 +606,12 @@ void MainWindow::onFiltersChanged() {
 void MainWindow::updateSummaryBanner() {
     if (m_hasOutcome) {
         const auto &sum = m_lastOutcome.result.summary;
+        const QString publishTag = m_lastOutcome.published
+            ? QString()
+            : trBi(" | [报告发布失败]", " | [REPORT UNPUBLISHED]");
         m_summaryLabel->setText(
-            trBi("结论: %1 | 运行: %2 | 清理: %3 | 固定计划通过率: %4 | 覆盖率: %5 | 去重缺陷: %6 (P0:%7 P1:%8 P2:%9 P3:%10)",
-                 "Verdict: %1 | Run: %2 | Cleanup: %3 | Fixed Pass Rate: %4 | Coverage: %5 | Unique Defects: %6 (P0:%7 P1:%8 P2:%9 P3:%10)")
+            trBi("结论: %1 | 运行: %2 | 清理: %3 | 固定计划通过率: %4 | 覆盖率: %5 | 去重缺陷: %6 (P0:%7 P1:%8 P2:%9 P3:%10)%11",
+                 "Verdict: %1 | Run: %2 | Cleanup: %3 | Fixed Pass Rate: %4 | Coverage: %5 | Unique Defects: %6 (P0:%7 P1:%8 P2:%9 P3:%10)%11")
                 .arg(I18n::instance().verdictName(sum.verdict),
                      toString(m_lastOutcome.result.runStatus),
                      toString(m_lastOutcome.result.cleanupStatus),
@@ -511,7 +621,8 @@ void MainWindow::updateSummaryBanner() {
                 .arg(sum.defectsBySeverity.value(Severity::P0, 0))
                 .arg(sum.defectsBySeverity.value(Severity::P1, 0))
                 .arg(sum.defectsBySeverity.value(Severity::P2, 0))
-                .arg(sum.defectsBySeverity.value(Severity::P3, 0)));
+                .arg(sum.defectsBySeverity.value(Severity::P3, 0))
+                .arg(publishTag));
     } else if (!m_previewPlan.cases.isEmpty()) {
         m_summaryLabel->setText(
             trBi("已冻结固定计划预览 · 分类: %1 | 生命周期: %2 | 共 %3 项适用用例（筛选视图不改变统计分母）",
@@ -527,13 +638,16 @@ void MainWindow::updateSummaryBanner() {
 
 void MainWindow::setRunningState(bool running) {
     m_running = running;
-    m_btnStart->setEnabled(!running && validateStartPreconditions());
     m_btnAnalyze->setEnabled(!running);
     m_btnBrowse->setEnabled(!running);
     m_btnCancel->setEnabled(running);
+    updateStartButtonState();
 }
 
 void MainWindow::onStartTestClicked() {
+    if (m_running || m_runWatcher.isRunning() || m_closing) {
+        return;
+    }
     QString reason;
     if (!validateStartPreconditions(&reason)) {
         QMessageBox::warning(this, trBi("无法启动测试", "Cannot Start Test"), reason);
@@ -545,6 +659,9 @@ void MainWindow::onStartTestClicked() {
     opts.entryId = m_comboEntry->currentData().toString();
     opts.explicitProfileId = m_comboProfile->currentData().toString();
     opts.profilesDir = m_profilesDir;
+    if (!m_reportBaseDirOverride.isEmpty()) {
+        opts.reportBaseDir = m_reportBaseDirOverride;
+    }
     opts.intensity = static_cast<Intensity>(m_comboIntensity->currentData().toInt());
     opts.aiEnabled = m_chkAiEnabled->isChecked();
     opts.loginStrategy = m_comboLogin->currentData().toString();
@@ -552,38 +669,45 @@ void MainWindow::onStartTestClicked() {
     m_cancelFlag.store(false);
     opts.cancelFlag = &m_cancelFlag;
 
+    const quint64 runGen = ++m_activeRunGen;
+    m_watcherRunGen = runGen;
+
     const QString dispBackend = m_comboDisplay->currentData().toString();
+    const TestRunner::DisplayFactory customFactory = m_testDisplayFactory;
     m_hudWidget->clearAll();
     m_reportView->clear();
     m_hasOutcome = false;
     setRunningState(true);
 
-    // Thread-safe queued UI updates from background TestRunner
-    opts.callbacks.onStage = [this](const QString &stage, const QString &detail) {
-        QMetaObject::invokeMethod(this, [this, stage, detail]() {
+    // Thread-safe queued UI updates from background TestRunner, filtered by runGen
+    opts.callbacks.onStage = [this, runGen](const QString &stage, const QString &detail) {
+        QMetaObject::invokeMethod(this, [this, runGen, stage, detail]() {
+            if (m_closing || runGen != m_activeRunGen) return;
             m_hudWidget->appendLog(stage, detail);
             statusBar()->showMessage(QStringLiteral("[%1] %2").arg(stage, detail));
         }, Qt::QueuedConnection);
     };
-    opts.callbacks.onCaseUpdated = [this](const CaseResult &cr) {
-        QMetaObject::invokeMethod(this, [this, cr]() {
-            m_treeModel->upsertCaseResult(cr);
-            m_treeView->expandAll();
+    opts.callbacks.onCaseUpdated = [this, runGen](const CaseResult &cr) {
+        QMetaObject::invokeMethod(this, [this, runGen, cr]() {
+            (void)applyCaseUpdateForGeneration(runGen, cr);
         }, Qt::QueuedConnection);
     };
-    opts.callbacks.onFrame = [this](const QImage &frame, const HudEvent &hud) {
-        QMetaObject::invokeMethod(this, [this, frame, hud]() {
+    opts.callbacks.onFrame = [this, runGen](const QImage &frame, const HudEvent &hud) {
+        QMetaObject::invokeMethod(this, [this, runGen, frame, hud]() {
+            if (m_closing || runGen != m_activeRunGen) return;
             m_hudWidget->updateFrame(frame, hud);
         }, Qt::QueuedConnection);
     };
 
-    m_runWatcher.setFuture(QtConcurrent::run([opts, dispBackend]() -> RunOutcome {
-        TestRunner runner([dispBackend](const QString &workDir) -> IDisplayDriver * {
-            if (dispBackend == QLatin1String("xephyr")) {
-                return new XephyrDisplayDriver(workDir);
-            }
-            return new XvfbDisplayDriver(workDir);
-        });
+    m_runWatcher.setFuture(QtConcurrent::run([opts, dispBackend, customFactory]() -> RunOutcome {
+        TestRunner runner(customFactory
+            ? customFactory
+            : TestRunner::DisplayFactory([dispBackend](const QString &workDir) -> IDisplayDriver * {
+                  if (dispBackend == QLatin1String("xephyr")) {
+                      return new XephyrDisplayDriver(workDir);
+                  }
+                  return new XvfbDisplayDriver(workDir);
+              }));
         return runner.run(opts);
     }));
 }
@@ -595,21 +719,60 @@ void MainWindow::onCancelTestClicked() {
 }
 
 void MainWindow::onRunFinished() {
-    m_lastOutcome = m_runWatcher.result();
+    if (m_closing || m_watcherRunGen != m_activeRunGen) {
+        setRunningState(false);
+        return;
+    }
+    applyRunOutcome(m_runWatcher.result());
+}
+
+void MainWindow::applyRunOutcome(const RunOutcome &outcome) {
+    m_lastOutcome = outcome;
     m_hasOutcome = true;
     setRunningState(false);
 
+    if (!m_lastOutcome.result.plan.cases.isEmpty()) {
+        m_treeModel->loadPlan(m_lastOutcome.result.plan);
+    }
     m_treeModel->applyResults(m_lastOutcome.result.cases);
     m_treeView->expandAll();
     m_hudWidget->updateTelemetry(m_lastOutcome.result.telemetry);
-    m_reportView->setPlainText(ReportWriter::renderMarkdown(m_lastOutcome.result));
     m_btnExportMd->setEnabled(true);
     updateSummaryBanner();
 
-    statusBar()->showMessage(
-        trBi("测试结束：%1 · 报告已留存至 %2", "Test finished: %1 · Report saved to %2")
-            .arg(I18n::instance().verdictName(m_lastOutcome.result.summary.verdict), m_lastOutcome.reportDir),
-        10000);
+    const QString md = ReportWriter::renderMarkdown(m_lastOutcome.result);
+    if (m_lastOutcome.published) {
+        m_reportView->setPlainText(md);
+        m_lastStatusMessage =
+            trBi("测试结束：%1 · 报告已留存至 %2", "Test finished: %1 · Report saved to %2")
+                .arg(I18n::instance().verdictName(m_lastOutcome.result.summary.verdict), m_lastOutcome.reportDir);
+        statusBar()->showMessage(m_lastStatusMessage, 10000);
+    } else {
+        const QString errText = m_lastOutcome.publishError.isEmpty()
+            ? trBi("未知写入错误", "Unknown write error")
+            : m_lastOutcome.publishError;
+        const bool dirExists = !m_lastOutcome.reportDir.isEmpty() && QFileInfo(m_lastOutcome.reportDir).isDir();
+        const QString usablePathHint = dirExists
+            ? trBi("实际目录状态：目录存在但未完成发布（不可作归档读取）：%1；可点击“导出 Markdown 报告”将内存结果另存到其他可写位置。",
+                   "Actual path status: directory exists but publish did not complete (not a valid archive): %1; use Export Markdown Report to save the in-memory report to another writable path.")
+                  .arg(m_lastOutcome.reportDir)
+            : trBi("实际目录状态：未生成可用报告目录（原目标：%1）；可点击“导出 Markdown 报告”将内存结果另存到其他可写位置。",
+                   "Actual path status: no usable report directory created (target: %1); use Export Markdown Report to save the in-memory report to another writable path.")
+                  .arg(m_lastOutcome.reportDir);
+
+        const QString banner =
+            trBi("> [警告] 报告发布失败（%1）\n> 失败原因：%2\n> %3\n\n",
+                 "> [WARNING] Report publish failed (%1)\n> Reason: %2\n> %3\n\n")
+                .arg(I18n::instance().verdictName(m_lastOutcome.result.summary.verdict), errText, usablePathHint);
+        m_reportView->setPlainText(banner + md);
+
+        m_lastStatusMessage =
+            trBi("报告发布失败（结论：%1）· 原因：%2 · %3",
+                 "Report publish failed (Verdict: %1) · Reason: %2 · %3")
+                .arg(I18n::instance().verdictName(m_lastOutcome.result.summary.verdict), errText, usablePathHint);
+        m_hudWidget->appendLog(QStringLiteral("publish_error"), m_lastStatusMessage);
+        statusBar()->showMessage(m_lastStatusMessage, 15000);
+    }
 }
 
 void MainWindow::onExportMarkdownClicked() {
