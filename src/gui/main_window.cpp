@@ -1,0 +1,639 @@
+#include "main_window.h"
+
+#include "analyzer/package_analyzer.h"
+#include "arch/arch_probe.h"
+#include "display/xephyr_display_driver.h"
+#include "display/xvfb_display_driver.h"
+#include "i18n/i18n.h"
+#include "plan/plan_compiler.h"
+#include "report/report_writer.h"
+
+#include <QApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QGridLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QJsonDocument>
+#include <QMessageBox>
+#include <QStatusBar>
+#include <QVBoxLayout>
+#include <QtConcurrent/QtConcurrent>
+
+namespace wv {
+
+MainWindow::MainWindow(const QString &profilesDir, QWidget *parent)
+    : QMainWindow(parent)
+    , m_profilesDir(profilesDir) {
+    if (m_profilesDir.isEmpty()) {
+        const QStringList candidates = {
+            QCoreApplication::applicationDirPath() + QStringLiteral("/../share/wineverity/profiles"),
+            QDir::currentPath() + QStringLiteral("/profiles"),
+            QStringLiteral(WV_GUI_DEFAULT_PROFILES_DIR),
+        };
+        for (const QString &c : candidates) {
+            if (QFileInfo(c + QStringLiteral("/baseline_l0.json")).isFile()) {
+                m_profilesDir = c;
+                break;
+            }
+        }
+    }
+
+    setupUi();
+    connect(&I18n::instance(), &I18n::languageChanged, this, &MainWindow::retranslateUi);
+    connect(&m_runWatcher, &QFutureWatcher<RunOutcome>::finished, this, &MainWindow::onRunFinished);
+    retranslateUi();
+}
+
+MainWindow::~MainWindow() {
+    m_cancelFlag.store(true);
+    if (m_runWatcher.isRunning()) {
+        m_runWatcher.waitForFinished();
+    }
+}
+
+void MainWindow::setupUi() {
+    resize(1240, 820);
+    auto *central = new QWidget(this);
+    auto *root = new QVBoxLayout(central);
+    root->setContentsMargins(10, 8, 10, 8);
+    root->setSpacing(8);
+
+    // 1. Top title + language switcher bar
+    auto *topBar = new QHBoxLayout();
+    m_lblHeaderTitle = new QLabel(central);
+    m_lblHeaderTitle->setStyleSheet(QStringLiteral("font-size: 16px; font-weight: 700; color: #0f172a;"));
+    topBar->addWidget(m_lblHeaderTitle);
+    topBar->addStretch(1);
+
+    m_btnHostEnv = new QPushButton(central);
+    m_lblLanguage = new QLabel(central);
+    m_comboLang = new QComboBox(central);
+    m_comboLang->addItem(QStringLiteral("简体中文"), QStringLiteral("zh_CN"));
+    m_comboLang->addItem(QStringLiteral("English"), QStringLiteral("en_US"));
+    m_comboLang->setCurrentIndex(I18n::instance().isChinese() ? 0 : 1);
+
+    topBar->addWidget(m_btnHostEnv);
+    topBar->addSpacing(10);
+    topBar->addWidget(m_lblLanguage);
+    topBar->addWidget(m_comboLang);
+    root->addLayout(topBar);
+
+    // 2. Task configuration panel
+    auto *cfgBox = new QGroupBox(central);
+    auto *cfgGrid = new QGridLayout(cfgBox);
+    cfgGrid->setHorizontalSpacing(8);
+    cfgGrid->setVerticalSpacing(6);
+
+    m_lblInput = new QLabel(cfgBox);
+    m_editInput = new QLineEdit(cfgBox);
+    m_btnBrowse = new QPushButton(cfgBox);
+    m_btnAnalyze = new QPushButton(cfgBox);
+
+    cfgGrid->addWidget(m_lblInput, 0, 0);
+    cfgGrid->addWidget(m_editInput, 0, 1, 1, 4);
+    cfgGrid->addWidget(m_btnBrowse, 0, 5);
+    cfgGrid->addWidget(m_btnAnalyze, 0, 6);
+
+    m_lblEntry = new QLabel(cfgBox);
+    m_comboEntry = new QComboBox(cfgBox);
+    m_lblProfile = new QLabel(cfgBox);
+    m_comboProfile = new QComboBox(cfgBox);
+    m_lblLogin = new QLabel(cfgBox);
+    m_comboLogin = new QComboBox(cfgBox);
+
+    cfgGrid->addWidget(m_lblEntry, 1, 0);
+    cfgGrid->addWidget(m_comboEntry, 1, 1, 1, 2);
+    cfgGrid->addWidget(m_lblProfile, 1, 3);
+    cfgGrid->addWidget(m_comboProfile, 1, 4);
+    cfgGrid->addWidget(m_lblLogin, 1, 5);
+    cfgGrid->addWidget(m_comboLogin, 1, 6);
+
+    m_lblDisplay = new QLabel(cfgBox);
+    m_comboDisplay = new QComboBox(cfgBox);
+    m_lblIntensity = new QLabel(cfgBox);
+    m_comboIntensity = new QComboBox(cfgBox);
+    m_chkAiEnabled = new QCheckBox(cfgBox);
+    m_chkAutoDeleteSandbox = new QCheckBox(cfgBox);
+    m_chkAutoDeleteSandbox->setChecked(true); // Default delete temp sandbox per spec
+
+    cfgGrid->addWidget(m_lblDisplay, 2, 0);
+    cfgGrid->addWidget(m_comboDisplay, 2, 1);
+    cfgGrid->addWidget(m_lblIntensity, 2, 2);
+    cfgGrid->addWidget(m_comboIntensity, 2, 3);
+    cfgGrid->addWidget(m_chkAiEnabled, 2, 4);
+    cfgGrid->addWidget(m_chkAutoDeleteSandbox, 2, 5, 1, 2);
+
+    auto *actionRow = new QHBoxLayout();
+    m_btnStart = new QPushButton(cfgBox);
+    m_btnStart->setStyleSheet(QStringLiteral("QPushButton { background: #2563eb; color: white; font-weight: 600; padding: 6px 16px; border-radius: 4px; } QPushButton:disabled { background: #94a3b8; }"));
+    m_btnCancel = new QPushButton(cfgBox);
+    m_btnCancel->setEnabled(false);
+    m_btnExportMd = new QPushButton(cfgBox);
+    m_btnExportMd->setEnabled(false);
+    m_lblConstraintHint = new QLabel(cfgBox);
+    m_lblConstraintHint->setStyleSheet(QStringLiteral("color: #b45309; font-weight: 600;"));
+
+    actionRow->addWidget(m_btnStart);
+    actionRow->addWidget(m_btnCancel);
+    actionRow->addWidget(m_btnExportMd);
+    actionRow->addSpacing(12);
+    actionRow->addWidget(m_lblConstraintHint, 1);
+    cfgGrid->addLayout(actionRow, 3, 0, 1, 7);
+
+    root->addWidget(cfgBox);
+
+    // 3. Immutable summary banner (reflects full plan denominators regardless of view filters)
+    m_summaryLabel = new QLabel(central);
+    m_summaryLabel->setStyleSheet(
+        QStringLiteral("QLabel { background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 4px; padding: 6px 10px; font-weight: 600; color: #1e3a8a; }"));
+    root->addWidget(m_summaryLabel);
+
+    // 4. Main workspace tabs
+    m_tabs = new QTabWidget(central);
+
+    // Tab 1: Test Cases Tree Table + Filter Toolbar
+    auto *casesTab = new QWidget(m_tabs);
+    auto *casesLayout = new QVBoxLayout(casesTab);
+    casesLayout->setContentsMargins(6, 6, 6, 6);
+
+    auto *filterRow = new QHBoxLayout();
+    m_lblFilterSev = new QLabel(casesTab);
+    m_comboFilterSev = new QComboBox(casesTab);
+    m_lblFilterCat = new QLabel(casesTab);
+    m_comboFilterCat = new QComboBox(casesTab);
+    m_lblFilterStatus = new QLabel(casesTab);
+    m_comboFilterStatus = new QComboBox(casesTab);
+    m_chkRequiredOnly = new QCheckBox(casesTab);
+    m_editSearch = new QLineEdit(casesTab);
+
+    filterRow->addWidget(m_lblFilterSev);
+    filterRow->addWidget(m_comboFilterSev);
+    filterRow->addWidget(m_lblFilterCat);
+    filterRow->addWidget(m_comboFilterCat);
+    filterRow->addWidget(m_lblFilterStatus);
+    filterRow->addWidget(m_comboFilterStatus);
+    filterRow->addWidget(m_chkRequiredOnly);
+    filterRow->addWidget(m_editSearch, 1);
+    casesLayout->addLayout(filterRow);
+
+    m_treeModel = new CaseTreeModel(this);
+    m_filterProxy = new CaseFilterProxyModel(this);
+    m_filterProxy->setSourceModel(m_treeModel);
+
+    m_treeView = new QTreeView(casesTab);
+    m_treeView->setModel(m_filterProxy);
+    m_treeView->setAlternatingRowColors(true);
+    m_treeView->setUniformRowHeights(true);
+    m_treeView->setSortingEnabled(false);
+    m_treeView->header()->setSectionResizeMode(CaseTreeModel::ColId, QHeaderView::ResizeToContents);
+    m_treeView->header()->setSectionResizeMode(CaseTreeModel::ColName, QHeaderView::Stretch);
+    m_treeView->header()->setSectionResizeMode(CaseTreeModel::ColSeverity, QHeaderView::ResizeToContents);
+    m_treeView->header()->setSectionResizeMode(CaseTreeModel::ColStatus, QHeaderView::ResizeToContents);
+    casesLayout->addWidget(m_treeView, 1);
+
+    // Tab 2: Live HUD Monitor
+    m_hudWidget = new HudPreviewWidget(m_tabs);
+
+    // Tab 3: Standard Markdown Report
+    m_reportView = new QPlainTextEdit(m_tabs);
+    m_reportView->setReadOnly(true);
+
+    // Tab 4: Cross-Environment Parity Compare
+    m_parityWidget = new ParityCompareWidget(m_tabs);
+
+    m_tabs->addTab(casesTab, QString());
+    m_tabs->addTab(m_hudWidget, QString());
+    m_tabs->addTab(m_reportView, QString());
+    m_tabs->addTab(m_parityWidget, QString());
+    root->addWidget(m_tabs, 1);
+
+    setCentralWidget(central);
+
+    // Wire signals
+    connect(m_comboLang, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onLanguageComboChanged);
+    connect(m_btnHostEnv, &QPushButton::clicked, this, &MainWindow::onShowHostEnvClicked);
+    connect(m_btnBrowse, &QPushButton::clicked, this, &MainWindow::onBrowseInput);
+    connect(m_btnAnalyze, &QPushButton::clicked, this, &MainWindow::onAnalyzeClicked);
+    connect(m_comboEntry, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onEntryChanged);
+    connect(m_comboProfile, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { rebuildPlanPreview(); });
+    connect(m_comboIntensity, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { onIntensityOrAiChanged(); });
+    connect(m_chkAiEnabled, &QCheckBox::toggled, this, [this](bool) { onIntensityOrAiChanged(); });
+    connect(m_btnStart, &QPushButton::clicked, this, &MainWindow::onStartTestClicked);
+    connect(m_btnCancel, &QPushButton::clicked, this, &MainWindow::onCancelTestClicked);
+    connect(m_btnExportMd, &QPushButton::clicked, this, &MainWindow::onExportMarkdownClicked);
+
+    connect(m_comboFilterSev, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { onFiltersChanged(); });
+    connect(m_comboFilterCat, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { onFiltersChanged(); });
+    connect(m_comboFilterStatus, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { onFiltersChanged(); });
+    connect(m_chkRequiredOnly, &QCheckBox::toggled, this, [this](bool) { onFiltersChanged(); });
+    connect(m_editSearch, &QLineEdit::textChanged, this, [this](const QString &) { onFiltersChanged(); });
+}
+
+void MainWindow::retranslateUi() {
+    setWindowTitle(trBi("WineVerity — Wine 应用自动化验证工作台", "WineVerity — Wine Application Verification Workbench"));
+    m_lblHeaderTitle->setText(trBi("WineVerity 自动化验证与跨环境对比工作台", "WineVerity Automated Verification & Parity Workbench"));
+    m_btnHostEnv->setText(trBi("环境指纹", "Host Fingerprint"));
+    m_lblLanguage->setText(trBi("语言:", "Language:"));
+
+    m_lblInput->setText(trBi("安装包 / 入口:", "Package / Entry:"));
+    m_editInput->setPlaceholderText(trBi("选择 .deb、.desktop、.sh 或 .exe 文件...", "Select a .deb, .desktop, .sh, or .exe file..."));
+    m_btnBrowse->setText(trBi("浏览...", "Browse..."));
+    m_btnAnalyze->setText(trBi("静态分析", "Analyze"));
+
+    m_lblEntry->setText(trBi("启动入口:", "Entry:"));
+    m_lblProfile->setText(trBi("测试框架:", "Profile:"));
+    m_lblLogin->setText(trBi("登录策略:", "Login Policy:"));
+    m_lblDisplay->setText(trBi("显示模式:", "Display:"));
+    m_lblIntensity->setText(trBi("测试强度:", "Intensity:"));
+    m_chkAiEnabled->setText(trBi("启用 AI 模式 (M2+)", "Enable AI Mode (M2+)"));
+    m_chkAutoDeleteSandbox->setText(trBi("测试后删除临时沙箱（默认）", "Delete temp sandbox after run (default)"));
+
+    m_btnStart->setText(trBi("开始测试", "Start Test"));
+    m_btnCancel->setText(trBi("取消测试", "Cancel"));
+    m_btnExportMd->setText(trBi("导出 Markdown 报告", "Export Markdown"));
+
+    // Preserve current combobox data values across retranslation
+    auto repopulateCombo = [](QComboBox *cb, const QList<QPair<QString, QVariant>> &items) {
+        const QVariant prev = cb->currentData();
+        const QSignalBlocker blocker(cb);
+        cb->clear();
+        int restoreIdx = 0;
+        for (int i = 0; i < items.size(); ++i) {
+            cb->addItem(items[i].first, items[i].second);
+            if (prev.isValid() && items[i].second == prev) restoreIdx = i;
+        }
+        cb->setCurrentIndex(restoreIdx);
+    };
+
+    repopulateCombo(m_comboProfile, {
+        {trBi("自动匹配", "Auto Classify"), QString()},
+        {trBi("办公文档类 (PROFILE_OFFICE)", "Office Suite (PROFILE_OFFICE)"), QStringLiteral("PROFILE_OFFICE")},
+        {trBi("网络浏览器类 (PROFILE_BROWSER_NET)", "Browser / Network (PROFILE_BROWSER_NET)"), QStringLiteral("PROFILE_BROWSER_NET")},
+        {trBi("后台服务与托盘 (PROFILE_SERVICE_DAEMON)", "Service / Tray (PROFILE_SERVICE_DAEMON)"), QStringLiteral("PROFILE_SERVICE_DAEMON")},
+        {trBi("单机工具类 (PROFILE_UTILITY_TOOL)", "Utility Tool (PROFILE_UTILITY_TOOL)"), QStringLiteral("PROFILE_UTILITY_TOOL")},
+        {trBi("IM 协同登录类 (PROFILE_IM_COLLAB)", "IM / Collaboration (PROFILE_IM_COLLAB)"), QStringLiteral("PROFILE_IM_COLLAB")},
+        {trBi("多媒体与图形 (PROFILE_MEDIA_GRAPHICS)", "Media / Graphics (PROFILE_MEDIA_GRAPHICS)"), QStringLiteral("PROFILE_MEDIA_GRAPHICS")},
+    });
+
+    repopulateCombo(m_comboLogin, {
+        {trBi("跳过登录（默认）", "Skip Login (Default)"), QStringLiteral("skip")},
+        {trBi("人工接管登录 (M2)", "Manual Takeover (M2)"), QStringLiteral("manual_takeover")},
+    });
+
+    repopulateCombo(m_comboDisplay, {
+        {trBi("后台隐藏 (Xvfb)", "Headless Background (Xvfb)"), QStringLiteral("xvfb")},
+        {trBi("前台可视化 (Xephyr + HUD)", "Foreground Visual (Xephyr + HUD)"), QStringLiteral("xephyr")},
+    });
+
+    repopulateCombo(m_comboIntensity, {
+        {trBi("低强度 (LOW · 固定框架)", "LOW (Fixed Profiles)"), static_cast<int>(Intensity::Low)},
+        {trBi("高强度 (HIGH · 必选 AI)", "HIGH (Requires AI)"), static_cast<int>(Intensity::High)},
+    });
+
+    m_lblFilterSev->setText(trBi("严重程度:", "Severity:"));
+    repopulateCombo(m_comboFilterSev, {
+        {trBi("全部等级", "All Severities"), -1},
+        {I18n::instance().severityName(Severity::P0), static_cast<int>(Severity::P0)},
+        {I18n::instance().severityName(Severity::P1), static_cast<int>(Severity::P1)},
+        {I18n::instance().severityName(Severity::P2), static_cast<int>(Severity::P2)},
+        {I18n::instance().severityName(Severity::P3), static_cast<int>(Severity::P3)},
+    });
+
+    m_lblFilterCat->setText(trBi("功能分类:", "Category:"));
+    repopulateCombo(m_comboFilterCat, {
+        {trBi("全部分类", "All Categories"), -1},
+        {I18n::instance().categoryName(CategoryId::Lifecycle), static_cast<int>(CategoryId::Lifecycle)},
+        {I18n::instance().categoryName(CategoryId::Interaction), static_cast<int>(CategoryId::Interaction)},
+        {I18n::instance().categoryName(CategoryId::Network), static_cast<int>(CategoryId::Network)},
+        {I18n::instance().categoryName(CategoryId::Render), static_cast<int>(CategoryId::Render)},
+        {I18n::instance().categoryName(CategoryId::Service), static_cast<int>(CategoryId::Service)},
+        {I18n::instance().categoryName(CategoryId::Stress), static_cast<int>(CategoryId::Stress)},
+    });
+
+    m_lblFilterStatus->setText(trBi("状态:", "Status:"));
+    repopulateCombo(m_comboFilterStatus, {
+        {trBi("全部状态", "All Statuses"), -1},
+        {trBi("待执行", "Pending"), -2},
+        {I18n::instance().statusName(CaseStatus::Pass), static_cast<int>(CaseStatus::Pass)},
+        {I18n::instance().statusName(CaseStatus::Fail), static_cast<int>(CaseStatus::Fail)},
+        {I18n::instance().statusName(CaseStatus::Blocked), static_cast<int>(CaseStatus::Blocked)},
+        {I18n::instance().statusName(CaseStatus::Skip), static_cast<int>(CaseStatus::Skip)},
+        {I18n::instance().statusName(CaseStatus::NotApplicable), static_cast<int>(CaseStatus::NotApplicable)},
+    });
+
+    m_chkRequiredOnly->setText(trBi("仅看必测", "Required Only"));
+    m_editSearch->setPlaceholderText(trBi("搜索用例 ID / 名称 / 原因码...", "Filter by Case ID / name / reason..."));
+
+    m_tabs->setTabText(0, trBi("测试用例与分级树表", "Test Cases & Severity Tree"));
+    m_tabs->setTabText(1, trBi("实时可视监控 (HUD)", "Live Visual Monitor (HUD)"));
+    m_tabs->setTabText(2, trBi("Markdown 报告预览", "Markdown Report"));
+    m_tabs->setTabText(3, trBi("跨环境对比 (Parity Diff)", "Cross-Env Parity Diff"));
+
+    onIntensityOrAiChanged();
+    updateSummaryBanner();
+}
+
+void MainWindow::onLanguageComboChanged(int index) {
+    const QString code = m_comboLang->itemData(index).toString();
+    I18n::instance().setLanguageByCode(code);
+}
+
+void MainWindow::onBrowseInput() {
+    const QString path = QFileDialog::getOpenFileName(
+        this,
+        trBi("选择被测安装包或入口", "Select Package or Entry"),
+        QString(),
+        trBi("支持的文件 (*.deb *.desktop *.sh *.exe);;所有文件 (*)", "Supported Files (*.deb *.desktop *.sh *.exe);;All Files (*)"));
+    if (!path.isEmpty()) {
+        m_editInput->setText(path);
+        QString err;
+        if (!analyzeInputPath(path, &err)) {
+            QMessageBox::warning(this, trBi("静态分析失败", "Static Analysis Failed"), err);
+        }
+    }
+}
+
+void MainWindow::onAnalyzeClicked() {
+    QString err;
+    if (!analyzeInputPath(m_editInput->text().trimmed(), &err)) {
+        QMessageBox::warning(this, trBi("静态分析失败", "Static Analysis Failed"), err);
+    }
+}
+
+bool MainWindow::analyzeInputPath(const QString &path, QString *errorOut) {
+    if (errorOut) errorOut->clear();
+    if (path.isEmpty()) {
+        if (errorOut) *errorOut = trBi("请先指定被测 .deb 或程序入口路径。", "Please specify a .deb or entry path first.");
+        return false;
+    }
+    m_editInput->setText(path);
+
+    AppManifest manifest;
+    QString err;
+    if (!PackageAnalyzer::analyze(path, &manifest, &err)) {
+        if (errorOut) *errorOut = err;
+        return false;
+    }
+
+    m_manifest = manifest;
+    m_hasOutcome = false;
+    m_btnExportMd->setEnabled(false);
+
+    {
+        const QSignalBlocker blocker(m_comboEntry);
+        m_comboEntry->clear();
+        for (const auto &e : m_manifest.entries) {
+            const QString tag = e.valid
+                ? QStringLiteral("%1 [%2 · %3]").arg(e.displayName, e.entryId, e.layoutType)
+                : QStringLiteral("[INVALID] %1 (%2)").arg(e.entryId, e.reasonCode);
+            m_comboEntry->addItem(tag, e.entryId);
+        }
+    }
+
+    rebuildPlanPreview();
+    statusBar()->showMessage(
+        trBi("已完成静态分析：发现 %1 个候选入口", "Static analysis complete: found %1 candidate entry(s)")
+            .arg(m_manifest.entries.size()),
+        5000);
+    return true;
+}
+
+void MainWindow::onEntryChanged(int) {
+    rebuildPlanPreview();
+}
+
+void MainWindow::setSelectedIntensity(Intensity intensity) {
+    for (int i = 0; i < m_comboIntensity->count(); ++i) {
+        if (m_comboIntensity->itemData(i).toInt() == static_cast<int>(intensity)) {
+            m_comboIntensity->setCurrentIndex(i);
+            break;
+        }
+    }
+}
+
+void MainWindow::setAiModeEnabled(bool enabled) {
+    m_chkAiEnabled->setChecked(enabled);
+}
+
+bool MainWindow::validateStartPreconditions(QString *reasonOut) const {
+    if (reasonOut) reasonOut->clear();
+    const auto intensity = static_cast<Intensity>(m_comboIntensity->currentData().toInt());
+    if (intensity == Intensity::High && !m_chkAiEnabled->isChecked()) {
+        if (reasonOut) {
+            *reasonOut = trBi("高强度模式（HIGH）必须开启 AI 模式；关闭 AI 时请切换为低强度（LOW）。",
+                              "HIGH intensity requires AI Mode enabled; switch to LOW intensity for offline execution.");
+        }
+        return false;
+    }
+    if (m_editInput->text().trimmed().isEmpty()) {
+        if (reasonOut) {
+            *reasonOut = trBi("请先导入并分析被测程序。", "Please import and analyze a target application first.");
+        }
+        return false;
+    }
+    return true;
+}
+
+void MainWindow::onIntensityOrAiChanged() {
+    QString reason;
+    const bool ok = validateStartPreconditions(&reason);
+    const auto intensity = static_cast<Intensity>(m_comboIntensity->currentData().toInt());
+    if (intensity == Intensity::High && !m_chkAiEnabled->isChecked()) {
+        m_lblConstraintHint->setText(reason);
+    } else {
+        m_lblConstraintHint->clear();
+    }
+    m_btnStart->setEnabled(!m_running && ok);
+    rebuildPlanPreview();
+}
+
+void MainWindow::rebuildPlanPreview() {
+    if (m_manifest.entries.isEmpty()) {
+        m_treeModel->clear();
+        updateSummaryBanner();
+        return;
+    }
+    const int idx = m_comboEntry->currentIndex();
+    if (idx < 0 || idx >= m_manifest.entries.size()) return;
+    const auto &entry = m_manifest.entries[idx];
+    if (!entry.valid) {
+        m_treeModel->clear();
+        m_lblConstraintHint->setText(QStringLiteral("%1: %2").arg(entry.reasonCode, entry.invalidReason));
+        updateSummaryBanner();
+        return;
+    }
+
+    const auto intensity = static_cast<Intensity>(m_comboIntensity->currentData().toInt());
+    const bool aiOn = m_chkAiEnabled->isChecked();
+    TestPlan plan;
+    QList<ValidationError> errs;
+    QString bCode, bMsg;
+    if (PlanCompiler::compile(entry, m_profilesDir, m_comboProfile->currentData().toString(),
+                              intensity, aiOn, m_comboLogin->currentData().toString(),
+                              &plan, &errs, &bCode, &bMsg)) {
+        m_previewPlan = plan;
+        m_treeModel->loadPlan(plan);
+        m_treeView->expandAll();
+    } else {
+        m_previewPlan = TestPlan{};
+        m_treeModel->clear();
+        if (!bMsg.isEmpty()) m_lblConstraintHint->setText(bMsg);
+    }
+    updateSummaryBanner();
+}
+
+void MainWindow::onFiltersChanged() {
+    m_filterProxy->setSeverityFilter(m_comboFilterSev->currentData().toInt());
+    m_filterProxy->setCategoryFilter(m_comboFilterCat->currentData().toInt());
+    m_filterProxy->setStatusFilter(m_comboFilterStatus->currentData().toInt());
+    m_filterProxy->setRequiredOnly(m_chkRequiredOnly->isChecked());
+    m_filterProxy->setSearchText(m_editSearch->text());
+    m_treeView->expandAll();
+    // Note: Intentionally do NOT alter m_summaryLabel denominators on view filter changes (v0.2 Section 4.5)
+}
+
+void MainWindow::updateSummaryBanner() {
+    if (m_hasOutcome) {
+        const auto &sum = m_lastOutcome.result.summary;
+        m_summaryLabel->setText(
+            trBi("结论: %1 | 运行: %2 | 清理: %3 | 固定计划通过率: %4 | 覆盖率: %5 | 去重缺陷: %6 (P0:%7 P1:%8 P2:%9 P3:%10)",
+                 "Verdict: %1 | Run: %2 | Cleanup: %3 | Fixed Pass Rate: %4 | Coverage: %5 | Unique Defects: %6 (P0:%7 P1:%8 P2:%9 P3:%10)")
+                .arg(I18n::instance().verdictName(sum.verdict),
+                     toString(m_lastOutcome.result.runStatus),
+                     toString(m_lastOutcome.result.cleanupStatus),
+                     sum.fixedExecPassRateText,
+                     sum.fixedCoverageRateText)
+                .arg(sum.totalUniqueDefects)
+                .arg(sum.defectsBySeverity.value(Severity::P0, 0))
+                .arg(sum.defectsBySeverity.value(Severity::P1, 0))
+                .arg(sum.defectsBySeverity.value(Severity::P2, 0))
+                .arg(sum.defectsBySeverity.value(Severity::P3, 0)));
+    } else if (!m_previewPlan.cases.isEmpty()) {
+        m_summaryLabel->setText(
+            trBi("已冻结固定计划预览 · 分类: %1 | 生命周期: %2 | 共 %3 项适用用例（筛选视图不改变统计分母）",
+                 "Frozen Plan Preview · Profile: %1 | Lifecycle: %2 | %3 total planned cases (view filters never alter denominators)")
+                .arg(m_previewPlan.appProfile, toString(m_previewPlan.lifecycle))
+                .arg(m_previewPlan.cases.size()));
+    } else {
+        m_summaryLabel->setText(
+            trBi("就绪：请导入 .deb 安装包或程序入口并点击“静态分析”生成分层测试计划。",
+                 "Ready: import a .deb package or application entry and click Analyze to generate the test plan."));
+    }
+}
+
+void MainWindow::setRunningState(bool running) {
+    m_running = running;
+    m_btnStart->setEnabled(!running && validateStartPreconditions());
+    m_btnAnalyze->setEnabled(!running);
+    m_btnBrowse->setEnabled(!running);
+    m_btnCancel->setEnabled(running);
+}
+
+void MainWindow::onStartTestClicked() {
+    QString reason;
+    if (!validateStartPreconditions(&reason)) {
+        QMessageBox::warning(this, trBi("无法启动测试", "Cannot Start Test"), reason);
+        return;
+    }
+
+    RunOptions opts;
+    opts.inputPath = m_editInput->text().trimmed();
+    opts.entryId = m_comboEntry->currentData().toString();
+    opts.explicitProfileId = m_comboProfile->currentData().toString();
+    opts.profilesDir = m_profilesDir;
+    opts.intensity = static_cast<Intensity>(m_comboIntensity->currentData().toInt());
+    opts.aiEnabled = m_chkAiEnabled->isChecked();
+    opts.loginStrategy = m_comboLogin->currentData().toString();
+    opts.retainSandbox = !m_chkAutoDeleteSandbox->isChecked();
+    m_cancelFlag.store(false);
+    opts.cancelFlag = &m_cancelFlag;
+
+    const QString dispBackend = m_comboDisplay->currentData().toString();
+    m_hudWidget->clearAll();
+    m_reportView->clear();
+    m_hasOutcome = false;
+    setRunningState(true);
+
+    // Thread-safe queued UI updates from background TestRunner
+    opts.callbacks.onStage = [this](const QString &stage, const QString &detail) {
+        QMetaObject::invokeMethod(this, [this, stage, detail]() {
+            m_hudWidget->appendLog(stage, detail);
+            statusBar()->showMessage(QStringLiteral("[%1] %2").arg(stage, detail));
+        }, Qt::QueuedConnection);
+    };
+    opts.callbacks.onCaseUpdated = [this](const CaseResult &cr) {
+        QMetaObject::invokeMethod(this, [this, cr]() {
+            m_treeModel->upsertCaseResult(cr);
+            m_treeView->expandAll();
+        }, Qt::QueuedConnection);
+    };
+    opts.callbacks.onFrame = [this](const QImage &frame, const HudEvent &hud) {
+        QMetaObject::invokeMethod(this, [this, frame, hud]() {
+            m_hudWidget->updateFrame(frame, hud);
+        }, Qt::QueuedConnection);
+    };
+
+    m_runWatcher.setFuture(QtConcurrent::run([opts, dispBackend]() -> RunOutcome {
+        TestRunner runner([dispBackend](const QString &workDir) -> IDisplayDriver * {
+            if (dispBackend == QLatin1String("xephyr")) {
+                return new XephyrDisplayDriver(workDir);
+            }
+            return new XvfbDisplayDriver(workDir);
+        });
+        return runner.run(opts);
+    }));
+}
+
+void MainWindow::onCancelTestClicked() {
+    m_cancelFlag.store(true);
+    m_btnCancel->setEnabled(false);
+    m_hudWidget->appendLog(QStringLiteral("cancel"), trBi("正在安全停止测试并回收资源...", "Cancelling test and cleaning up resources..."));
+}
+
+void MainWindow::onRunFinished() {
+    m_lastOutcome = m_runWatcher.result();
+    m_hasOutcome = true;
+    setRunningState(false);
+
+    m_treeModel->applyResults(m_lastOutcome.result.cases);
+    m_treeView->expandAll();
+    m_hudWidget->updateTelemetry(m_lastOutcome.result.telemetry);
+    m_reportView->setPlainText(ReportWriter::renderMarkdown(m_lastOutcome.result));
+    m_btnExportMd->setEnabled(true);
+    updateSummaryBanner();
+
+    statusBar()->showMessage(
+        trBi("测试结束：%1 · 报告已留存至 %2", "Test finished: %1 · Report saved to %2")
+            .arg(I18n::instance().verdictName(m_lastOutcome.result.summary.verdict), m_lastOutcome.reportDir),
+        10000);
+}
+
+void MainWindow::onExportMarkdownClicked() {
+    if (!m_hasOutcome) return;
+    const QString dest = QFileDialog::getSaveFileName(
+        this,
+        trBi("导出 Markdown 测试报告", "Export Markdown Test Report"),
+        m_lastOutcome.result.runId + QStringLiteral(".md"),
+        QStringLiteral("Markdown (*.md)"));
+    if (dest.isEmpty()) return;
+    QFile f(dest);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        QMessageBox::warning(this, trBi("导出失败", "Export Failed"),
+                             trBi("无法写入文件：%1", "Cannot write file: %1").arg(dest));
+        return;
+    }
+    f.write(ReportWriter::renderMarkdown(m_lastOutcome.result).toUtf8());
+    statusBar()->showMessage(trBi("已导出报告：%1", "Report exported: %1").arg(dest), 5000);
+}
+
+void MainWindow::onShowHostEnvClicked() {
+    const HostEnvironment env = ArchProbe::probeHost();
+    const QString json = QString::fromUtf8(QJsonDocument(env.toJson()).toJson(QJsonDocument::Indented));
+    QMessageBox::information(this, trBi("宿主机与跨架构环境指纹", "Host & Cross-Arch Environment Fingerprint"), json);
+}
+
+} // namespace wv

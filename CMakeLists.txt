@@ -9,10 +9,15 @@ set(CMAKE_AUTOMOC ON)
 include(GNUInstallDirs)
 include(CTest)
 
-option(WINEVERITY_BUILD_GUI "Build Qt5 Widgets desktop frontend (M1b+)" OFF)
+option(WINEVERITY_BUILD_GUI "Build Qt5 Widgets desktop workbench" ON)
 option(WINEVERITY_ENABLE_XCB "Enable XCB/XTest/EWMH display driver" ON)
 
 find_package(Qt5 5.11 REQUIRED COMPONENTS Core Gui Network)
+
+if(WINEVERITY_BUILD_GUI)
+    find_package(Qt5 5.11 REQUIRED COMPONENTS Widgets Concurrent)
+    find_package(Qt5 5.11 QUIET COMPONENTS LinguistTools)
+endif()
 
 if(WINEVERITY_ENABLE_XCB)
     find_package(PkgConfig REQUIRED)
@@ -23,7 +28,14 @@ add_subdirectory(src/core)
 add_subdirectory(src/drivers)
 add_subdirectory(src/cli)
 
+if(WINEVERITY_BUILD_GUI)
+    add_subdirectory(src/gui)
+endif()
+
 if(BUILD_TESTING)
     find_package(Qt5 5.11 REQUIRED COMPONENTS Test)
     add_subdirectory(tests/unit)
+    if(WINEVERITY_BUILD_GUI)
+        add_subdirectory(tests/gui)
+    endif()
 endif()

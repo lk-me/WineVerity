@@ -100,3 +100,16 @@
   - `src/core/analyzer/package_analyzer.cpp`：补齐 Deepin/Spark `info.json` 与 `run.sh` (`BOTTLENAME`/`EXEC_PATH`/`files.7z`) 静态解析。
   - `tests/unit/test_parity_and_compare.cpp`：覆盖 B02（模拟视觉驱动能力边界与缺测指标保 `null`）、B03（对齐分歧与替换数据不可比）、B05（图表图例偏移与三联差异图）及 Deepin/Spark 实包解析。
 - **验证结果**：`ctest` 4/4 后端单元测试零警告全绿通过（总耗时 1.37s）。
+
+### M1b-2：Qt5 Widgets 桌面工作台、中英文热切换国际化与前端 GUI 单元测试
+- **实现文件**：
+  - `src/gui/i18n/i18n.{h,cpp}` & `translations/wineverity_{zh_CN,en_US}.ts`：中英文国际化框架（自动探测系统 `QLocale`，支持右上角一键实时热切换 简体中文 / English 无需重启，可选联动 `QTranslator`/`.qm` 且无外部 `.qm` 时零依赖完整可用）。
+  - `src/gui/models/case_tree_model.{h,cpp}`：`CaseTreeModel`（六大功能分类分组、组内按 `P0 → P3` 排序、彩色严重程度与状态渲染）与 `CaseFilterProxyModel`（严重程度 / 分类 / 状态 / 仅看必测 / 搜索词联合筛选，严格保证视图筛选绝不改写顶部统计分母）。
+  - `src/gui/widgets/hud_preview_widget.{h,cpp}`：实时可视化监控画布 + 透明 HUD 叠加层 + 实时事件流与 L0 遥测汇总栏。
+  - `src/gui/widgets/parity_compare_widget.{h,cpp}`：双运行记录对比视图（一键执行 `ParityComparator`、展示功能/视觉可比性与首个分歧、点击用例预览三联视觉差异热力图）。
+  - `src/gui/main_window.{h,cpp}` & `src/gui/main.cpp` & `src/gui/CMakeLists.txt`：完整四标签桌面工作台，支持异步后台执行、安全取消、HIGH 强度必选 AI 联动校验、默认删除临时沙箱选项及一键导出标准 Markdown 报告。
+  - `tests/gui/test_gui_workbench.cpp`：QtTest 前端 GUI 单元测试，覆盖中英文热切换、`.deb` 静态分析与树表筛选不改分母、HIGH 无 AI 强阻断校验、以及对比组件渲染。
+- **验证结果**：
+  - `cmake -DWINEVERITY_BUILD_GUI=ON` 全栈零警告编译通过；
+  - `ldd wineverity-cli` 确认 CLI 不链接 `Qt5Widgets`；
+  - `ctest` **5/5 前后端单元测试全部通过**（`test_analyzer`、`test_plan_and_report`、`test_telemetry_and_display`、`test_parity_and_compare`、`test_gui_workbench`，耗时 2.72s）。
