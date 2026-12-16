@@ -1,0 +1,361 @@
+#include "sandbox/l1_sandbox.h"
+
+#include "analyzer/desktop_parser.h"
+#include "monitor/telemetry_monitor.h"
+
+#include <QCryptographicHash>
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
+#include <QProcess>
+#include <QStandardPaths>
+
+namespace wv {
+
+namespace {
+
+QString hashDirectoryListing(const QString &dirPath) {
+    if (!QFileInfo(dirPath).isDir()) return {};
+    QStringList items;
+    const QDir base(dirPath);
+    QDirIterator it(dirPath, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString full = it.next();
+        const QFileInfo fi(full);
+        items.append(QStringLiteral("%1:%2:%3")
+                         .arg(base.relativeFilePath(full))
+                         .arg(fi.size())
+                         .arg(fi.lastModified().toMSecsSinceEpoch()));
+    }
+    items.sort();
+    QCryptographicHash h(QCryptographicHash::Sha256);
+    h.addData(items.join('\n').toUtf8());
+    return QString::fromLatin1(h.result().toHex());
+}
+
+QString extractDisplayNumber(const QString &displayName) {
+    QString d = displayName.trimmed();
+    if (d.startsWith(':')) d = d.mid(1);
+    const int dot = d.indexOf('.');
+    if (dot >= 0) d = d.left(dot);
+    return d;
+}
+
+} // namespace
+
+L1Sandbox::L1Sandbox(QString runId)
+    : m_runId(std::move(runId)) {
+    const QString root = QDir::tempPath() + QStringLiteral("/wv-sandbox-") + m_runId;
+    m_paths.sandboxRoot   = root;
+    m_paths.rootfsDir     = root + QStringLiteral("/rootfs");
+    m_paths.containersDir = root + QStringLiteral("/containers");
+    m_paths.homeDir       = root + QStringLiteral("/home");
+    m_paths.xdgDataDir    = root + QStringLiteral("/xdg_data");
+    m_paths.xdgConfigDir  = root + QStringLiteral("/xdg_config");
+    m_paths.xdgCacheDir   = root + QStringLiteral("/xdg_cache");
+    m_paths.xdgRuntimeDir = root + QStringLiteral("/xdg_runtime");
+    m_paths.taskFilesDir  = root + QStringLiteral("/task_files");
+    m_paths.logsDir       = root + QStringLiteral("/logs");
+    m_paths.wineLogPath   = m_paths.logsDir + QStringLiteral("/wine_stderr.log");
+}
+
+L1Sandbox::~L1Sandbox() {
+    if (m_prepared && !m_cleanedUp) {
+        QString ignored;
+        (void)cleanup(false, &ignored);
+    }
+}
+
+bool L1Sandbox::preflightIsolation(QString *reasonCodeOut, QString *errorOut) {
+    if (reasonCodeOut) reasonCodeOut->clear();
+    if (errorOut) errorOut->clear();
+
+    const QString bwrap = QStandardPaths::findExecutable(QStringLiteral("bwrap"));
+    if (bwrap.isEmpty()) {
+        if (reasonCodeOut) *reasonCodeOut = QStringLiteral("ISOLATION_UNAVAILABLE");
+        if (errorOut) *errorOut = QStringLiteral("bubblewrap (bwrap) not found in PATH; L1 isolation unavailable");
+        return false;
+    }
+
+    QProcess probe;
+    probe.start(bwrap, {
+        QStringLiteral("--ro-bind"), QStringLiteral("/"), QStringLiteral("/"),
+        QStringLiteral("--dev"), QStringLiteral("/dev"),
+        QStringLiteral("--proc"), QStringLiteral("/proc"),
+        QStringLiteral("--tmpfs"), QStringLiteral("/tmp"),
+        QStringLiteral("/bin/true")
+    });
+    if (!probe.waitForStarted(4000) || !probe.waitForFinished(4000) || probe.exitCode() != 0) {
+        if (reasonCodeOut) *reasonCodeOut = QStringLiteral("ISOLATION_UNAVAILABLE");
+        if (errorOut) {
+            const QString se = QString::fromUtf8(probe.readAllStandardError()).trimmed();
+            *errorOut = se.isEmpty()
+                ? QStringLiteral("bubblewrap mount namespace probe failed (exit=%1)").arg(probe.exitCode())
+                : se;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool L1Sandbox::prepare(const AppManifest &manifest,
+                        const CandidateEntry &entry,
+                        QString *reasonCodeOut,
+                        QString *errorOut) {
+    if (reasonCodeOut) reasonCodeOut->clear();
+    if (errorOut) errorOut->clear();
+
+    if (!preflightIsolation(reasonCodeOut, errorOut)) {
+        return false;
+    }
+
+    const QStringList dirs = {
+        m_paths.sandboxRoot, m_paths.rootfsDir, m_paths.containersDir,
+        m_paths.homeDir, m_paths.xdgDataDir, m_paths.xdgConfigDir,
+        m_paths.xdgCacheDir, m_paths.xdgRuntimeDir, m_paths.taskFilesDir, m_paths.logsDir
+    };
+    for (const QString &d : dirs) {
+        if (!QDir().mkpath(d)) {
+            if (reasonCodeOut) *reasonCodeOut = QStringLiteral("SANDBOX_PREPARE_FAILED");
+            if (errorOut) *errorOut = QStringLiteral("Failed to create sandbox directory: %1").arg(d);
+            return false;
+        }
+    }
+    QFile::setPermissions(m_paths.xdgRuntimeDir,
+                          QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+
+    if (manifest.inputType == QLatin1String("deb")) {
+        QProcess dpkg;
+        dpkg.start(QStringLiteral("dpkg-deb"), {QStringLiteral("-x"), manifest.inputPath, m_paths.rootfsDir});
+        if (!dpkg.waitForStarted(5000) || !dpkg.waitForFinished(180000) || dpkg.exitCode() != 0) {
+            if (reasonCodeOut) *reasonCodeOut = QStringLiteral("DEB_UNPACK_FAILED");
+            if (errorOut) {
+                *errorOut = QStringLiteral("dpkg-deb -x failed: %1")
+                                .arg(QString::fromUtf8(dpkg.readAllStandardError()).trimmed());
+            }
+            return false;
+        }
+        if (!entry.templatePath.isEmpty()) {
+            m_templateSnapshotHash = hashDirectoryListing(m_paths.rootfsDir + entry.templatePath);
+        }
+    }
+
+    m_prepared = true;
+    m_cleanedUp = false;
+    return true;
+}
+
+bool L1Sandbox::buildLaunchCommand(const AppManifest &manifest,
+                                   const CandidateEntry &entry,
+                                   const QStringList &fileArgs,
+                                   const QString &displayName,
+                                   const QString &xauthFile,
+                                   LaunchCommand *cmdOut,
+                                   QString *errorOut) const {
+    if (cmdOut) *cmdOut = LaunchCommand{};
+    if (errorOut) errorOut->clear();
+    if (!m_prepared) {
+        if (errorOut) *errorOut = QStringLiteral("Sandbox is not prepared");
+        return false;
+    }
+
+    const QString bwrap = QStandardPaths::findExecutable(QStringLiteral("bwrap"));
+    if (bwrap.isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("bwrap not found");
+        return false;
+    }
+
+    QStringList innerArgv;
+    if (!entry.execTokens.isEmpty()) {
+        QString expErr;
+        if (!DesktopParser::expandExecTokens(entry.execTokens, fileArgs, entry.displayName,
+                                             QString(), entry.desktopFile, &innerArgv, &expErr)) {
+            if (errorOut) *errorOut = expErr;
+            return false;
+        }
+    } else if (!entry.resolvedLauncher.isEmpty()) {
+        if (entry.layoutType == QLatin1String("direct_exe")) {
+            innerArgv << QStringLiteral("wine") << entry.resolvedLauncher;
+            innerArgv.append(fileArgs);
+        } else {
+            innerArgv << entry.resolvedLauncher;
+            innerArgv.append(fileArgs);
+        }
+    } else {
+        if (errorOut) *errorOut = QStringLiteral("Candidate entry has no executable command");
+        return false;
+    }
+
+    QStringList bwrapArgs;
+    bwrapArgs << QStringLiteral("--ro-bind") << QStringLiteral("/") << QStringLiteral("/")
+              << QStringLiteral("--dev") << QStringLiteral("/dev")
+              << QStringLiteral("--proc") << QStringLiteral("/proc")
+              << QStringLiteral("--tmpfs") << QStringLiteral("/tmp")
+              << QStringLiteral("--bind") << m_paths.sandboxRoot << m_paths.sandboxRoot;
+
+    // Bind ONLY this run's isolated X11 socket & XAUTHORITY so host :0 is unreachable
+    const QString dispNum = extractDisplayNumber(displayName);
+    if (!dispNum.isEmpty()) {
+        const QString sockPath = QStringLiteral("/tmp/.X11-unix/X") + dispNum;
+        if (QFileInfo::exists(sockPath)) {
+            bwrapArgs << QStringLiteral("--dir") << QStringLiteral("/tmp/.X11-unix")
+                      << QStringLiteral("--ro-bind") << sockPath << sockPath;
+        }
+    }
+    if (!xauthFile.isEmpty() && QFileInfo::exists(xauthFile)) {
+        bwrapArgs << QStringLiteral("--ro-bind") << xauthFile << xauthFile;
+    }
+
+    // Mount extracted deb paths at their exact installed absolute paths
+    if (manifest.inputType == QLatin1String("deb")) {
+        if (!entry.appRoot.isEmpty() && QFileInfo(m_paths.rootfsDir + entry.appRoot).isDir()) {
+            bwrapArgs << QStringLiteral("--ro-bind")
+                      << (m_paths.rootfsDir + entry.appRoot)
+                      << entry.appRoot;
+            // ExeHarbor absolute container release path: bind writable task containers dir
+            if (entry.layoutType == QLatin1String("exeharbor") && entry.releaseMode != QLatin1String("home_xdg")) {
+                bwrapArgs << QStringLiteral("--bind")
+                          << m_paths.containersDir
+                          << (entry.appRoot + QStringLiteral("/containers"));
+            }
+        }
+        // Preserve in-package /usr/bin symlinks/entries referenced by desktop Exec
+        const QDir stageUsrBin(m_paths.rootfsDir + QStringLiteral("/usr/bin"));
+        if (stageUsrBin.exists()) {
+            for (const QFileInfo &fi : stageUsrBin.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::System)) {
+                const QString dst = QStringLiteral("/usr/bin/") + fi.fileName();
+                bwrapArgs << QStringLiteral("--ro-bind") << fi.filePath() << dst;
+            }
+        }
+    }
+
+    bwrapArgs << QStringLiteral("--die-with-parent") << QStringLiteral("--");
+    bwrapArgs.append(innerArgv);
+
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("DISPLAY"), displayName);
+    if (!xauthFile.isEmpty()) {
+        env.insert(QStringLiteral("XAUTHORITY"), xauthFile);
+    }
+    env.insert(QStringLiteral("HOME"), m_paths.homeDir);
+    env.insert(QStringLiteral("XDG_DATA_HOME"), m_paths.xdgDataDir);
+    env.insert(QStringLiteral("XDG_CONFIG_HOME"), m_paths.xdgConfigDir);
+    env.insert(QStringLiteral("XDG_CACHE_HOME"), m_paths.xdgCacheDir);
+    env.insert(QStringLiteral("XDG_RUNTIME_DIR"), m_paths.xdgRuntimeDir);
+    env.insert(QStringLiteral("WV_TASK_RUN_ID"), m_runId);
+    env.insert(QStringLiteral("WINEDEBUG"), QStringLiteral("err+all,+loaddll"));
+
+    // For non-ExeHarbor direct_exe, assign isolated WINEPREFIX inside sandbox
+    QString prefixHint = resolveTaskPrefixPath(entry);
+    if (entry.layoutType == QLatin1String("direct_exe")) {
+        prefixHint = m_paths.containersDir + QStringLiteral("/direct-prefix");
+        QDir().mkpath(prefixHint);
+        env.insert(QStringLiteral("WINEPREFIX"), prefixHint);
+    }
+
+    if (cmdOut) {
+        cmdOut->program = bwrap;
+        cmdOut->arguments = bwrapArgs;
+        cmdOut->workingDirectory = m_paths.taskFilesDir;
+        cmdOut->environment = env;
+        cmdOut->effectiveWinePath = entry.bundledWine
+            ? (entry.appRoot + QStringLiteral("/wine/bin/wine"))
+            : QStandardPaths::findExecutable(QStringLiteral("wine"));
+        cmdOut->effectivePrefixHint = prefixHint;
+    }
+    return true;
+}
+
+bool L1Sandbox::buildHelperCommand(const AppManifest &manifest,
+                                   const CandidateEntry &entry,
+                                   const QString &helperProgram,
+                                   const QStringList &helperArgs,
+                                   const QString &displayName,
+                                   const QString &xauthFile,
+                                   LaunchCommand *cmdOut,
+                                   QString *errorOut) const {
+    LaunchCommand base;
+    if (!buildLaunchCommand(manifest, entry, {}, displayName, xauthFile, &base, errorOut)) {
+        return false;
+    }
+    const int sepIdx = base.arguments.indexOf(QStringLiteral("--"));
+    if (sepIdx < 0) {
+        if (errorOut) *errorOut = QStringLiteral("Internal error constructing bwrap helper command");
+        return false;
+    }
+    QStringList args = base.arguments.mid(0, sepIdx + 1);
+    args.append(helperProgram);
+    args.append(helperArgs);
+
+    const QString pfx = resolveTaskPrefixPath(entry);
+    if (!pfx.isEmpty()) {
+        base.environment.insert(QStringLiteral("WINEPREFIX"), pfx);
+    }
+    base.environment.insert(QStringLiteral("WINEDEBUG"), QStringLiteral("-all"));
+    base.arguments = args;
+    if (cmdOut) *cmdOut = base;
+    return true;
+}
+
+QString L1Sandbox::resolveTaskPrefixPath(const CandidateEntry &entry) const {
+    if (entry.layoutType == QLatin1String("exeharbor") && !entry.containerKey.isEmpty()) {
+        if (entry.releaseMode == QLatin1String("home_xdg")) {
+            return m_paths.xdgDataDir + QStringLiteral("/exeharbor-packaged/")
+                   + entry.packageName + QLatin1Char('/') + entry.containerKey;
+        }
+        return m_paths.containersDir + QLatin1Char('/') + entry.containerKey;
+    }
+    return m_paths.containersDir + QStringLiteral("/direct-prefix");
+}
+
+bool L1Sandbox::verifyTemplateUntouched(const CandidateEntry &entry) const {
+    if (m_templateSnapshotHash.isEmpty() || entry.templatePath.isEmpty()) {
+        return true;
+    }
+    return hashDirectoryListing(m_paths.rootfsDir + entry.templatePath) == m_templateSnapshotHash;
+}
+
+CleanupStatus L1Sandbox::cleanup(bool retainDebugDir, QString *detailOut) {
+    if (detailOut) detailOut->clear();
+    if (!m_prepared) {
+        return CleanupStatus::NotNeeded;
+    }
+    if (m_cleanedUp) {
+        if (detailOut) *detailOut = QStringLiteral("Cleanup already completed (idempotent)");
+        return retainDebugDir ? CleanupStatus::Retained : CleanupStatus::Ok;
+    }
+
+    // Always terminate any remaining processes tagged with this runId (never touches other runs)
+    const int killed = TelemetryMonitor::terminateTaskProcesses(m_runId, 3000);
+
+    if (retainDebugDir) {
+        m_cleanedUp = true;
+        if (detailOut) {
+            *detailOut = QStringLiteral("Retained debug sandbox at %1 (stopped %2 residual processes)")
+                             .arg(m_paths.sandboxRoot)
+                             .arg(killed);
+        }
+        return CleanupStatus::Retained;
+    }
+
+    QDir rootDir(m_paths.sandboxRoot);
+    if (!rootDir.exists()) {
+        m_cleanedUp = true;
+        return CleanupStatus::Ok;
+    }
+
+    const bool removed = rootDir.removeRecursively();
+    if (!removed) {
+        if (detailOut) *detailOut = QStringLiteral("Failed to fully remove sandbox directory: %1").arg(m_paths.sandboxRoot);
+        return CleanupStatus::Failed;
+    }
+
+    m_cleanedUp = true;
+    if (detailOut) {
+        *detailOut = QStringLiteral("Sandbox removed cleanly (terminated %1 residual processes)").arg(killed);
+    }
+    return CleanupStatus::Ok;
+}
+
+} // namespace wv

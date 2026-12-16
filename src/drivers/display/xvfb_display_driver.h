@@ -1,0 +1,60 @@
+#pragma once
+
+#include "display_driver.h"
+
+#include <QProcess>
+
+struct xcb_connection_t;
+
+namespace wv {
+
+class XvfbDisplayDriver : public IDisplayDriver {
+public:
+    explicit XvfbDisplayDriver(QString workDir);
+    ~XvfbDisplayDriver() override;
+
+    QString driverName() const override { return QStringLiteral("headless_xvfb"); }
+    QStringList capabilities() const override;
+    QString displayName() const override { return m_display; }
+    QString xauthFile() const override { return m_xauthPath; }
+
+    bool start(int width, int height, QString *errorOut) override;
+    void stop() override;
+    bool isRunning() const override;
+
+    QList<WindowInfo> listWindows() override;
+    QImage captureWindow(quint64 windowId) override;
+    QImage captureScreen() override;
+
+    bool pingWindow(quint64 windowId, int timeoutMs, int *elapsedMsOut = nullptr) override;
+    bool closeWindow(quint64 windowId) override;
+    bool activateWindow(quint64 windowId) override;
+
+    bool sendKeySym(quint32 keysym) override;
+    bool sendClick(int x, int y, int button = 1) override;
+    void releaseAllKeys() override;
+
+private:
+    bool createXauthCookie(const QString &dispNum, QString *errorOut);
+    bool connectXcb(QString *errorOut);
+    QString queryWindowTitle(quint32 win);
+    QString queryWindowClass(quint32 win);
+    void queryWindowProtocols(quint32 win, bool *supportsPing, bool *supportsDelete);
+    quint32 internAtom(const char *name);
+    quint8 keysymToKeycode(quint32 keysym);
+
+    QString m_workDir;
+    QString m_display;
+    QString m_xauthPath;
+    int m_width = 1280;
+    int m_height = 800;
+
+    QProcess m_xvfb;
+    QProcess m_openbox;
+    xcb_connection_t *m_conn = nullptr;
+    void *m_ewmh = nullptr;
+    quint32 m_rootWin = 0;
+    QList<quint8> m_pressedKeycodes;
+};
+
+} // namespace wv

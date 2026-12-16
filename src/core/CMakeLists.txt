@@ -17,6 +17,10 @@ add_library(wineverity-core STATIC
     report/result_aggregator.cpp
     report/report_writer.h
     report/report_writer.cpp
+    monitor/telemetry_monitor.h
+    monitor/telemetry_monitor.cpp
+    sandbox/l1_sandbox.h
+    sandbox/l1_sandbox.cpp
 )
 
 target_include_directories(wineverity-core PUBLIC

@@ -57,3 +57,11 @@
   - `src/core/report/report_writer.{h,cpp}`：唯一 `run_id` 生成、实时追加 `events.jsonl`、原子写入 `result.json` 与标准 `report.md`、生成并校验 `replay_bundle/`（含清理后可读性与源包缺失/SHA-256 摘要不符阻断）。
   - `tests/unit/test_plan_and_report.cpp`：覆盖 A07（含 8/8=100%, 8/10=80%, INCOMPLETE 与全跳过场景）、A08、A09 及 B06 跨等级单缺陷去重。
 - **验证结果**：`ctest` 2/2 套件全绿通过（`test_analyzer`、`test_plan_and_report`），核心库零编译警告。
+
+### M1a-3：`L1Sandbox`、`XvfbDisplayDriver` 与 `TelemetryMonitor`
+- **实现文件**：
+  - `src/core/sandbox/l1_sandbox.{h,cpp}`：用户态 `bwrap` 隔离预检（不可用即 `ISOLATION_UNAVAILABLE`，不降级宿主机）、`dpkg-deb -x` 独享 `rootfs`、按 ExeHarbor 默认绝对根/自定义绝对根/HOME-XDG 三种布局精准绑定只读包树与任务独享可写 `containers/` 与 `HOME`/`XDG_*`；仅只读绑定本任务独占的 `/tmp/.X11-unix/X<disp>` 与 `XAUTHORITY` 物理隔绝宿主机 `:0`；注入 `WV_TASK_RUN_ID` 实现跨包装器退出的精确进程归属与幂等清理。
+  - `src/drivers/display/{display_driver.h,xvfb_display_driver.{h,cpp}}`：基于 `Xvfb -displayfd` + 私有随机 `xauth` + `-nolisten tcp` + `openbox` + `libxcb`/`xcb-ewmh`/`xcb-xtest`/`xcb-image` 实现窗口列表枚举、真像素截屏、纯白/纯黑空白帧判定、EWMH `_NET_WM_PING` 探测、`WM_DELETE_WINDOW` 优雅关闭与安全按键释放。
+  - `src/core/monitor/telemetry_monitor.{h,cpp}`：扫描 `/proc/<pid>/environ` 按 `WV_TASK_RUN_ID` 分组区分业务进程、Wine 基础设施进程与包装器，分别采集 RSS 与 `smaps_rollup` PSS（缺 PSS 时保留 `null` 不以 RSS 替补）、单核 100% CPU% 与 `State: Z` 僵尸进程数；提供分段线性回归内存趋势评估与安全任务级进程回收。
+  - `tests/unit/test_telemetry_and_display.cpp`：覆盖 A04 白屏/黑屏像素判定、A06 幂等清理、A10 内存三种趋势（样本不足/稳态/疑似增长）与真机 Xvfb 启动截屏验证。
+- **验证结果**：`ctest` 3/3 套件全绿通过，零编译警告。

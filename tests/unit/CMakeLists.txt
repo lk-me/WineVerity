@@ -13,3 +13,7 @@ target_compile_definitions(test_plan_and_report PRIVATE
     WV_BUILD_DIR="${CMAKE_BINARY_DIR}"
 )
 add_test(NAME test_plan_and_report COMMAND test_plan_and_report)
+
+add_executable(test_telemetry_and_display test_telemetry_and_display.cpp)
+target_link_libraries(test_telemetry_and_display PRIVATE wineverity-core wineverity-drivers Qt5::Test)
+add_test(NAME test_telemetry_and_display COMMAND test_telemetry_and_display)

@@ -20,6 +20,7 @@ if(WINEVERITY_ENABLE_XCB)
 endif()
 
 add_subdirectory(src/core)
+add_subdirectory(src/drivers)
 add_subdirectory(src/cli)
 
 if(BUILD_TESTING)
