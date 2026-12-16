@@ -1,0 +1,28 @@
+cmake_minimum_required(VERSION 3.16)
+project(WineVerity VERSION 0.2.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_AUTOMOC ON)
+
+include(GNUInstallDirs)
+include(CTest)
+
+option(WINEVERITY_BUILD_GUI "Build Qt5 Widgets desktop frontend (M1b+)" OFF)
+option(WINEVERITY_ENABLE_XCB "Enable XCB/XTest/EWMH display driver" ON)
+
+find_package(Qt5 5.11 REQUIRED COMPONENTS Core Gui Network)
+
+if(WINEVERITY_ENABLE_XCB)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(XCB_DEPS REQUIRED IMPORTED_TARGET xcb xcb-xtest xcb-ewmh xcb-image)
+endif()
+
+add_subdirectory(src/core)
+add_subdirectory(src/cli)
+
+if(BUILD_TESTING)
+    find_package(Qt5 5.11 REQUIRED COMPONENTS Test)
+    add_subdirectory(tests/unit)
+endif()

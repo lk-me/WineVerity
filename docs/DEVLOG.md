@@ -35,3 +35,17 @@
   - `wv-win32-probe-x64.exe` / `wv-win32-probe-x86.exe` 双位宽 `--self-test` 通过（`1280x800`）；
   - 正常 GUI 样本 `ExeHarbor P0 Windows fixture` 控件枚举、Unicode 空格参数记录、ANR 心跳探测、优雅关闭（退出码 `0`）全通过；
   - `--login-dialog` 密码框隐私保护校验（`role=password_edit`、`sensitive=true`、`text=""`）与非法参数拒绝校验全通过；临时沙箱零残留回收。
+
+### M1a-1：CMake 工程骨架、`ArchProbe` 与 `.desktop` 驱动的 `PackageAnalyzer`
+- **实现文件**：
+  - `CMakeLists.txt`、`src/core/CMakeLists.txt`、`src/cli/CMakeLists.txt`：构建无 Widgets 依赖的 `libwineverity-core` 与 `wineverity-cli`，开启 C++17、`-Wall -Wextra` 与 QtTest。
+  - `src/core/model/types.{h,cpp}`：落地 v0.2 全套核心枚举与数据结构（六大功能分类、`P0`–`P3`、`CaseStatus`/`RunStatus`/`CleanupStatus`/`Verdict`、`AppManifest`、`CandidateEntry`、`HostEnvironment`）。
+  - `src/core/arch/arch_probe.{h,cpp}`：采集宿主 OS/内核/CPU/内存/架构/转译器/GPU/Wine 及外部工具可用性，并执行 `bwrap --unshare-pid` 用户命名空间隔离预检（规避 `/proc` 虚拟文件 `atEnd()` 陷阱，统一用 `readAll()` 读取）。
+  - `src/core/analyzer/{pe_inspector,registry_inspector,desktop_parser,package_analyzer}.{h,cpp}`：
+    - 纯 C++ 小端无溢出 PE32/PE32+、IAT 导入表与 `RT_VERSION` (`VS_VERSION_INFO`) 解析；
+    - Wine `system.reg` / `user.reg` `Uninstall` 双源元数据提取；
+    - 严格 Freedesktop `Exec` 分词与 `%f`/`%F`/`%u`/`%U` 参数展开（禁止 shell 求值，拦截未知字段代码，验证 A02 含空格中文文件名参数边界）；
+    - 解包根内逐跳符号链接追踪（`lstat`+`readlink`，拦截循环、断链、越界且禁止回退宿主机同名路径，验证 A03）；兼容 ExeHarbor 全部三种容器释放模式及多入口包。
+  - `src/cli/main.cpp`：实现 `wineverity-cli --version`、`probe-host`、`analyze`。
+  - `tests/unit/test_analyzer.cpp`：覆盖 A01–A03 解析与 `ArchProbe` 单元测试。
+- **验证结果**：`cmake --build build/m1a` 零警告通过，`ctest` 100% 通过，`wineverity-cli probe-host` 与 `analyze` 实测输出完整结构化 JSON。
