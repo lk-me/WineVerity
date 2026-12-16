@@ -1,0 +1,582 @@
+#include "plan/plan_compiler.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QJsonDocument>
+#include <QSet>
+
+namespace wv {
+
+namespace {
+
+QStringList jsonToStringList(const QJsonArray &arr, bool *allStrings = nullptr) {
+    if (allStrings) *allStrings = true;
+    QStringList out;
+    for (const QJsonValue &v : arr) {
+        if (!v.isString()) {
+            if (allStrings) *allStrings = false;
+            continue;
+        }
+        out.append(v.toString());
+    }
+    return out;
+}
+
+QJsonArray strListToJson(const QStringList &list) {
+    QJsonArray arr;
+    for (const QString &s : list) arr.append(s);
+    return arr;
+}
+
+bool loadJsonFile(const QString &path, QJsonObject *objOut, QString *errOut) {
+    if (objOut) *objOut = QJsonObject{};
+    if (errOut) errOut->clear();
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (errOut) *errOut = QStringLiteral("Cannot open profile file: %1").arg(path);
+        return false;
+    }
+    QJsonParseError pe{};
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &pe);
+    if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
+        if (errOut) *errOut = QStringLiteral("Invalid JSON in %1: %2").arg(path, pe.errorString());
+        return false;
+    }
+    if (objOut) *objOut = doc.object();
+    return true;
+}
+
+ProfileThresholds parseThresholds(const QJsonObject &obj) {
+    ProfileThresholds t;
+    if (obj.contains(QLatin1String("ready_timeout_ms"))) t.readyTimeoutMs = obj.value(QLatin1String("ready_timeout_ms")).toInt(t.readyTimeoutMs);
+    if (obj.contains(QLatin1String("cross_arch_ready_timeout_ms"))) t.crossArchReadyTimeoutMs = obj.value(QLatin1String("cross_arch_ready_timeout_ms")).toInt(t.crossArchReadyTimeoutMs);
+    if (obj.contains(QLatin1String("graceful_exit_timeout_ms"))) t.gracefulExitTimeoutMs = obj.value(QLatin1String("graceful_exit_timeout_ms")).toInt(t.gracefulExitTimeoutMs);
+    if (obj.contains(QLatin1String("anr_timeout_ms"))) t.anrTimeoutMs = obj.value(QLatin1String("anr_timeout_ms")).toInt(t.anrTimeoutMs);
+    if (obj.contains(QLatin1String("idle_cpu_warn_percent"))) t.idleCpuWarnPercent = obj.value(QLatin1String("idle_cpu_warn_percent")).toDouble(t.idleCpuWarnPercent);
+    if (obj.contains(QLatin1String("idle_cpu_warn_duration_ms"))) t.idleCpuWarnDurationMs = obj.value(QLatin1String("idle_cpu_warn_duration_ms")).toInt(t.idleCpuWarnDurationMs);
+    if (obj.contains(QLatin1String("telemetry_interval_ms"))) t.telemetryIntervalMs = obj.value(QLatin1String("telemetry_interval_ms")).toInt(t.telemetryIntervalMs);
+    if (obj.contains(QLatin1String("stress_telemetry_interval_ms"))) t.stressTelemetryIntervalMs = obj.value(QLatin1String("stress_telemetry_interval_ms")).toInt(t.stressTelemetryIntervalMs);
+    if (obj.contains(QLatin1String("memory_warmup_ms"))) t.memoryWarmupMs = obj.value(QLatin1String("memory_warmup_ms")).toInt(t.memoryWarmupMs);
+    if (obj.contains(QLatin1String("memory_min_samples"))) t.memoryMinSamples = obj.value(QLatin1String("memory_min_samples")).toInt(t.memoryMinSamples);
+    return t;
+}
+
+} // namespace
+
+QString ValidationError::format() const {
+    return QStringLiteral("%1 / %2 / %3: %4")
+        .arg(caseId.isEmpty() ? QStringLiteral("<plan>") : caseId,
+             stepId.isEmpty() ? QStringLiteral("-") : stepId,
+             fieldPath,
+             message);
+}
+
+QJsonObject ValidationError::toJson() const {
+    return QJsonObject{
+        {"case_id", caseId},
+        {"step_id", stepId},
+        {"field_path", fieldPath},
+        {"message", message},
+    };
+}
+
+QJsonObject TestCaseSpec::toJson() const {
+    QJsonArray stepArr;
+    for (const auto &s : steps) {
+        stepArr.append(s.params);
+    }
+    QJsonObject obj{
+        {"case_id", caseId},
+        {"name", name},
+        {"category_id", toString(category)},
+        {"severity", toString(severity)},
+        {"required", required},
+        {"intensity", toString(intensity)},
+        {"source", toString(source)},
+        {"depends_on", strListToJson(dependsOn)},
+        {"platforms", strListToJson(platforms)},
+        {"requires", strListToJson(requiresCaps)},
+        {"preconditions", strListToJson(preconditions)},
+        {"steps", stepArr},
+    };
+    if (parentEventId >= 0) {
+        obj.insert(QStringLiteral("parent_event_id"), parentEventId);
+    }
+    if (hasStressProfile) {
+        obj.insert(QStringLiteral("stress_profile"), stressProfile);
+    }
+    return obj;
+}
+
+QJsonObject ProfileThresholds::toJson() const {
+    return QJsonObject{
+        {"ready_timeout_ms", readyTimeoutMs},
+        {"cross_arch_ready_timeout_ms", crossArchReadyTimeoutMs},
+        {"graceful_exit_timeout_ms", gracefulExitTimeoutMs},
+        {"anr_timeout_ms", anrTimeoutMs},
+        {"idle_cpu_warn_percent", idleCpuWarnPercent},
+        {"idle_cpu_warn_duration_ms", idleCpuWarnDurationMs},
+        {"telemetry_interval_ms", telemetryIntervalMs},
+        {"stress_telemetry_interval_ms", stressTelemetryIntervalMs},
+        {"memory_warmup_ms", memoryWarmupMs},
+        {"memory_min_samples", memoryMinSamples},
+    };
+}
+
+QJsonObject TestPlan::toJson() const {
+    QJsonArray arr;
+    for (const auto &c : cases) {
+        arr.append(c.toJson());
+    }
+    return QJsonObject{
+        {"schema_version", schemaVersion},
+        {"suite_id", suiteId},
+        {"entry_id", entryId},
+        {"app_profile", appProfile},
+        {"profile_display_name", profileDisplayName},
+        {"template_version", templateVersion},
+        {"lifecycle", toString(lifecycle)},
+        {"intensity", toString(intensity)},
+        {"ai_enabled", aiEnabled},
+        {"login_strategy", loginStrategy},
+        {"thresholds", thresholds.toJson()},
+        {"cases", arr},
+    };
+}
+
+bool PlanCompiler::parseCaseJson(const QJsonObject &obj,
+                                 TestCaseSpec *out,
+                                 QList<ValidationError> *errorsOut) {
+    if (out) *out = TestCaseSpec{};
+    QList<ValidationError> localErrs;
+
+    const QString cid = obj.value(QLatin1String("case_id")).toString().trimmed();
+    auto addErr = [&](const QString &stepId, const QString &field, const QString &msg) {
+        localErrs.append(ValidationError{cid, stepId, field, msg});
+    };
+
+    if (cid.isEmpty()) {
+        addErr({}, QStringLiteral("case_id"), QStringLiteral("case_id must be a non-empty string"));
+    }
+
+    const QString name = obj.value(QLatin1String("name")).toString().trimmed();
+    if (name.isEmpty()) {
+        addErr({}, QStringLiteral("name"), QStringLiteral("name must be a non-empty string"));
+    }
+
+    if (obj.contains(QLatin1String("priority"))) {
+        addErr({}, QStringLiteral("priority"), QStringLiteral("deprecated field 'priority' is forbidden in v0.2; use 'severity' (P0-P3)"));
+    }
+
+    CategoryId cat = CategoryId::Lifecycle;
+    if (!parseCategoryId(obj.value(QLatin1String("category_id")).toString(), &cat)) {
+        addErr({}, QStringLiteral("category_id"), QStringLiteral("invalid or missing category_id"));
+    }
+
+    Severity sev = Severity::P1;
+    if (!obj.contains(QLatin1String("severity"))
+        || !obj.value(QLatin1String("severity")).isString()
+        || !parseSeverity(obj.value(QLatin1String("severity")).toString(), &sev)) {
+        addErr({}, QStringLiteral("severity"), QStringLiteral("missing or unknown severity (must be P0, P1, P2, or P3)"));
+    }
+
+    bool required = true;
+    if (!obj.contains(QLatin1String("required")) || !obj.value(QLatin1String("required")).isBool()) {
+        addErr({}, QStringLiteral("required"), QStringLiteral("required must be a boolean"));
+    } else {
+        required = obj.value(QLatin1String("required")).toBool();
+    }
+
+    Intensity intensity = Intensity::Low;
+    if (obj.contains(QLatin1String("intensity"))) {
+        if (!parseIntensity(obj.value(QLatin1String("intensity")).toString(), &intensity)) {
+            addErr({}, QStringLiteral("intensity"), QStringLiteral("invalid intensity (must be LOW or HIGH)"));
+        }
+    }
+
+    CaseSource source = CaseSource::Fixed;
+    if (!parseCaseSource(obj.value(QLatin1String("source")).toString(), &source)) {
+        addErr({}, QStringLiteral("source"), QStringLiteral("invalid or missing source"));
+    }
+
+    qint64 parentEventId = -1;
+    if (source == CaseSource::AiRuntimeExpanded) {
+        const QJsonValue pev = obj.value(QLatin1String("parent_event_id"));
+        const qint64 parsedId = pev.isDouble() ? static_cast<qint64>(pev.toDouble(-1.0)) : -1;
+        if (!obj.contains(QLatin1String("parent_event_id")) || parsedId < 0) {
+            addErr({}, QStringLiteral("parent_event_id"), QStringLiteral("AI_RUNTIME_EXPANDED case requires non-negative parent_event_id"));
+        } else {
+            parentEventId = parsedId;
+        }
+    }
+
+    QStringList dependsOn;
+    if (obj.contains(QLatin1String("depends_on"))) {
+        if (!obj.value(QLatin1String("depends_on")).isArray()) {
+            addErr({}, QStringLiteral("depends_on"), QStringLiteral("depends_on must be an array"));
+        } else {
+            bool allStr = true;
+            dependsOn = jsonToStringList(obj.value(QLatin1String("depends_on")).toArray(), &allStr);
+            if (!allStr) addErr({}, QStringLiteral("depends_on"), QStringLiteral("depends_on entries must be strings"));
+        }
+    }
+
+    QStringList platforms;
+    if (!obj.value(QLatin1String("platforms")).isArray()) {
+        addErr({}, QStringLiteral("platforms"), QStringLiteral("platforms must be a non-empty array"));
+    } else {
+        platforms = jsonToStringList(obj.value(QLatin1String("platforms")).toArray());
+        if (platforms.isEmpty()) {
+            addErr({}, QStringLiteral("platforms"), QStringLiteral("platforms must not be empty"));
+        }
+        for (const QString &pl : platforms) {
+            if (pl != QLatin1String("WINE") && pl != QLatin1String("WINDOWS")) {
+                addErr({}, QStringLiteral("platforms"), QStringLiteral("unknown platform '%1'").arg(pl));
+            }
+        }
+    }
+
+    QStringList requiresCaps;
+    if (obj.contains(QLatin1String("requires"))) {
+        if (!obj.value(QLatin1String("requires")).isArray()) {
+            addErr({}, QStringLiteral("requires"), QStringLiteral("requires must be an array"));
+        } else {
+            requiresCaps = jsonToStringList(obj.value(QLatin1String("requires")).toArray());
+        }
+    }
+
+    QStringList preconditions;
+    if (obj.contains(QLatin1String("preconditions"))) {
+        if (!obj.value(QLatin1String("preconditions")).isArray()) {
+            addErr({}, QStringLiteral("preconditions"), QStringLiteral("preconditions must be an array"));
+        } else {
+            preconditions = jsonToStringList(obj.value(QLatin1String("preconditions")).toArray());
+        }
+    }
+
+    bool hasStress = obj.contains(QLatin1String("stress_profile"));
+    QJsonObject stressObj;
+    if (hasStress) {
+        if (!obj.value(QLatin1String("stress_profile")).isObject()) {
+            addErr({}, QStringLiteral("stress_profile"), QStringLiteral("stress_profile must be an object"));
+        } else if (intensity != Intensity::High || cat != CategoryId::Stress) {
+            addErr({}, QStringLiteral("stress_profile"), QStringLiteral("stress_profile is only allowed on HIGH CAT_STRESS cases"));
+        } else {
+            stressObj = obj.value(QLatin1String("stress_profile")).toObject();
+        }
+    }
+
+    QList<StepSpec> steps;
+    if (!obj.value(QLatin1String("steps")).isArray() || obj.value(QLatin1String("steps")).toArray().isEmpty()) {
+        addErr({}, QStringLiteral("steps"), QStringLiteral("steps must be a non-empty ordered array"));
+    } else {
+        const QJsonArray stepArr = obj.value(QLatin1String("steps")).toArray();
+        QSet<QString> seenStepIds;
+        QSet<QString> boundRefs;
+        bool hasAssert = false;
+
+        for (int i = 0; i < stepArr.size(); ++i) {
+            if (!stepArr[i].isObject()) {
+                addErr(QStringLiteral("#%1").arg(i), QStringLiteral("steps"), QStringLiteral("step entry must be an object"));
+                continue;
+            }
+            const QJsonObject st = stepArr[i].toObject();
+            const QString sid = st.value(QLatin1String("id")).toString().trimmed();
+            if (sid.isEmpty()) {
+                addErr(QStringLiteral("#%1").arg(i), QStringLiteral("steps.id"), QStringLiteral("step id is required"));
+            } else if (seenStepIds.contains(sid)) {
+                addErr(sid, QStringLiteral("steps.id"), QStringLiteral("duplicate step id '%1'").arg(sid));
+            } else {
+                seenStepIds.insert(sid);
+            }
+
+            const QString action = st.value(QLatin1String("action")).toString().trimmed();
+            if (action.isEmpty()) {
+                addErr(sid, QStringLiteral("steps.action"), QStringLiteral("step action is required"));
+            } else if (action.startsWith(QLatin1String("assert_"))) {
+                hasAssert = true;
+            }
+
+            for (const QString &refKey : {QStringLiteral("target_ref"), QStringLiteral("token_ref")}) {
+                if (st.contains(refKey)) {
+                    const QString refVal = st.value(refKey).toString();
+                    if (refVal.isEmpty() || !boundRefs.contains(refVal)) {
+                        addErr(sid, QStringLiteral("steps.%1").arg(refKey),
+                               QStringLiteral("unbound reference '%1' (must be bound by an earlier step)").arg(refVal));
+                    }
+                }
+            }
+            if (st.contains(QLatin1String("bind"))) {
+                const QString b = st.value(QLatin1String("bind")).toString().trimmed();
+                if (!b.isEmpty()) boundRefs.insert(b);
+            }
+
+            steps.append(StepSpec{sid, action, st});
+        }
+
+        if (!hasAssert) {
+            addErr({}, QStringLiteral("steps"), QStringLiteral("case must contain at least one verifiable assert_* step"));
+        }
+    }
+
+    if (errorsOut) {
+        errorsOut->append(localErrs);
+    }
+    if (!localErrs.isEmpty()) {
+        return false;
+    }
+
+    if (out) {
+        out->caseId = cid;
+        out->name = name;
+        out->category = cat;
+        out->severity = sev;
+        out->required = required;
+        out->intensity = intensity;
+        out->source = source;
+        out->parentEventId = parentEventId;
+        out->dependsOn = dependsOn;
+        out->platforms = platforms;
+        out->requiresCaps = requiresCaps;
+        out->preconditions = preconditions;
+        out->hasStressProfile = hasStress;
+        out->stressProfile = stressObj;
+        out->steps = steps;
+    }
+    return true;
+}
+
+bool PlanCompiler::validateCases(const QList<TestCaseSpec> &cases,
+                                 QList<ValidationError> *errorsOut) {
+    QList<ValidationError> localErrs;
+    QHash<QString, QStringList> depGraph;
+    QSet<QString> ids;
+
+    for (const auto &c : cases) {
+        if (ids.contains(c.caseId)) {
+            localErrs.append(ValidationError{c.caseId, {}, QStringLiteral("case_id"),
+                                             QStringLiteral("duplicate case_id in plan")});
+        }
+        ids.insert(c.caseId);
+        depGraph.insert(c.caseId, c.dependsOn);
+    }
+
+    for (const auto &c : cases) {
+        for (const QString &dep : c.dependsOn) {
+            if (!ids.contains(dep)) {
+                localErrs.append(ValidationError{c.caseId, {}, QStringLiteral("depends_on"),
+                                                 QStringLiteral("dependency '%1' not registered in plan").arg(dep)});
+            }
+        }
+    }
+
+    // 3-color DFS cycle detection: 0=unvisited, 1=visiting, 2=done
+    QHash<QString, int> color;
+    std::function<bool(const QString &)> hasCycle = [&](const QString &node) -> bool {
+        color[node] = 1;
+        for (const QString &nxt : depGraph.value(node)) {
+            if (!ids.contains(nxt)) continue;
+            const int st = color.value(nxt, 0);
+            if (st == 1) return true;
+            if (st == 0 && hasCycle(nxt)) return true;
+        }
+        color[node] = 2;
+        return false;
+    };
+
+    for (const auto &c : cases) {
+        if (color.value(c.caseId, 0) == 0 && hasCycle(c.caseId)) {
+            localErrs.append(ValidationError{c.caseId, {}, QStringLiteral("depends_on"),
+                                             QStringLiteral("circular dependency detected involving '%1'").arg(c.caseId)});
+        }
+    }
+
+    if (errorsOut) errorsOut->append(localErrs);
+    return localErrs.isEmpty();
+}
+
+bool PlanCompiler::validatePlan(const TestPlan &plan, QList<ValidationError> *errorsOut) {
+    QList<ValidationError> localErrs;
+    if (plan.intensity == Intensity::Low) {
+        for (const auto &c : plan.cases) {
+            if (c.hasStressProfile || c.intensity == Intensity::High) {
+                localErrs.append(ValidationError{c.caseId, {}, QStringLiteral("stress_profile"),
+                                                 QStringLiteral("HIGH/stress case is forbidden under LOW intensity")});
+            }
+        }
+    }
+    validateCases(plan.cases, &localErrs);
+    if (errorsOut) errorsOut->append(localErrs);
+    return localErrs.isEmpty();
+}
+
+ProfileMatchResult PlanCompiler::classifyEntry(const CandidateEntry &entry, const QString &profilesDir) {
+    ProfileMatchResult best;
+    best.profileId = QStringLiteral("PROFILE_UTILITY_TOOL");
+    best.displayName = QStringLiteral("单机工具与效率软件类");
+    best.defaultLifecycle = entry.terminal ? LifecycleType::Cli : LifecycleType::Gui;
+
+    const QDir dir(profilesDir);
+    const QStringList files = dir.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name);
+    const QString exeBase = QFileInfo(entry.winEntryPath.isEmpty() ? entry.resolvedLauncher : entry.winEntryPath)
+                                .completeBaseName()
+                                .toLower();
+    const QString dispLower = entry.displayName.toLower();
+
+    for (const QString &fn : files) {
+        if (fn == QLatin1String("baseline_l0.json")) continue;
+        QJsonObject prof;
+        QString err;
+        if (!loadJsonFile(dir.filePath(fn), &prof, &err)) continue;
+
+        const QJsonObject rules = prof.value(QLatin1String("match_rules")).toObject();
+        const int minScore = rules.value(QLatin1String("min_score")).toInt(15);
+        int score = 0;
+        QStringList signalsHit;
+
+        const QStringList ruleCats = jsonToStringList(rules.value(QLatin1String("desktop_categories")).toArray());
+        for (const QString &c : entry.categories) {
+            for (const QString &rc : ruleCats) {
+                if (c.compare(rc, Qt::CaseInsensitive) == 0) {
+                    score += 25;
+                    signalsHit.append(QStringLiteral("category:%1").arg(rc));
+                }
+            }
+        }
+
+        const QStringList ruleKws = jsonToStringList(rules.value(QLatin1String("exe_keywords")).toArray());
+        for (const QString &kw : ruleKws) {
+            const QString k = kw.toLower();
+            if ((!exeBase.isEmpty() && exeBase.contains(k)) || dispLower.contains(k)) {
+                score += 30;
+                signalsHit.append(QStringLiteral("keyword:%1").arg(kw));
+            }
+        }
+
+        const QStringList ruleImps = jsonToStringList(rules.value(QLatin1String("pe_imports_any")).toArray());
+        for (const QString &imp : ruleImps) {
+            if (entry.pe.importedDlls.contains(imp.toLower())) {
+                score += 10;
+                signalsHit.append(QStringLiteral("pe_import:%1").arg(imp));
+            }
+        }
+
+        if (score >= minScore && score > best.score) {
+            best.score = score;
+            best.profileId = prof.value(QLatin1String("profile_id")).toString();
+            best.displayName = prof.value(QLatin1String("display_name")).toString();
+            best.loginGateHint = prof.value(QLatin1String("login_gate_hint")).toString(QStringLiteral("NONE"));
+            LifecycleType lc = LifecycleType::Gui;
+            if (parseLifecycleType(prof.value(QLatin1String("default_lifecycle")).toString(), &lc)) {
+                best.defaultLifecycle = entry.terminal ? LifecycleType::Cli : lc;
+            }
+            best.matchedSignals = signalsHit;
+        }
+    }
+    return best;
+}
+
+bool PlanCompiler::compile(const CandidateEntry &entry,
+                           const QString &profilesDir,
+                           const QString &explicitProfileId,
+                           Intensity intensity,
+                           bool aiEnabled,
+                           const QString &loginStrategy,
+                           TestPlan *planOut,
+                           QList<ValidationError> *errorsOut,
+                           QString *blockReasonCodeOut,
+                           QString *blockMessageOut) {
+    if (planOut) *planOut = TestPlan{};
+    if (errorsOut) errorsOut->clear();
+    if (blockReasonCodeOut) blockReasonCodeOut->clear();
+    if (blockMessageOut) blockMessageOut->clear();
+
+    // v0.2 Section 5.2 hard gate: HIGH without AI must be blocked at preflight
+    if (intensity == Intensity::High && !aiEnabled) {
+        if (blockReasonCodeOut) *blockReasonCodeOut = QStringLiteral("AI_MODEL_REQUIRED_FOR_HIGH");
+        if (blockMessageOut) *blockMessageOut = QStringLiteral("HIGH intensity requires AI mode (text + multimodal models) enabled");
+        return false;
+    }
+
+    const QDir dir(profilesDir);
+    QJsonObject baseObj;
+    QString err;
+    if (!loadJsonFile(dir.filePath(QStringLiteral("baseline_l0.json")), &baseObj, &err)) {
+        if (blockReasonCodeOut) *blockReasonCodeOut = QStringLiteral("PROFILE_LOAD_FAILED");
+        if (blockMessageOut) *blockMessageOut = err;
+        return false;
+    }
+
+    TestPlan plan;
+    plan.entryId = entry.entryId;
+    plan.intensity = intensity;
+    plan.aiEnabled = aiEnabled;
+    plan.loginStrategy = loginStrategy.isEmpty() ? QStringLiteral("skip") : loginStrategy;
+    plan.thresholds = parseThresholds(baseObj.value(QLatin1String("thresholds")).toObject());
+
+    QList<ValidationError> errs;
+    auto ingestCases = [&](const QJsonArray &arr) {
+        for (const QJsonValue &v : arr) {
+            TestCaseSpec spec;
+            if (!parseCaseJson(v.toObject(), &spec, &errs)) {
+                continue;
+            }
+            // In LOW intensity, exclude HIGH-only (e.g. stress) cases
+            if (intensity == Intensity::Low && spec.intensity == Intensity::High) {
+                continue;
+            }
+            plan.cases.append(spec);
+        }
+    };
+
+    ingestCases(baseObj.value(QLatin1String("cases")).toArray());
+
+    // Select domain profile
+    QString wantedProfile = explicitProfileId.trimmed();
+    ProfileMatchResult matched = classifyEntry(entry, profilesDir);
+    if (wantedProfile.isEmpty()) {
+        wantedProfile = matched.profileId;
+    }
+    plan.appProfile = wantedProfile;
+    plan.profileDisplayName = matched.displayName;
+    plan.lifecycle = matched.defaultLifecycle;
+
+    QJsonObject domainObj;
+    bool foundDomain = false;
+    for (const QString &fn : dir.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name)) {
+        if (fn == QLatin1String("baseline_l0.json")) continue;
+        QJsonObject cand;
+        if (!loadJsonFile(dir.filePath(fn), &cand, nullptr)) continue;
+        if (cand.value(QLatin1String("profile_id")).toString() == wantedProfile) {
+            domainObj = cand;
+            foundDomain = true;
+            break;
+        }
+    }
+
+    if (foundDomain) {
+        plan.profileDisplayName = domainObj.value(QLatin1String("display_name")).toString(plan.profileDisplayName);
+        LifecycleType lc = plan.lifecycle;
+        if (parseLifecycleType(domainObj.value(QLatin1String("default_lifecycle")).toString(), &lc)) {
+            plan.lifecycle = entry.terminal ? LifecycleType::Cli : lc;
+        }
+        ingestCases(domainObj.value(QLatin1String("cases")).toArray());
+    }
+
+    plan.suiteId = QStringLiteral("%1_%2_%3").arg(entry.entryId, plan.appProfile, toString(intensity).toLower());
+
+    validatePlan(plan, &errs);
+    if (!errs.isEmpty()) {
+        if (errorsOut) *errorsOut = errs;
+        if (blockReasonCodeOut) *blockReasonCodeOut = QStringLiteral("PLAN_VALIDATION_FAILED");
+        if (blockMessageOut) *blockMessageOut = errs.first().format();
+        return false;
+    }
+
+    if (planOut) *planOut = plan;
+    return true;
+}
+
+} // namespace wv

@@ -11,6 +11,12 @@ add_library(wineverity-core STATIC
     analyzer/desktop_parser.cpp
     analyzer/package_analyzer.h
     analyzer/package_analyzer.cpp
+    plan/plan_compiler.h
+    plan/plan_compiler.cpp
+    report/result_aggregator.h
+    report/result_aggregator.cpp
+    report/report_writer.h
+    report/report_writer.cpp
 )
 
 target_include_directories(wineverity-core PUBLIC

@@ -49,3 +49,11 @@
   - `src/cli/main.cpp`：实现 `wineverity-cli --version`、`probe-host`、`analyze`。
   - `tests/unit/test_analyzer.cpp`：覆盖 A01–A03 解析与 `ArchProbe` 单元测试。
 - **验证结果**：`cmake --build build/m1a` 零警告通过，`ctest` 100% 通过，`wineverity-cli probe-host` 与 `analyze` 实测输出完整结构化 JSON。
+
+### M1a-2：`PlanCompiler`、`ResultAggregator` 与 `ReportWriter`
+- **实现文件**：
+  - `src/core/plan/plan_compiler.{h,cpp}`：加载 `profiles/` 模板库、自动分类打分、v0.2 强契约校验（拦截缺失/未知 `severity`、废弃 `priority`、未绑定 `target_ref`/`token_ref`、三色 DFS 依赖环检测、缺少断言、LOW 下禁跑压测与 HIGH 关闭 AI 预检阻断）。
+  - `src/core/report/result_aggregator.{h,cpp}`：严格按 v0.2 第 7.2 节聚合六大功能分类表与 P0–P3 用例等级表、分别统计固定计划与动态新增通过率/覆盖率（`N/A` 不入适用分母，分母为 0 显式返回 `N/A`）、唯一 `defect_id` 去重统计及 `FAIL > INCOMPLETE > CONDITIONAL_PASS > PASS` 结论判定。
+  - `src/core/report/report_writer.{h,cpp}`：唯一 `run_id` 生成、实时追加 `events.jsonl`、原子写入 `result.json` 与标准 `report.md`、生成并校验 `replay_bundle/`（含清理后可读性与源包缺失/SHA-256 摘要不符阻断）。
+  - `tests/unit/test_plan_and_report.cpp`：覆盖 A07（含 8/8=100%, 8/10=80%, INCOMPLETE 与全跳过场景）、A08、A09 及 B06 跨等级单缺陷去重。
+- **验证结果**：`ctest` 2/2 套件全绿通过（`test_analyzer`、`test_plan_and_report`），核心库零编译警告。
