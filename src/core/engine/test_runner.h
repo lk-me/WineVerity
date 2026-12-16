@@ -3,10 +3,25 @@
 #include "display/display_driver.h"
 #include "report/result_aggregator.h"
 
+#include <QImage>
+#include <QRect>
 #include <atomic>
 #include <functional>
 
 namespace wv {
+
+struct HudEvent {
+    QString caseId;
+    QString caption;
+    QRect highlightRect;
+    bool isClick = false;
+};
+
+struct RunProgressCallbacks {
+    std::function<void(const QString &stage, const QString &detail)> onStage;
+    std::function<void(const CaseResult &cr)> onCaseUpdated;
+    std::function<void(const QImage &frame, const HudEvent &hud)> onFrame;
+};
 
 struct RunOptions {
     QString inputPath;
@@ -26,7 +41,9 @@ struct RunOptions {
     int gracefulExitTimeoutMsOverride = 0;           // 0 -> use profile threshold
     int steadySampleMsOverride = 0;                  // 0 -> default 4000ms
     bool simulateIsolationUnavailable = false;       // for A03 preflight acceptance test
+    bool disableProcessTelemetry = false;            // for B02 visual-only driver capability boundary test
     std::atomic<bool> *cancelFlag = nullptr;
+    RunProgressCallbacks callbacks;
 };
 
 struct RunOutcome {

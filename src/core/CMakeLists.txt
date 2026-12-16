@@ -24,6 +24,10 @@ add_library(wineverity-core STATIC
     engine/display_driver_base.cpp
     engine/test_runner.h
     engine/test_runner.cpp
+    parity/image_diff.h
+    parity/image_diff.cpp
+    parity/parity_comparator.h
+    parity/parity_comparator.cpp
 )
 
 target_include_directories(wineverity-core PUBLIC

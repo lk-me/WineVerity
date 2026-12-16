@@ -90,3 +90,13 @@
   - **A05**：拒绝优雅关闭精确记录 `BASE-06=FAIL (GRACEFUL_EXIT_TIMEOUT)` 与回收前残留数，框架强制清理成功后 `cleanup_status=OK` 且不覆盖 `BASE-06` 失败结论。
   - **A06**：12 轮运行生成独立 `run_id` 与隔离报告目录，互不覆盖。
 - **里程碑结论**：**M1a（离线后台执行闭环）全部验收达标**；下一阶段进入 **M1b（Qt5 Widgets 树表与 P0–P3 筛选、`Xephyr` 前台可视化 + HUD、WPS 本地文档重开回读、Deepin/Spark 实包验证与双 Wine 记录对比）**。
+
+### M1b-1：跨记录对比引擎、`Xephyr` 前台驱动、Deepin/Spark 解析与后端单元测试（B02 / B03 / B05）
+- **实现文件**：
+  - `src/core/parity/image_diff.{h,cpp}`：零外部视觉库依赖的纯 Qt `QImage` 图像比对（64-bit 感知哈希 pHash / 汉明距离、标准 Wang SSIM、像素差异占比与三联并排差异高亮热力图生成，分辨率不一致时显式标为 `RESOLUTION_MISMATCH` 不可比）。
+  - `src/core/parity/parity_comparator.{h,cpp}`：按 `case_id` 对齐两份运行记录，先校验源包 SHA-256、入口 ID、模板版本与指标口径的可比性，再定位首个功能分歧并输出独立 `comparison_report.md`、`comparison_result.json` 与 `diff_images/`（绝不覆盖原始报告，单侧失败不盲目归因为 Wine 缺陷）。
+  - `src/drivers/display/xephyr_display_driver.{h,cpp}`：前台可视化嵌套 `Xephyr` 显示驱动（支持 `-parent <winId>` 嵌入 Qt 画布或独立嵌套窗口，复用 XCB/EWMH/XTest 全套接口）。
+  - `src/core/engine/test_runner.{h,cpp}` & `src/cli/main.cpp`：新增线程安全实时阶段/用例/截帧 HUD 回调、`disableProcessTelemetry` 视觉驱动能力边界支持（B02）及 `wineverity-cli compare` / `--display xephyr` 命令。
+  - `src/core/analyzer/package_analyzer.cpp`：补齐 Deepin/Spark `info.json` 与 `run.sh` (`BOTTLENAME`/`EXEC_PATH`/`files.7z`) 静态解析。
+  - `tests/unit/test_parity_and_compare.cpp`：覆盖 B02（模拟视觉驱动能力边界与缺测指标保 `null`）、B03（对齐分歧与替换数据不可比）、B05（图表图例偏移与三联差异图）及 Deepin/Spark 实包解析。
+- **验证结果**：`ctest` 4/4 后端单元测试零警告全绿通过（总耗时 1.37s）。

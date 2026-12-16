@@ -2,6 +2,8 @@ add_library(wineverity-drivers STATIC
     display/display_driver.h
     display/xvfb_display_driver.h
     display/xvfb_display_driver.cpp
+    display/xephyr_display_driver.h
+    display/xephyr_display_driver.cpp
 )
 
 target_include_directories(wineverity-drivers PUBLIC

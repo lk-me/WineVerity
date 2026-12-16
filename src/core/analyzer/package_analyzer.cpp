@@ -234,10 +234,33 @@ void inspectWrapperScript(const QString &scriptStagePath,
     } else if (vars.contains(QStringLiteral("BOTTLENAME")) || text.contains(QLatin1String("files.7z"))) {
         entry->layoutType = QStringLiteral("deepin_spark");
         entry->packageName = unquoteShellLiteral(vars.value(QStringLiteral("BOTTLENAME")));
-        entry->appRoot = unquoteShellLiteral(vars.value(QStringLiteral("APPDIR")));
+        if (entry->appRoot.isEmpty()) {
+            entry->appRoot = unquoteShellLiteral(vars.value(QStringLiteral("APPDIR")));
+        }
         entry->userDataExpr = vars.value(QStringLiteral("WINEPREFIX"));
         if (entry->wineBinExpr.isEmpty()) {
             entry->wineBinExpr = unquoteShellLiteral(vars.value(QStringLiteral("WINE_CMD")));
+        }
+        if (entry->winEntryPath.isEmpty() && vars.contains(QStringLiteral("EXEC_PATH"))) {
+            entry->winEntryPath = unquoteShellLiteral(vars.value(QStringLiteral("EXEC_PATH")));
+        }
+        // Inspect optional Deepin/Spark info.json in parent of files/
+        if (!stageRoot.isEmpty() && !entry->resolvedLauncher.isEmpty()) {
+            QDir d = QFileInfo(stageRoot + entry->resolvedLauncher).dir();
+            for (int up = 0; up < 2; ++up) {
+                const QString infoPath = d.filePath(QStringLiteral("info.json"));
+                if (QFileInfo(infoPath).isFile()) {
+                    QFile inf(infoPath);
+                    if (inf.open(QIODevice::ReadOnly)) {
+                        const QJsonObject obj = QJsonDocument::fromJson(inf.readAll()).object();
+                        if (entry->packageName.isEmpty()) entry->packageName = obj.value(QLatin1String("appid")).toString();
+                        if (entry->displayName.isEmpty()) entry->displayName = obj.value(QLatin1String("name")).toString();
+                        entry->appRoot = QLatin1Char('/') + QDir(stageRoot).relativeFilePath(d.absolutePath());
+                    }
+                    break;
+                }
+                if (!d.cdUp()) break;
+            }
         }
     } else {
         entry->layoutType = QStringLiteral("custom_script");

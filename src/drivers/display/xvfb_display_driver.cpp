@@ -118,28 +118,7 @@ bool XvfbDisplayDriver::connectXcb(QString *errorOut) {
     return true;
 }
 
-bool XvfbDisplayDriver::start(int width, int height, QString *errorOut) {
-    if (errorOut) errorOut->clear();
-    stop();
-
-    m_width = width;
-    m_height = height;
-
-    const QString xvfbBin = QStandardPaths::findExecutable(QStringLiteral("Xvfb"));
-    if (xvfbBin.isEmpty()) {
-        if (errorOut) *errorOut = QStringLiteral("Xvfb not found in PATH");
-        return false;
-    }
-
-    // Create auth file before starting Xvfb? We need display number from -displayfd first,
-    // OR pick a free display via a probe pipe and pass -auth. Since Xvfb writes displayfd after
-    // binding, we can create a generic wildcard cookie (or use xauth with display after picking
-    // an unused /tmp/.X11-unix/X<N> slot, or launch Xvfb with -auth and -displayfd after pre-populating).
-    // Best practice with -displayfd + -auth: probe an unused display slot or use a temporary auth.
-    // Even cleaner: generate xauth entry for display numbers 100..250 in task-private Xauthority,
-    // then let Xvfb pick display dynamically via -displayfd? Wait: Xvfb -displayfd picks lowest free
-    // display starting at 0! So pre-populating entries 0..99 in our task-private m_xauthPath lets
-    // Xvfb -displayfd AND -auth work seamlessly together without race conditions!
+bool XvfbDisplayDriver::prepareXauthAndPipe(int pipeFds[2], QString *errorOut) {
     QDir().mkpath(m_workDir);
     m_xauthPath = m_workDir + QStringLiteral("/Xauthority");
     QFile::remove(m_xauthPath);
@@ -169,14 +148,96 @@ bool XvfbDisplayDriver::start(int width, int height, QString *errorOut) {
         QFile::setPermissions(m_xauthPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     }
 
-    int pipeFds[2] = {-1, -1};
     if (::pipe(pipeFds) != 0) {
-        if (errorOut) *errorOut = QStringLiteral("pipe() failed for Xvfb -displayfd");
+        if (errorOut) *errorOut = QStringLiteral("pipe() failed for X server -displayfd");
         return false;
     }
-    // Keep write end inheritable by child Xvfb, mark read end CLOEXEC
     ::fcntl(pipeFds[0], F_SETFD, FD_CLOEXEC);
     ::fcntl(pipeFds[1], F_SETFD, 0);
+    return true;
+}
+
+bool XvfbDisplayDriver::finishServerStartup(int pipeReadFd, QString *errorOut) {
+    char dispBuf[32] = {};
+    QElapsedTimer timer;
+    timer.start();
+    ssize_t nread = 0;
+    ::fcntl(pipeReadFd, F_SETFL, O_NONBLOCK);
+    while (timer.elapsed() < 8000 && nread <= 0) {
+        nread = ::read(pipeReadFd, dispBuf, sizeof(dispBuf) - 1);
+        if (nread <= 0) {
+            if (m_xvfb.state() != QProcess::Running) break;
+            QThread::msleep(30);
+        }
+    }
+    ::close(pipeReadFd);
+
+    const QString dispNum = QString::fromLatin1(dispBuf, nread > 0 ? static_cast<int>(nread) : 0).trimmed();
+    bool okNum = false;
+    (void)dispNum.toInt(&okNum);
+    if (!okNum) {
+        stop();
+        if (errorOut) *errorOut = QStringLiteral("X server failed to report display number via -displayfd");
+        return false;
+    }
+    m_display = QStringLiteral(":") + dispNum;
+
+    const QString xauthBin = QStandardPaths::findExecutable(QStringLiteral("xauth"));
+    if (!xauthBin.isEmpty() && dispNum.toInt() >= 128) {
+        (void)createXauthCookie(dispNum, nullptr);
+    }
+
+    if (!connectXcb(errorOut)) {
+        stop();
+        return false;
+    }
+
+    const QString obBin = QStandardPaths::findExecutable(QStringLiteral("openbox"));
+    if (!obBin.isEmpty()) {
+        QProcessEnvironment obEnv = QProcessEnvironment::systemEnvironment();
+        obEnv.insert(QStringLiteral("DISPLAY"), m_display);
+        if (QFileInfo::exists(m_xauthPath)) {
+            obEnv.insert(QStringLiteral("XAUTHORITY"), m_xauthPath);
+        }
+        obEnv.insert(QStringLiteral("HOME"), m_workDir);
+        m_openbox.setProcessEnvironment(obEnv);
+        m_openbox.start(obBin, QStringList());
+        if (m_openbox.waitForStarted(3000)) {
+            QElapsedTimer wmTimer;
+            wmTimer.start();
+            auto *ewmh = static_cast<xcb_ewmh_connection_t *>(m_ewmh);
+            while (wmTimer.elapsed() < 3000) {
+                xcb_window_t wmWin = XCB_NONE;
+                if (xcb_ewmh_get_supporting_wm_check_reply(
+                        ewmh, xcb_ewmh_get_supporting_wm_check(ewmh, m_rootWin), &wmWin, nullptr)
+                    && wmWin != XCB_NONE) {
+                    break;
+                }
+                QThread::msleep(50);
+            }
+        }
+    }
+
+    return true;
+}
+
+bool XvfbDisplayDriver::start(int width, int height, QString *errorOut) {
+    if (errorOut) errorOut->clear();
+    stop();
+
+    m_width = width;
+    m_height = height;
+
+    const QString xvfbBin = QStandardPaths::findExecutable(QStringLiteral("Xvfb"));
+    if (xvfbBin.isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("Xvfb not found in PATH");
+        return false;
+    }
+
+    int pipeFds[2] = {-1, -1};
+    if (!prepareXauthAndPipe(pipeFds, errorOut)) {
+        return false;
+    }
 
     QStringList args{
         QStringLiteral("-displayfd"), QString::number(pipeFds[1]),
@@ -198,70 +259,7 @@ bool XvfbDisplayDriver::start(int width, int height, QString *errorOut) {
         return false;
     }
 
-    // Read display number with timeout using poll
-    char dispBuf[32] = {};
-    QElapsedTimer timer;
-    timer.start();
-    ssize_t nread = 0;
-    ::fcntl(pipeFds[0], F_SETFL, O_NONBLOCK);
-    while (timer.elapsed() < 8000 && nread <= 0) {
-        nread = ::read(pipeFds[0], dispBuf, sizeof(dispBuf) - 1);
-        if (nread <= 0) {
-            if (m_xvfb.state() != QProcess::Running) break;
-            QThread::msleep(30);
-        }
-    }
-    ::close(pipeFds[0]);
-
-    const QString dispNum = QString::fromLatin1(dispBuf, nread > 0 ? static_cast<int>(nread) : 0).trimmed();
-    bool okNum = false;
-    (void)dispNum.toInt(&okNum);
-    if (!okNum) {
-        stop();
-        if (errorOut) *errorOut = QStringLiteral("Xvfb failed to report display number via -displayfd");
-        return false;
-    }
-    m_display = QStringLiteral(":") + dispNum;
-
-    // Ensure auth entry exists for dispNum if >= 128
-    if (!xauthBin.isEmpty() && dispNum.toInt() >= 128) {
-        (void)createXauthCookie(dispNum, nullptr);
-    }
-
-    if (!connectXcb(errorOut)) {
-        stop();
-        return false;
-    }
-
-    // Start independent lightweight window manager (openbox) inside this Xvfb display
-    const QString obBin = QStandardPaths::findExecutable(QStringLiteral("openbox"));
-    if (!obBin.isEmpty()) {
-        QProcessEnvironment obEnv = QProcessEnvironment::systemEnvironment();
-        obEnv.insert(QStringLiteral("DISPLAY"), m_display);
-        if (QFileInfo::exists(m_xauthPath)) {
-            obEnv.insert(QStringLiteral("XAUTHORITY"), m_xauthPath);
-        }
-        obEnv.insert(QStringLiteral("HOME"), m_workDir);
-        m_openbox.setProcessEnvironment(obEnv);
-        m_openbox.start(obBin, QStringList());
-        if (m_openbox.waitForStarted(3000)) {
-            // Wait up to 3s for EWMH _NET_SUPPORTING_WM_CHECK readiness
-            QElapsedTimer wmTimer;
-            wmTimer.start();
-            auto *ewmh = static_cast<xcb_ewmh_connection_t *>(m_ewmh);
-            while (wmTimer.elapsed() < 3000) {
-                xcb_window_t wmWin = XCB_NONE;
-                if (xcb_ewmh_get_supporting_wm_check_reply(
-                        ewmh, xcb_ewmh_get_supporting_wm_check(ewmh, m_rootWin), &wmWin, nullptr)
-                    && wmWin != XCB_NONE) {
-                    break;
-                }
-                QThread::msleep(50);
-            }
-        }
-    }
-
-    return true;
+    return finishServerStartup(pipeFds[0], errorOut);
 }
 
 void XvfbDisplayDriver::stop() {

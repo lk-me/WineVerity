@@ -34,7 +34,9 @@ public:
     bool sendClick(int x, int y, int button = 1) override;
     void releaseAllKeys() override;
 
-private:
+protected:
+    bool prepareXauthAndPipe(int pipeFds[2], QString *errorOut);
+    bool finishServerStartup(int pipeReadFd, QString *errorOut);
     bool createXauthCookie(const QString &dispNum, QString *errorOut);
     bool connectXcb(QString *errorOut);
     QString queryWindowTitle(quint32 win);

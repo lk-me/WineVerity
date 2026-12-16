@@ -143,6 +143,9 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         if (!evidence.isEmpty()) ev.insert(QStringLiteral("evidence"), evidence);
         QString ignored;
         (void)ReportWriter::appendEvent(outcome.reportDir, ev, &ignored);
+        if (opts.callbacks.onStage) {
+            opts.callbacks.onStage(stage, detail.isEmpty() ? status : detail);
+        }
     };
 
     res.verificationScope = QJsonObject{
@@ -290,8 +293,10 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         for (const QString &c : display->capabilities()) s.insert(c);
         s.insert(QStringLiteral("sandbox_l1"));
         s.insert(QStringLiteral("package_manifest"));
-        s.insert(QStringLiteral("process_monitor"));
-        s.insert(QStringLiteral("memory_telemetry"));
+        if (!opts.disableProcessTelemetry) {
+            s.insert(QStringLiteral("process_monitor"));
+            s.insert(QStringLiteral("memory_telemetry"));
+        }
         s.insert(QStringLiteral("task_filesystem"));
         return s;
     }();
@@ -326,6 +331,9 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
     auto recordCase = [&](const CaseResult &cr) {
         statusById.insert(cr.caseId, cr.status);
         res.cases.append(cr);
+        if (opts.callbacks.onCaseUpdated) {
+            opts.callbacks.onCaseUpdated(cr);
+        }
         emitEvent(QStringLiteral("execute"), cr.caseId, {}, toString(cr.status),
                   cr.reasonCode, cr.detail, cr.evidencePaths.isEmpty() ? QString() : cr.evidencePaths.first());
     };
@@ -458,6 +466,9 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                     res.telemetry.firstReadyMs = launchTimer.elapsed();
                     const QString shot = saveScreenshot(outcome.reportDir, QStringLiteral("base02_first_ready"), frame);
                     if (!shot.isEmpty()) readyEvidence.append(shot);
+                    if (opts.callbacks.onFrame) {
+                        opts.callbacks.onFrame(frame, HudEvent{QStringLiteral("BASE-02"), w.title, w.geometry, false});
+                    }
                     break;
                 } else {
                     hadBlankOnlyThisTick = true;
@@ -527,6 +538,14 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                       QStringLiteral("Non-blank business window ready within %1 ms").arg(readyTimeoutMs),
                       readyFailReason, readyEvidence);
         }
+    }
+
+    // Visual-only driver (B02): never fabricate zeroed process metrics when process_monitor is absent
+    if (opts.disableProcessTelemetry) {
+        res.telemetry.hasRss = false;
+        res.telemetry.hasPss = false;
+        res.telemetry.pssUnavailableReason = QStringLiteral("process_monitor_not_available_on_driver");
+        res.telemetry.hasCpu = false;
     }
 
     // ==================== 5. EXECUTE REMAINING CASES (EXCEPT BASE-06) ====================
@@ -705,6 +724,9 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                     const QImage frame = display->captureWindow(mainWindow.windowId);
                     const QString ev = saveScreenshot(outcome.reportDir, tag, frame);
                     if (!ev.isEmpty()) caseEv.append(ev);
+                    if (opts.callbacks.onFrame) {
+                        opts.callbacks.onFrame(frame, HudEvent{spec.caseId, spec.name, mainWindow.geometry, false});
+                    }
                 } else if (st.action == QLatin1String("assert_frame_not_blank")) {
                     const QImage frame = display->captureWindow(mainWindow.windowId);
                     const auto b = IDisplayDriver::analyzeBlankness(frame);
@@ -785,6 +807,9 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         } else if (statusById.value(QStringLiteral("BASE-02"), CaseStatus::Blocked) != CaseStatus::Pass) {
             recordCase(makeCaseResult(*base06Spec, CaseStatus::Blocked, QStringLiteral("UPSTREAM_FAILED"),
                                       QStringLiteral("Blocked because BASE-02 did not pass"), 0));
+        } else if (opts.disableProcessTelemetry) {
+            recordCase(makeCaseResult(*base06Spec, CaseStatus::Blocked, QStringLiteral("CAPABILITY_MISSING"),
+                                      QStringLiteral("Missing required capability: process_monitor"), 0));
         } else {
             const int exitTimeoutMs = (opts.gracefulExitTimeoutMsOverride > 0)
                 ? opts.gracefulExitTimeoutMsOverride

@@ -1,0 +1,67 @@
+#pragma once
+
+#include "parity/image_diff.h"
+
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QList>
+#include <QString>
+
+namespace wv {
+
+struct CaseComparisonItem {
+    QString caseId;
+    QString name;
+    QString severity;
+    QString statusA;
+    QString statusB;
+    QString reasonA;
+    QString reasonB;
+    QString classification; // "MATCH_PASS", "MATCH_FAIL", "DIVERGED_A_FAIL", "DIVERGED_B_FAIL", "INCOMPLETE_SIDE", "NON_COMPARABLE"
+    bool visualComparable = false;
+    QString visualNonComparableReason;
+    double visualSsim = 0.0;
+    double visualDiffRatio = 0.0;
+    QString diffImageRelPath;
+
+    QJsonObject toJson() const;
+};
+
+struct ComparisonReport {
+    QString schemaVersion = QStringLiteral("0.2");
+    QString runIdA;
+    QString runIdB;
+    QString reportDirA;
+    QString reportDirB;
+    QString envSummaryA;
+    QString envSummaryB;
+
+    bool functionalComparable = false;
+    QString functionalNonComparableReason;
+    bool visualComparable = false;
+    QString visualNonComparableReason;
+    bool performanceComparable = false;
+    QString performanceNonComparableReason;
+
+    QString firstDivergenceCaseId;
+    QString firstDivergenceDetail;
+    QString attributionNote; // Never auto-attributes single-side failure to Wine bug without verified comparability
+
+    QJsonObject performanceComparison;
+    QList<CaseComparisonItem> cases;
+
+    QJsonObject toJson() const;
+};
+
+class ParityComparator {
+public:
+    static bool compareRuns(const QString &reportDirA,
+                            const QString &reportDirB,
+                            const QString &outputDir,
+                            ComparisonReport *reportOut,
+                            QString *errorOut);
+
+    static QString renderMarkdown(const ComparisonReport &report);
+};
+
+} // namespace wv

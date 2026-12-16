@@ -1,7 +1,9 @@
 #include "analyzer/package_analyzer.h"
 #include "arch/arch_probe.h"
+#include "display/xephyr_display_driver.h"
 #include "display/xvfb_display_driver.h"
 #include "engine/test_runner.h"
+#include "parity/parity_comparator.h"
 #include "report/report_writer.h"
 
 #include <QCoreApplication>
@@ -29,7 +31,9 @@ void printUsage() {
         "  wineverity-cli --version\n"
         "  wineverity-cli probe-host\n"
         "  wineverity-cli analyze <path-to-deb|desktop|sh|exe>\n"
+        "  wineverity-cli compare <report_dir_a> <report_dir_b> [--out <dir>] [--json]\n"
         "  wineverity-cli run <input> [options]\n"
+        "    --display <xvfb|xephyr>     Display backend (default: xvfb)\n"
         "    --entry <entry_id>          Select candidate entry when package has multiple entries\n"
         "    --profile <profile_id>      Override domain profile (e.g. PROFILE_UTILITY_TOOL)\n"
         "    --profiles-dir <dir>        Directory containing profile JSON templates\n"
@@ -110,6 +114,37 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (args[1] == QLatin1String("compare")) {
+        if (args.size() < 4) {
+            std::fputs("ERROR: compare requires <report_dir_a> <report_dir_b>\n", stderr);
+            return 2;
+        }
+        QString outDir;
+        bool jsonMode = false;
+        for (int i = 4; i < args.size(); ++i) {
+            if (args[i] == QLatin1String("--out") && i + 1 < args.size()) {
+                outDir = args[++i];
+            } else if (args[i] == QLatin1String("--json")) {
+                jsonMode = true;
+            }
+        }
+        wv::ComparisonReport rep;
+        QString err;
+        if (!wv::ParityComparator::compareRuns(args[2], args[3], outDir, &rep, &err)) {
+            printJson(QJsonObject{{"ok", false}, {"error", err}});
+            return 1;
+        }
+        if (jsonMode) {
+            QJsonObject out = rep.toJson();
+            out.insert(QStringLiteral("ok"), true);
+            printJson(out);
+        } else {
+            const QByteArray md = wv::ParityComparator::renderMarkdown(rep).toUtf8();
+            std::fwrite(md.constData(), 1, static_cast<size_t>(md.size()), stdout);
+        }
+        return 0;
+    }
+
     if (args[1] == QLatin1String("run")) {
         if (args.size() < 3) {
             std::fputs("ERROR: run requires an input path\n", stderr);
@@ -120,6 +155,7 @@ int main(int argc, char **argv) {
         opts.profilesDir = resolveDefaultProfilesDir();
         opts.cancelFlag = &g_cancelFlag;
         bool jsonMode = false;
+        QString displayBackend = QStringLiteral("xvfb");
 
         for (int i = 3; i < args.size(); ++i) {
             const QString &a = args[i];
@@ -132,7 +168,9 @@ int main(int argc, char **argv) {
                 return true;
             };
 
-            if (a == QLatin1String("--entry")) {
+            if (a == QLatin1String("--display")) {
+                if (!nextVal(&displayBackend)) return 2;
+            } else if (a == QLatin1String("--entry")) {
                 if (!nextVal(&opts.entryId)) return 2;
             } else if (a == QLatin1String("--profile")) {
                 if (!nextVal(&opts.explicitProfileId)) return 2;
@@ -174,7 +212,10 @@ int main(int argc, char **argv) {
             }
         }
 
-        wv::TestRunner runner([](const QString &workDir) -> wv::IDisplayDriver * {
+        wv::TestRunner runner([displayBackend](const QString &workDir) -> wv::IDisplayDriver * {
+            if (displayBackend.compare(QLatin1String("xephyr"), Qt::CaseInsensitive) == 0) {
+                return new wv::XephyrDisplayDriver(workDir);
+            }
             return new wv::XvfbDisplayDriver(workDir);
         });
         const wv::RunOutcome outcome = runner.run(opts);
