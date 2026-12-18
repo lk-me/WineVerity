@@ -46,6 +46,11 @@ public:
     // Optional pre-extracted read-only rootfs from PreparedPackage cache (never mutated or deleted by cleanup).
     void setPreparedRootfsDir(const QString &rootfsDir);
 
+    // F9: Controlled installed-/opt mode (--use-installed-opt) — ro-binds host installed appRoot
+    // (preserving dpkg postinst xattrs like user.WINEREPARSE) while keeping containers/HOME/XDG isolated.
+    void setUseInstalledAppRoot(bool enabled) { m_useInstalledAppRoot = enabled; }
+    bool useInstalledAppRoot() const { return m_useInstalledAppRoot; }
+
     // Phase 4: Separate bounded diagnostic Wine API tracing (+relay,+timestamp) from normal runs.
     void setWineApiTrace(bool enabled, const QStringList &modules = {});
     bool wineApiTraceEnabled() const { return m_wineApiTraceEnabled; }
@@ -92,6 +97,7 @@ private:
     bool m_prepared = false;
     bool m_cleanedUp = false;
     bool m_usingExternalRootfs = false;
+    bool m_useInstalledAppRoot = false;
     bool m_wineApiTraceEnabled = false;
     QStringList m_wineApiTraceModules;
     QString m_templateSnapshotHash;

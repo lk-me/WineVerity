@@ -95,7 +95,12 @@ int RunSession::resolvedReadyTimeoutMs(int stepTimeoutMs) const {
     if (crossArch) {
         return std::max(stepTimeoutMs, m_outcome.result.plan.thresholds.crossArchReadyTimeoutMs);
     }
-    return (stepTimeoutMs > 0) ? stepTimeoutMs : m_outcome.result.plan.thresholds.readyTimeoutMs;
+    // F10: Honor profile-level ready_timeout_ms (e.g. 120000 ms for Office) over L0 baseline step default (30000 ms)
+    const int profTimeout = m_outcome.result.plan.thresholds.readyTimeoutMs;
+    if (profTimeout > 0) {
+        return std::max(stepTimeoutMs, profTimeout);
+    }
+    return (stepTimeoutMs > 0) ? stepTimeoutMs : 30000;
 }
 
 int RunSession::resolvedStableWindowMs() const {
@@ -126,6 +131,14 @@ void RunSession::applyRuntimeOverridesToFrozenPlan() {
     if (m_options.readyTimeoutMsOverride > 0) {
         plan.thresholds.readyTimeoutMs = m_options.readyTimeoutMsOverride;
         ov.insert(QStringLiteral("ready_timeout_ms_override"), m_options.readyTimeoutMsOverride);
+    }
+    if (m_options.stableWindowMsOverride >= 0) {
+        plan.thresholds.stableWindowMs = m_options.stableWindowMsOverride;
+        ov.insert(QStringLiteral("stable_window_ms_override"), m_options.stableWindowMsOverride);
+    }
+    if (m_options.maxAutoRelaunchOverride >= 0) {
+        plan.thresholds.maxAutoRelaunch = m_options.maxAutoRelaunchOverride;
+        ov.insert(QStringLiteral("max_auto_relaunch_override"), m_options.maxAutoRelaunchOverride);
     }
     if (m_options.gracefulExitTimeoutMsOverride > 0) {
         plan.thresholds.gracefulExitTimeoutMs = m_options.gracefulExitTimeoutMsOverride;

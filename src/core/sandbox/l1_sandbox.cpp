@@ -2,6 +2,7 @@
 
 #include "analyzer/desktop_parser.h"
 #include "monitor/telemetry_monitor.h"
+#include "sandbox/prepared_package.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -346,7 +347,10 @@ bool L1Sandbox::prepare(const AppManifest &manifest,
                           QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
 
     if (manifest.inputType == QLatin1String("deb")) {
-        if (!m_usingExternalRootfs) {
+        const bool bindInstalledOpt = m_useInstalledAppRoot
+                                      && !entry.appRoot.isEmpty()
+                                      && QFileInfo(entry.appRoot).isDir();
+        if (!bindInstalledOpt && !m_usingExternalRootfs) {
             QProcess dpkg;
             dpkg.start(QStringLiteral("dpkg-deb"), {QStringLiteral("-x"), manifest.inputPath, m_paths.rootfsDir});
             if (!dpkg.waitForStarted(5000) || !dpkg.waitForFinished(180000) || dpkg.exitCode() != 0) {
@@ -357,6 +361,8 @@ bool L1Sandbox::prepare(const AppManifest &manifest,
                 }
                 return false;
             }
+            // F9: Restore declared user.WINEREPARSE xattrs safely from DEBIAN/postinst
+            (void)PreparedPackage::restoreXattrsFromDeb(manifest.inputPath, m_paths.rootfsDir);
             // Pre-create mountpoint directory inside read-only appRoot so bwrap can --bind writable containers over it
             if (entry.layoutType == QLatin1String("exeharbor")
                 && entry.releaseMode != QLatin1String("home_xdg")
@@ -365,7 +371,10 @@ bool L1Sandbox::prepare(const AppManifest &manifest,
             }
         }
         if (!entry.templatePath.isEmpty()) {
-            m_templateSnapshotHash = hashDirectoryListing(m_paths.rootfsDir + entry.templatePath);
+            const QString tplRoot = bindInstalledOpt
+                ? entry.templatePath
+                : (m_paths.rootfsDir + entry.templatePath);
+            m_templateSnapshotHash = hashDirectoryListing(tplRoot);
         }
     }
 
@@ -440,23 +449,33 @@ bool L1Sandbox::buildLaunchCommand(const AppManifest &manifest,
         bwrapArgs << QStringLiteral("--ro-bind") << xauthFile << xauthFile;
     }
 
-    // Mount extracted deb paths at their exact installed absolute paths
+    // Mount extracted deb paths (or host installed /opt root in controlled --use-installed-opt mode) at exact absolute paths
     if (manifest.inputType == QLatin1String("deb")) {
-        if (!entry.appRoot.isEmpty() && QFileInfo(m_paths.rootfsDir + entry.appRoot).isDir()) {
+        const bool bindInstalledOpt = m_useInstalledAppRoot
+                                      && !entry.appRoot.isEmpty()
+                                      && QFileInfo(entry.appRoot).isDir();
+        const QString appRootSrc = bindInstalledOpt
+            ? entry.appRoot
+            : (m_paths.rootfsDir + entry.appRoot);
+        if (!entry.appRoot.isEmpty() && QFileInfo(appRootSrc).isDir()) {
             bwrapArgs << QStringLiteral("--ro-bind")
-                      << (m_paths.rootfsDir + entry.appRoot)
+                      << appRootSrc
                       << entry.appRoot;
             // ExeHarbor absolute container release path: bind writable task containers dir
             if (entry.layoutType == QLatin1String("exeharbor") && entry.releaseMode != QLatin1String("home_xdg")) {
-                bwrapArgs << QStringLiteral("--bind")
-                          << m_paths.containersDir
-                          << (entry.appRoot + QStringLiteral("/containers"));
+                if (!bindInstalledOpt || QFileInfo(entry.appRoot + QStringLiteral("/containers")).isDir()) {
+                    bwrapArgs << QStringLiteral("--bind")
+                              << m_paths.containersDir
+                              << (entry.appRoot + QStringLiteral("/containers"));
+                }
             }
             // R7: In bounded diagnostic trace mode, overlay a sandbox-local user.reg with Wine RelayInclude
             // over template/user.reg (WITHOUT modifying host/cache template!) so wineboot & app emit only
             // targeted module calls instead of ~900 MB of unfiltered boot spam.
             if (m_wineApiTraceEnabled && !entry.templatePath.isEmpty()) {
-                const QString hostTplUserReg = m_paths.rootfsDir + entry.templatePath + QStringLiteral("/user.reg");
+                const QString hostTplUserReg = bindInstalledOpt
+                    ? (entry.templatePath + QStringLiteral("/user.reg"))
+                    : (m_paths.rootfsDir + entry.templatePath + QStringLiteral("/user.reg"));
                 if (QFileInfo(hostTplUserReg).isFile()) {
                     const QString diagUserReg = m_paths.logsDir + QStringLiteral("/diagnostic_user.reg");
                     if (writeDiagnosticRelayUserReg(hostTplUserReg, diagUserReg,
@@ -652,7 +671,13 @@ bool L1Sandbox::verifyTemplateUntouched(const CandidateEntry &entry) const {
     if (m_templateSnapshotHash.isEmpty() || entry.templatePath.isEmpty()) {
         return true;
     }
-    return hashDirectoryListing(m_paths.rootfsDir + entry.templatePath) == m_templateSnapshotHash;
+    const bool bindInstalledOpt = m_useInstalledAppRoot
+                                  && !entry.appRoot.isEmpty()
+                                  && QFileInfo(entry.appRoot).isDir();
+    const QString tplRoot = bindInstalledOpt
+        ? entry.templatePath
+        : (m_paths.rootfsDir + entry.templatePath);
+    return hashDirectoryListing(tplRoot) == m_templateSnapshotHash;
 }
 
 CleanupStatus L1Sandbox::cleanup(bool retainDebugDir, QString *detailOut) {

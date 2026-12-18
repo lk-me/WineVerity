@@ -236,6 +236,7 @@ StepResult GuiLifecycle::prepareSandbox(const StepSpec &step,
     if (!session.preparedRootfsDir.isEmpty()) {
         session.sandbox().setPreparedRootfsDir(session.preparedRootfsDir);
     }
+    session.sandbox().setUseInstalledAppRoot(session.options().useInstalledAppRoot);
 
     QString prepRc, prepErr;
     if (!session.sandbox().prepare(session.result().manifest, session.selectedEntry, &prepRc, &prepErr)) {
@@ -456,6 +457,18 @@ StepResult GuiLifecycle::waitBusinessReady(const StepSpec &step,
     const bool excludeBlank = step.params.value(QLatin1String("exclude_blank")).toBool(true);
     const int stepTimeoutMs = step.params.value(QLatin1String("timeout_ms")).toInt(session.result().plan.thresholds.readyTimeoutMs);
     const int timeoutMs = session.resolvedReadyTimeoutMs(stepTimeoutMs);
+    const QString timeoutSource = (session.options().readyTimeoutMsOverride > 0)
+        ? QStringLiteral("override")
+        : ((session.result().plan.thresholds.readyTimeoutMs > stepTimeoutMs
+            || session.result().hostEnv.translator != QLatin1String("none"))
+               ? QStringLiteral("profile")
+               : QStringLiteral("step_default"));
+    if (attempt == 1) {
+        session.result().telemetry.effectiveReadyTimeoutMs = timeoutMs;
+        session.result().telemetry.readyTimeoutSource = timeoutSource;
+    }
+    sr.extra.insert(QStringLiteral("effective_ready_timeout_ms"), timeoutMs);
+    sr.extra.insert(QStringLiteral("ready_timeout_source"), timeoutSource);
 
     sr.expected = QStringLiteral("Candidate window mapped%1%2 within %3 ms (attempt=%4)")
                       .arg(excludeSplash ? QStringLiteral(" (excluding splash)") : QString(),
@@ -635,19 +648,32 @@ StepResult GuiLifecycle::waitBusinessReady(const StepSpec &step,
         if (session.sawOnlyBlankWindow) {
             failReason = QStringLiteral("BLANK_WINDOW_NOT_READY");
             failDetail = QStringLiteral("Window mapped but remained blank/solid-color until timeout (%1 ms, attempt=%2)").arg(timeoutMs).arg(attempt);
+        } else if (session.sawSplashWindow || session.sawAnyMappedWindow) {
+            // F10: Distinguish unstable/splash window timeout from total absence of windows
+            failReason = QStringLiteral("READY_TIMEOUT_UNSTABLE_WINDOW");
+            failDetail = QStringLiteral("Window/splash appeared but never satisfied ready conditions within %1 ms (attempt=%2)").arg(timeoutMs).arg(attempt);
         } else {
-            failReason = QStringLiteral("READY_TIMEOUT");
-            failDetail = QStringLiteral("Timed out waiting %1 ms for candidate ready window (attempt=%2)").arg(timeoutMs).arg(attempt);
+            failReason = QStringLiteral("READY_TIMEOUT_NO_WINDOW");
+            failDetail = QStringLiteral("No application window ever mapped within %1 ms (attempt=%2)").arg(timeoutMs).arg(attempt);
         }
     } else if (failReason == QLatin1String("PROCESS_EXITED_BEFORE_READY")) {
-        // Surface actionable Wine stderr diagnostics (e.g. missing DLL / broken NTFS reparse point) directly in BASE-02 detail
+        // Surface actionable Wine stderr diagnostics & F9 xattr detection directly in BASE-02 detail
         QFile wf(session.sandbox().paths().wineLogPath);
         if (wf.open(QIODevice::ReadOnly)) {
             if (wf.size() > 32768) wf.seek(wf.size() - 32768);
-            const QStringList lines = QString::fromUtf8(wf.readAll()).split('\n');
+            const QString rawTail = QString::fromUtf8(wf.readAll());
+            const QStringList lines = rawTail.split('\n');
             QStringList keyErrs;
+            bool sawReparseXattrErr = false;
             for (const QString &raw : lines) {
                 const QString l = raw.trimmed();
+                if (l.contains(QLatin1String("resolve_reparse_point"), Qt::CaseInsensitive)
+                    || l.contains(QLatin1String("user.WINEREPARSE"), Qt::CaseInsensitive)
+                    || (l.contains(QLatin1String("AppVIsvSubsystems"), Qt::CaseInsensitive)
+                        && (l.contains(QLatin1String("c0000135"), Qt::CaseInsensitive)
+                            || l.contains(QLatin1String("not found"), Qt::CaseInsensitive)))) {
+                    sawReparseXattrErr = true;
+                }
                 if (l.contains(QLatin1String("err:module:"))
                     || l.contains(QLatin1String("err:file:resolve_reparse_point"))
                     || l.contains(QLatin1String("status c0000135"))
@@ -658,6 +684,10 @@ StepResult GuiLifecycle::waitBusinessReady(const StepSpec &step,
             if (!keyErrs.isEmpty()) {
                 const QString excerpt = PrivacyGuard::redactText(keyErrs.mid(std::max(0, keyErrs.size() - 3)).join(QStringLiteral(" | "))).left(360);
                 failDetail += QStringLiteral(" [wine_err: %1]").arg(excerpt);
+            }
+            if (sawReparseXattrErr) {
+                failReason = QStringLiteral("WINE_REPARSE_XATTR_MISSING");
+                failDetail += QStringLiteral(" | 修复建议: 包内 NTFS reparse 点缺少 user.WINEREPARSE xattr；请确认缓存目录所在文件系统支持 user.* xattr 或使用 --use-installed-opt 运行已安装 /opt 目录。");
             }
         }
     }
@@ -871,8 +901,10 @@ StepResult GuiLifecycle::assertWindowReady(const StepSpec &step,
     sr.assertionExecuted = true;
     sr.outcome = StepOutcome::Fail;
     if (lastWin.windowId == 0) {
-        sr.reasonCode = QStringLiteral("READY_TIMEOUT");
-        sr.observed = QStringLiteral("No mapped candidate business window within %1 ms (attempt=%2)").arg(timeoutMs).arg(attempt);
+        sr.reasonCode = (session.sawSplashWindow || session.sawAnyMappedWindow)
+            ? QStringLiteral("READY_TIMEOUT_UNSTABLE_WINDOW")
+            : QStringLiteral("READY_TIMEOUT_NO_WINDOW");
+        sr.observed = QStringLiteral("No stable business window met ready criteria within %1 ms (attempt=%2)").arg(timeoutMs).arg(attempt);
     } else if (!lastNonBlank) {
         sr.reasonCode = QStringLiteral("BLANK_WINDOW_NOT_READY");
         sr.observed = QStringLiteral("Window '%1' (%2x%3) remained blank after %4 ms (attempt=%5)")

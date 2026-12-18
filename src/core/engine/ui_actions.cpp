@@ -4,6 +4,7 @@
 #include "engine/lifecycle_strategy.h"
 #include "parity/image_diff.h"
 #include "probe/control_probe.h"
+#include "probe/locator_chain.h"
 #include "util/qt_compat.h"
 
 #include <QColor>
@@ -1027,86 +1028,123 @@ StepResult UiActions::click(const StepSpec &step,
         x = r.center().x();
         y = r.center().y();
     } else if (hasSemanticTarget) {
-        // R9: Semantic targets MUST be uniquely relocated via live control probe; NEVER fall back to stale x/y!
+        // A4 + R9: Resolve semantic click via ordered LocatorChain
+        // (win32_control_tree -> keytips_accelerator -> offline_ocr -> vision_som);
+        // NEVER fall back to stale x/y coordinates and NEVER bypass ambiguous/destructive rejection!
         const int timeoutMs = step.params.value(QLatin1String("timeout_ms")).toInt(5000);
+        ControlTreeSnapshot liveTree;
         IControlProbe *probe = session.controlProbe();
-        if (!probe || !probe->isAvailable()) {
+        if (probe && probe->isAvailable()) {
+            liveTree = probe->probe(session, timeoutMs);
+        }
+
+        LocatorTarget locTarget;
+        locTarget.targetName = targetName;
+        locTarget.targetRole = targetRole;
+        locTarget.targetClass = targetClass;
+        locTarget.targetPath = targetPath;
+        locTarget.preferredLocator = step.params.value(QLatin1String("preferred_locator")).toString().trimmed();
+        locTarget.officeVersionHint = QStringLiteral("%1 %2").arg(session.result().appName, session.result().appVersion).trimmed();
+        locTarget.uiLanguageHint = step.params.value(QLatin1String("ui_language")).toString().trimmed();
+
+        LocatorContext locCtx;
+        locCtx.display = display;
+        locCtx.windowId = session.mainWindow.windowId;
+        locCtx.windowGeometry = session.mainWindow.geometry;
+        locCtx.windowTitle = session.mainWindow.title;
+        locCtx.controlTree = liveTree.valid ? &liveTree : nullptr;
+        locCtx.keytipsMap = session.result().plan.keytipsMap;
+        locCtx.capabilities = session.runtimeCapabilities;
+        locCtx.aiGateway = session.aiGateway();
+        locCtx.cancelFlag = session.options().cancelFlag;
+
+        const LocatorMatch lm = LocatorChain::locate(locTarget, locCtx);
+        sr.locatorUsed = lm.strategyUsed;
+        sr.locatorConfidence = lm.confidence;
+        if (!lm.strategyUsed.isEmpty()) {
+            ctx.lastLocatorUsed = lm.strategyUsed;
+            ctx.lastLocatorConfidence = lm.confidence;
+        }
+
+        if (lm.ambiguous || lm.destructive) {
             sr.durationMs = t.elapsed();
             sr.outcome = StepOutcome::Blocked;
-            sr.reasonCode = QStringLiteral("CONTROL_PROBE_UNAVAILABLE");
-            sr.expected = QStringLiteral("Relocate semantic target (name='%1', role='%2', class='%3') via control probe")
+            sr.reasonCode = lm.reasonCode;
+            sr.expected = QStringLiteral("Unique non-destructive control matching name='%1', role='%2', class='%3'")
                               .arg(targetName, targetRole, targetClass);
-            sr.observed = QStringLiteral("Control probe unavailable; refused to fall back to stale coordinates");
+            sr.observed = lm.detail;
             return sr;
         }
-        const ControlTreeSnapshot tree = probe->probe(session, timeoutMs);
-        if (!tree.valid) {
+
+        if (lm.ok && lm.executedDirectly) {
+            // KeyTips accelerator already dispatched & step-verified the action
+            ctx.hadInteractiveAction = true;
+            sr.dispatchStatus = DispatchStatus::Dispatched;
+            if (lm.verified) {
+                ctx.hadObservableBusinessEffect = true;
+                sr.verificationStatus = VerificationStatus::Verified;
+            } else {
+                sr.verificationStatus = VerificationStatus::Unverified;
+            }
             sr.durationMs = t.elapsed();
-            sr.outcome = StepOutcome::Blocked;
-            sr.reasonCode = QStringLiteral("CONTROL_PROBE_FAILED");
-            sr.expected = QStringLiteral("Relocate semantic target (name='%1', role='%2', class='%3')")
-                              .arg(targetName, targetRole, targetClass);
-            sr.observed = QStringLiteral("Control probe failed: %1; refused to fall back to stale coordinates").arg(tree.error);
+            sr.outcome = StepOutcome::Pass;
+            sr.observed = lm.detail;
+            sr.extra = QJsonObject{
+                {"locator_used", lm.strategyUsed},
+                {"locator_confidence", lm.confidence},
+                {"keytips_steps", toJsonStringArray(lm.keytipStepLogs)},
+                {"tried_strategies", toJsonStringArray(lm.triedStrategies)},
+                {"business_effect_observed", lm.verified},
+            };
             return sr;
         }
-        QList<ControlNode> matches;
-        for (const auto &w : tree.windows) {
-            for (const auto &c : w.controls) {
-                if (!c.visible || !c.enabled || !c.rect.isValid()) continue;
-                if (!targetName.isEmpty() && c.name.trimmed().compare(targetName, Qt::CaseInsensitive) != 0) continue;
-                if (!targetRole.isEmpty() && c.role.trimmed().compare(targetRole, Qt::CaseInsensitive) != 0) continue;
-                if (!targetClass.isEmpty() && c.className.trimmed().compare(targetClass, Qt::CaseInsensitive) != 0) continue;
-                if (!targetPath.isEmpty()
-                    && c.fullUiPath().compare(targetPath, Qt::CaseInsensitive) != 0
-                    && c.parentPath.trimmed().compare(targetPath, Qt::CaseInsensitive) != 0) {
-                    continue;
-                }
-                matches.append(c);
+
+        if (!lm.ok) {
+            if (lm.unverified) {
+                // Action was dispatched (e.g. KeyTips Alt) but failed verification -> mark unverified so F5 reports DISPATCHED_UNVERIFIED
+                ctx.hadInteractiveAction = true;
+                sr.dispatchStatus = DispatchStatus::Dispatched;
+                sr.verificationStatus = VerificationStatus::Unverified;
+                sr.durationMs = t.elapsed();
+                sr.outcome = StepOutcome::Pass;
+                sr.reasonCode = lm.reasonCode;
+                sr.observed = lm.detail;
+                sr.extra = QJsonObject{
+                    {"locator_used", lm.strategyUsed},
+                    {"locator_confidence", lm.confidence},
+                    {"keytips_steps", toJsonStringArray(lm.keytipStepLogs)},
+                    {"tried_strategies", toJsonStringArray(lm.triedStrategies)},
+                    {"business_effect_observed", false},
+                };
+                return sr;
             }
-        }
-        // Fallback for owner-drawn OCR controls (e.g. Office Ribbon under Wine) when doc path prefix differs
-        // from visual OCR band label ("顶部选项卡" / "功能区"), while STILL enforcing strict unique name match!
-        if (matches.isEmpty() && !targetName.isEmpty() && !targetPath.isEmpty()) {
-            for (const auto &w : tree.windows) {
-                for (const auto &c : w.controls) {
-                    if (c.sourceLayer != QLatin1String("ocr")) continue;
-                    if (!c.visible || !c.enabled || !c.rect.isValid()) continue;
-                    if (c.name.trimmed().compare(targetName, Qt::CaseInsensitive) == 0) {
-                        matches.append(c);
-                    }
-                }
-            }
-        }
-        if (matches.isEmpty()) {
             sr.durationMs = t.elapsed();
             sr.outcome = StepOutcome::Blocked;
-            sr.reasonCode = QStringLiteral("CLICK_TARGET_NOT_FOUND");
+            const bool probeMissing = (!probe || !probe->isAvailable())
+                                      && session.result().plan.keytipsMap.isEmpty()
+                                      && !session.runtimeCapabilities.offlineOcrAvailable
+                                      && !session.runtimeCapabilities.visionModelAvailable;
+            if (probeMissing) {
+                sr.reasonCode = QStringLiteral("CONTROL_PROBE_UNAVAILABLE");
+            } else if (!liveTree.valid && probe && probe->isAvailable()
+                       && session.result().plan.keytipsMap.isEmpty()
+                       && !session.runtimeCapabilities.offlineOcrAvailable
+                       && !session.runtimeCapabilities.visionModelAvailable) {
+                sr.reasonCode = QStringLiteral("CONTROL_PROBE_FAILED");
+            } else {
+                sr.reasonCode = QStringLiteral("CLICK_TARGET_NOT_FOUND");
+            }
             sr.expected = QStringLiteral("Unique control matching name='%1', role='%2', class='%3'")
                               .arg(targetName, targetRole, targetClass);
-            sr.observed = QStringLiteral("Semantic click target not found in live control tree; 0 clicks dispatched");
+            sr.observed = QStringLiteral("%1 (tried=[%2]); 0 clicks dispatched")
+                              .arg(lm.detail, lm.triedStrategies.join(QStringLiteral(", ")));
             return sr;
         }
-        if (matches.size() > 1) {
-            sr.durationMs = t.elapsed();
-            sr.outcome = StepOutcome::Blocked;
-            sr.reasonCode = QStringLiteral("CLICK_TARGET_AMBIGUOUS");
-            sr.expected = QStringLiteral("Unique control matching name='%1', role='%2', class='%3'")
-                              .arg(targetName, targetRole, targetClass);
-            sr.observed = QStringLiteral("Ambiguous semantic click target (%1 matches); 0 clicks dispatched").arg(matches.size());
-            return sr;
-        }
-        if (matches.first().destructive) {
-            sr.durationMs = t.elapsed();
-            sr.outcome = StepOutcome::Blocked;
-            sr.reasonCode = QStringLiteral("CLICK_TARGET_DESTRUCTIVE");
-            sr.expected = QStringLiteral("Non-destructive control matching '%1'").arg(targetName);
-            sr.observed = QStringLiteral("Matched control '%1' is flagged destructive; click blocked").arg(matches.first().name);
-            return sr;
-        }
+
         relocatedViaProbe = true;
-        relocatedCtrl = matches.first();
-        x = relocatedCtrl.rect.center().x();
-        y = relocatedCtrl.rect.center().y();
+        relocatedCtrl = lm.matchedControl;
+        x = lm.clickPoint.x();
+        y = lm.clickPoint.y();
     } else if (step.params.contains(QLatin1String("x")) && step.params.contains(QLatin1String("y"))) {
         x = step.params.value(QLatin1String("x")).toInt(-1);
         y = step.params.value(QLatin1String("y")).toInt(-1);
@@ -1338,7 +1376,8 @@ static StepResult runVisualMatchCheck(const StepSpec &step,
     const QImage refImg(refPath);
     if (refImg.isNull()) {
         sr.durationMs = t.elapsed();
-        sr.outcome = ctx.requiredCase ? StepOutcome::Blocked : StepOutcome::Skip;
+        // F1 & F6: Missing reference image at runtime is ALWAYS Blocked (never SKIP!)
+        sr.outcome = StepOutcome::Blocked;
         sr.reasonCode = QStringLiteral("REFERENCE_IMAGE_MISSING");
         sr.observed = QStringLiteral("Reference image '%1' does not exist or cannot be loaded").arg(refPath);
         return sr;

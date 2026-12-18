@@ -3,6 +3,7 @@
 #include "ai/ai_gateway.h"
 #include "ai/app_case_author.h"
 #include "analyzer/package_analyzer.h"
+#include "arch/arch_probe.h"
 #include "engine/case_executor.h"
 #include "engine/failure_attributor.h"
 #include "engine/gui_lifecycle.h"
@@ -154,6 +155,12 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         recorder.recordWarning(mw);
     }
     session.preparedRootfsDir = prepared.readOnlyRootfsDir;
+    session.xattrReport = prepared.xattrReport;
+    if (prepared.xattrReport.restoredCount > 0 || prepared.xattrReport.failedCount > 0) {
+        recorder.recordEvent(QStringLiteral("prepare"), {}, {},
+                             QStringLiteral("XATTR_") + prepared.xattrReport.health, {},
+                             prepared.xattrReport.detail);
+    }
     emitProgress(38, QStringLiteral("plan"),
                  prepared.fromCache
                      ? QStringLiteral("Using cached read-only rootfs")
@@ -172,6 +179,15 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         return finalizer.finish(true);
     }
     session.hasSelectedEntry = true;
+
+    // F11: Pre-resolve effective runtime Wine from manifest/launcher before launch (refined again post-launch from /proc/<pid>/exe)
+    {
+        const EffectiveWineInfo preWine = ArchProbe::resolveEffectiveWine(
+            session.selectedEntry, session.preparedRootfsDir, {}, res.hostEnv, opts.useInstalledAppRoot);
+        res.hostEnv.effectiveWinePath = preWine.winePath;
+        res.hostEnv.effectiveWineVersion = preWine.wineVersion;
+        res.hostEnv.effectiveWineSource = preWine.source;
+    }
 
     const CandidateEntry &selected = session.selectedEntry;
     res.entryId = selected.entryId;
@@ -624,6 +640,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
     if (!isFixedStressReplay && !session.isCancelled()) {
         const CapabilityReport caps = CapabilityProbe::probeRuntime(
             session, session.aiGateway(), opts.cancelFlag);
+        session.runtimeCapabilities = caps;
         res.capabilityReport = caps.toJson();
         {
             const QString capPath = session.outcome().reportDir + QStringLiteral("/replay_bundle/capability_report.json");
@@ -636,7 +653,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
 
         if (!pendingDynamicCases.isEmpty()) {
             const DynamicPlanResolution dynRes = PlanCompiler::resolveDynamicPlan(
-                res.plan, pendingDynamicCases, caps);
+                res.plan, pendingDynamicCases, caps, res.plan.keytipsMap);
             res.planPhases = dynRes.toPlanPhasesJson(staticCaseCount);
             if (!dynRes.rejectedDestructiveCases.isEmpty()) {
                 recorder.recordWarning(QStringLiteral("Rejected %1 unguarded session-destructive AI case(s) at Stage-2 planning")
@@ -808,12 +825,49 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         session.sessionLostEvidencePaths = trio;
     };
 
+    auto sampleActiveOpPoint = [&]() {
+        if (opts.disableProcessTelemetry || session.isCancelled() || !session.appLaunched) {
+            return;
+        }
+        const TelemetrySample smp = session.telemetry().sampleNow(session.elapsedMs());
+        session.activeOperationSamples.append(smp);
+        auto &tel = res.telemetry;
+        auto &act = tel.activeOperation;
+        act.phaseName = QStringLiteral("active_operation");
+        act.samplesCollected = session.activeOperationSamples.size();
+        if (smp.hasRss) {
+            act.hasRss = true;
+            if (smp.totalRssMiB > act.peakRssMiB) act.peakRssMiB = smp.totalRssMiB;
+            tel.hasRss = true;
+            if (smp.totalRssMiB > tel.peakRssMiB) tel.peakRssMiB = smp.totalRssMiB;
+        }
+        if (smp.hasPss) {
+            act.hasPss = true;
+            if (smp.totalPssMiB > act.peakPssMiB) act.peakPssMiB = smp.totalPssMiB;
+            tel.hasPss = true;
+            if (smp.totalPssMiB > tel.peakPssMiB) tel.peakPssMiB = smp.totalPssMiB;
+        }
+        if (smp.hasCpu) {
+            act.hasCpu = true;
+            if (smp.totalCpuPercent > act.peakCpuPercent) act.peakCpuPercent = smp.totalCpuPercent;
+            tel.hasCpu = true;
+            if (smp.totalCpuPercent > tel.peakCpuPercent) tel.peakCpuPercent = smp.totalCpuPercent;
+        }
+    };
+
     auto executeMiddleCaseWithGuards = [&](const TestCaseSpec &sp) {
         reportCaseProgress(sp);
+        const bool isBusinessWorkloadCase = !sp.caseId.startsWith(QLatin1String("BASE-"));
         if (!sp.planNotSupported) {
             ensureSessionHealthyOrRecover(sp.caseId);
         }
+        if (isBusinessWorkloadCase && !sp.planNotSupported) {
+            sampleActiveOpPoint();
+        }
         (void)caseExecutor.executeCase(sp, QStringLiteral("execute"), session, recorder);
+        if (isBusinessWorkloadCase && !sp.planNotSupported) {
+            sampleActiveOpPoint();
+        }
 
         // A5 RunHealthMonitor circuit breaker check (excludes dependency chains, NOT_SUPPORTED, SKIP/CANCELLED)
         if (!res.cases.isEmpty() && res.cases.last().caseId == sp.caseId && !session.sessionLostUnrecoverable) {
@@ -905,6 +959,25 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         if (runHighExplore && !session.sessionLostUnrecoverable) {
             executeHighExplorePhase(91);
         }
+    }
+
+    // F13: Finalize active_operation phase telemetry trend & sustained high-CPU summary before BASE-06 exit
+    if (!session.activeOperationSamples.isEmpty()) {
+        auto &act = res.telemetry.activeOperation;
+        act.phaseName = QStringLiteral("active_operation");
+        act.samplesCollected = session.activeOperationSamples.size();
+        const qint64 activeStartMs = session.activeOperationSamples.first().elapsedMs;
+        const auto actTrend = TelemetryMonitor::evaluateMemoryTrend(
+            session.activeOperationSamples, activeStartMs, 2, 32.0);
+        act.memoryTrend = actTrend.trend;
+        act.hasMemorySlope = actTrend.hasSlope;
+        act.memorySlopeMiBPerMin = actTrend.slopeMiBPerMin;
+        const auto actCpu = TelemetryMonitor::evaluateSustainedHighCpu(
+            session.activeOperationSamples,
+            activeStartMs,
+            res.plan.thresholds.idleCpuWarnPercent,
+            res.plan.thresholds.idleCpuWarnDurationMs);
+        act.highCpuObserved = actCpu.highCpuSustained;
     }
 
     if (session.functionalExecuted > 0) {

@@ -63,6 +63,7 @@ struct RunOptions {
     QString loginStrategy = QStringLiteral("skip");  // "skip" | "manual_takeover" | "interactive"
     int vncTakeoverTimeoutMs = 180000;
     bool retainSandbox = false;
+    bool useInstalledAppRoot = false;                // F9: --use-installed-opt controlled ro-bind of host installed appRoot
     bool verifySecondLaunch = false;
     QString exitAction = QStringLiteral("wm_close"); // "wm_close" or "return_key"
     QStringList fileArgs;                            // expanded into %f/%F

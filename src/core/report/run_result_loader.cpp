@@ -119,7 +119,44 @@ bool RunResultLoader::loadFromJson(const QJsonObject &rootObj,
     r.hostEnv.gpuInfo = envObj.value(QLatin1String("gpu_info")).toString();
     r.hostEnv.systemWinePath = envObj.value(QLatin1String("system_wine_path")).toString();
     r.hostEnv.systemWineVersion = envObj.value(QLatin1String("system_wine_version")).toString();
+    r.hostEnv.effectiveWinePath = envObj.value(QLatin1String("effective_wine_path")).toString(r.hostEnv.systemWinePath);
+    r.hostEnv.effectiveWineVersion = envObj.value(QLatin1String("effective_wine_version")).toString(r.hostEnv.systemWineVersion);
+    r.hostEnv.effectiveWineSource = envObj.value(QLatin1String("effective_wine_source")).toString(QStringLiteral("system_default"));
     r.hostEnv.userNamespaceReady = envObj.value(QLatin1String("user_namespace_ready")).toBool(false);
+
+    const QJsonObject telObj = rootObj.value(QLatin1String("telemetry")).toObject();
+    if (!telObj.isEmpty()) {
+        r.telemetry.effectiveReadyTimeoutMs = telObj.value(QLatin1String("effective_ready_timeout_ms")).toInt(0);
+        r.telemetry.readyTimeoutSource = telObj.value(QLatin1String("ready_timeout_source")).toString();
+        auto parsePhase = [](const QJsonObject &po, const QString &defName) -> TelemetryPhaseSummary {
+            TelemetryPhaseSummary ph;
+            ph.phaseName = po.value(QLatin1String("phase")).toString(defName);
+            ph.samplesCollected = po.value(QLatin1String("samples_collected")).toInt(0);
+            if (!po.value(QLatin1String("peak_rss_mib")).isNull() && po.contains(QLatin1String("peak_rss_mib"))) {
+                ph.hasRss = true;
+                ph.peakRssMiB = po.value(QLatin1String("peak_rss_mib")).toDouble(0.0);
+            }
+            if (!po.value(QLatin1String("peak_pss_mib")).isNull() && po.contains(QLatin1String("peak_pss_mib"))) {
+                ph.hasPss = true;
+                ph.peakPssMiB = po.value(QLatin1String("peak_pss_mib")).toDouble(0.0);
+            }
+            if (!po.value(QLatin1String("peak_cpu_percent")).isNull() && po.contains(QLatin1String("peak_cpu_percent"))) {
+                ph.hasCpu = true;
+                ph.peakCpuPercent = po.value(QLatin1String("peak_cpu_percent")).toDouble(0.0);
+            }
+            ph.memoryTrend = po.value(QLatin1String("memory_trend")).toString(QStringLiteral("insufficient_samples"));
+            ph.highCpuObserved = po.value(QLatin1String("high_cpu_observed")).toBool(false);
+            return ph;
+        };
+        if (telObj.contains(QLatin1String("steady_baseline"))) {
+            r.telemetry.steadyBaseline = parsePhase(telObj.value(QLatin1String("steady_baseline")).toObject(),
+                                                    QStringLiteral("steady_baseline"));
+        }
+        if (telObj.contains(QLatin1String("active_operation"))) {
+            r.telemetry.activeOperation = parsePhase(telObj.value(QLatin1String("active_operation")).toObject(),
+                                                     QStringLiteral("active_operation"));
+        }
+    }
 
     const QJsonObject manObj = rootObj.value(QLatin1String("manifest")).toObject();
     r.manifest.debPackage = manObj.value(QLatin1String("deb_package")).toString();

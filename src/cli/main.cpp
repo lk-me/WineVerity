@@ -1200,6 +1200,8 @@ int main(int argc, char **argv) {
                 opts.vncTakeoverTimeoutMs = std::max(5000, v.toInt());
             } else if (a == QLatin1String("--keep-sandbox")) {
                 opts.retainSandbox = true;
+            } else if (a == QLatin1String("--use-installed-opt")) {
+                opts.useInstalledAppRoot = true;
             } else if (a == QLatin1String("--verify-second-launch")) {
                 opts.verifySecondLaunch = true;
             } else if (a == QLatin1String("--exit-action")) {

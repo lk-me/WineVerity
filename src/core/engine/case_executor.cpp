@@ -373,27 +373,61 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
         // F8: Automatically capture root fullscreen + windows.json + processes.json on first non-PASS per case
         appendUniqueEvidence(&ctx.caseEvidence,
                              recorder.captureFailureEvidenceTrio(QStringLiteral("%1_%2_blocked").arg(spec.caseId, failStepId)));
-        // F1: Runtime step block is ALWAYS CaseStatus::Blocked (NEVER SKIP!)
+        // F1: Runtime step block is ALWAYS CaseStatus::Blocked (or ENV_BLOCKED if attributed to ENV)
+        const AttributionDecision attrDec = FailureAttributor::classifyFailure(failRc, failMsg);
+        const CaseStatus blkStatus = (attrDec.attribution == FailureAttribution::Env)
+            ? CaseStatus::EnvBlocked
+            : CaseStatus::Blocked;
         CaseResult cr = buildBaseCaseResult(
-            spec, CaseStatus::Blocked, failRc, failMsg, durMs, assertionsPassed, assertionsFailed, ctx.caseEvidence);
+            spec, blkStatus, failRc, failMsg, durMs, assertionsPassed, assertionsFailed, ctx.caseEvidence);
         cr.dispatchStatus = anyDispatched ? DispatchStatus::Dispatched : DispatchStatus::DispatchFailed;
         cr.verificationStatus = VerificationStatus::NotApplicable;
+        cr.locatorUsed = ctx.lastLocatorUsed;
+        cr.locatorConfidence = ctx.lastLocatorConfidence;
+        if (blkStatus == CaseStatus::EnvBlocked && spec.required) {
+            session.result().fatalEnvBlocked = true;
+            session.result().fatalEnvReason = failMsg;
+        }
         recorder.recordCaseResult(cr);
-        return CaseStatus::Blocked;
+        return blkStatus;
     }
 
     if (stepFailed) {
+        // F8: Automatically capture failure evidence trio on FAIL/ENV_BLOCKED
+        appendUniqueEvidence(&ctx.caseEvidence,
+                             recorder.captureFailureEvidenceTrio(QStringLiteral("%1_%2_failed").arg(spec.caseId, failStepId)));
+
+        const AttributionDecision attrDec = FailureAttributor::classifyFailure(failRc, failMsg);
+        // F9: Environment/packaging failures (e.g. WINE_REPARSE_XATTR_MISSING) MUST record ENV_BLOCKED
+        // and ENV-attributed defect ONLY — NEVER an APP P0 application defect!
+        if (attrDec.attribution == FailureAttribution::Env) {
+            CaseResult cr = buildBaseCaseResult(
+                spec, CaseStatus::EnvBlocked, failRc, failMsg, durMs, assertionsPassed, assertionsFailed, ctx.caseEvidence);
+            cr.dispatchStatus = anyDispatched ? DispatchStatus::Dispatched : DispatchStatus::DispatchFailed;
+            cr.verificationStatus = VerificationStatus::NotApplicable;
+            cr.attribution = FailureAttribution::Env;
+            cr.locatorUsed = ctx.lastLocatorUsed;
+            cr.locatorConfidence = ctx.lastLocatorConfidence;
+            recorder.recordCaseResult(cr);
+            recorder.recordDefect(spec.severity, spec.caseId, failStepId, failMsg, failExpected, failObserved,
+                                  ctx.caseEvidence, FailureAttribution::Env, failRc);
+            if (spec.required || spec.caseId == QLatin1String("BASE-01") || spec.caseId == QLatin1String("BASE-02")) {
+                session.result().fatalEnvBlocked = true;
+                session.result().fatalEnvReason = failMsg;
+            }
+            return CaseStatus::EnvBlocked;
+        }
+
         if (!isBaselineCaseId(spec.caseId)) {
             session.functionalExecuted += 1;
             session.functionalFailed += 1;
         }
-        // F8: Automatically capture failure evidence trio on FAIL
-        appendUniqueEvidence(&ctx.caseEvidence,
-                             recorder.captureFailureEvidenceTrio(QStringLiteral("%1_%2_failed").arg(spec.caseId, failStepId)));
         CaseResult cr = buildBaseCaseResult(
             spec, CaseStatus::Fail, failRc, failMsg, durMs, assertionsPassed, assertionsFailed, ctx.caseEvidence);
         cr.dispatchStatus = anyDispatched ? DispatchStatus::Dispatched : DispatchStatus::DispatchFailed;
         cr.verificationStatus = VerificationStatus::Contradicted;
+        cr.locatorUsed = ctx.lastLocatorUsed;
+        cr.locatorConfidence = ctx.lastLocatorConfidence;
         recorder.recordCaseResult(cr);
         const FailureAttribution defAttr = (cr.attribution != FailureAttribution::None)
             ? cr.attribution
@@ -416,6 +450,8 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
         cr.dispatchStatus = DispatchStatus::Dispatched;
         cr.verificationStatus = VerificationStatus::Unverified;
         cr.attribution = FailureAttribution::TestDesign;
+        cr.locatorUsed = ctx.lastLocatorUsed;
+        cr.locatorConfidence = ctx.lastLocatorConfidence;
         recorder.recordCaseResult(cr);
         return CaseStatus::DispatchedUnverified;
     }
@@ -450,6 +486,8 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
         ? DispatchStatus::Dispatched
         : DispatchStatus::NotRun;
     passCr.verificationStatus = VerificationStatus::Verified;
+    passCr.locatorUsed = ctx.lastLocatorUsed;
+    passCr.locatorConfidence = ctx.lastLocatorConfidence;
     (void)ResultAggregator::applyFastPassNoEvidenceGuard(&passCr);
     recorder.recordCaseResult(passCr);
     return passCr.status;

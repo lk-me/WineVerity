@@ -354,13 +354,33 @@ QJsonObject AggregatedSummary::toJson() const {
     };
 }
 
+QJsonObject TelemetryPhaseSummary::toJson() const {
+    return QJsonObject{
+        {"phase", phaseName},
+        {"samples_collected", samplesCollected},
+        {"peak_rss_mib", hasRss ? QJsonValue(peakRssMiB) : QJsonValue(QJsonValue::Null)},
+        {"peak_pss_mib", hasPss ? QJsonValue(peakPssMiB) : QJsonValue(QJsonValue::Null)},
+        {"peak_cpu_percent", hasCpu ? QJsonValue(peakCpuPercent) : QJsonValue(QJsonValue::Null)},
+        {"memory_trend", memoryTrend},
+        {"memory_slope_mib_per_min", hasMemorySlope ? QJsonValue(memorySlopeMiBPerMin) : QJsonValue(QJsonValue::Null)},
+        {"high_cpu_observed", highCpuObserved},
+    };
+}
+
 QJsonObject TelemetrySummary::toJson() const {
+    TelemetryPhaseSummary steadyOut = steadyBaseline;
+    if (steadyOut.phaseName.isEmpty()) steadyOut.phaseName = QStringLiteral("steady_baseline");
+    TelemetryPhaseSummary activeOut = activeOperation;
+    if (activeOut.phaseName.isEmpty()) activeOut.phaseName = QStringLiteral("active_operation");
+
     QJsonObject obj{
         {"template_seed_ms", templateSeedMs >= 0 ? QJsonValue(templateSeedMs) : QJsonValue(QJsonValue::Null)},
         {"first_window_map_ms", firstWindowMapMs >= 0 ? QJsonValue(firstWindowMapMs) : QJsonValue(QJsonValue::Null)},
         {"first_ready_ms", firstReadyMs >= 0 ? QJsonValue(firstReadyMs) : QJsonValue(QJsonValue::Null)},
         {"second_ready_ms", secondReadyMs >= 0 ? QJsonValue(secondReadyMs) : QJsonValue(QJsonValue::Null)},
         {"graceful_exit_ms", gracefulExitMs >= 0 ? QJsonValue(gracefulExitMs) : QJsonValue(QJsonValue::Null)},
+        {"effective_ready_timeout_ms", effectiveReadyTimeoutMs},
+        {"ready_timeout_source", readyTimeoutSource},
         {"peak_pss_mib", hasPss ? QJsonValue(peakPssMiB) : QJsonValue(QJsonValue::Null)},
         {"pss_unavailable_reason", pssUnavailableReason},
         {"peak_rss_mib", hasRss ? QJsonValue(peakRssMiB) : QJsonValue(QJsonValue::Null)},
@@ -373,6 +393,8 @@ QJsonObject TelemetrySummary::toJson() const {
         {"zombie_procs_before_cleanup", zombieProcsBeforeCleanup},
         {"wineserver_exit_note", wineserverExitNote},
         {"observed_business_processes", toJsonArr(observedBusinessProcesses)},
+        {"steady_baseline", steadyOut.toJson()},
+        {"active_operation", activeOut.toJson()},
     };
     return obj;
 }

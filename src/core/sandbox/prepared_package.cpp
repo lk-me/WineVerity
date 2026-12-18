@@ -8,8 +8,14 @@
 #include <QFileInfo>
 #include <QMutex>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QUuid>
+
+#include <cerrno>
+#include <sys/stat.h>
+#include <sys/xattr.h>
 
 namespace wv {
 
@@ -24,7 +30,236 @@ bool isCancelled(const std::atomic<bool> *cancelFlag) {
     return cancelFlag && cancelFlag->load();
 }
 
+QString unquoteShellToken(QString tok) {
+    tok = tok.trimmed();
+    if (tok.size() >= 2 && ((tok.startsWith('"') && tok.endsWith('"'))
+                            || (tok.startsWith('\'') && tok.endsWith('\'')))) {
+        tok = tok.mid(1, tok.size() - 2);
+    }
+    return tok;
+}
+
+QByteArray decodeSetfattrValue(const QString &rawVal) {
+    const QString v = unquoteShellToken(rawVal);
+    if (v.startsWith(QLatin1String("0x"), Qt::CaseInsensitive)) {
+        return QByteArray::fromHex(v.mid(2).toLatin1());
+    }
+    if (v.startsWith(QLatin1String("0s"), Qt::CaseInsensitive)) {
+        return QByteArray::fromBase64(v.mid(2).toLatin1());
+    }
+    return v.toUtf8();
+}
+
+QStringList tokenizeShellLine(const QString &line) {
+    QStringList tokens;
+    QString cur;
+    bool inSingle = false;
+    bool inDouble = false;
+    bool escaped = false;
+    for (int i = 0; i < line.size(); ++i) {
+        const QChar ch = line.at(i);
+        if (escaped) {
+            cur.append(ch);
+            escaped = false;
+            continue;
+        }
+        if (ch == QLatin1Char('\\') && !inSingle) {
+            escaped = true;
+            continue;
+        }
+        if (ch == QLatin1Char('\'') && !inDouble) {
+            inSingle = !inSingle;
+            continue;
+        }
+        if (ch == QLatin1Char('"') && !inSingle) {
+            inDouble = !inDouble;
+            continue;
+        }
+        if (ch.isSpace() && !inSingle && !inDouble) {
+            if (!cur.isEmpty()) {
+                tokens.append(cur);
+                cur.clear();
+            }
+            continue;
+        }
+        if (ch == QLatin1Char('#') && !inSingle && !inDouble && cur.isEmpty()) {
+            break;
+        }
+        cur.append(ch);
+    }
+    if (!cur.isEmpty()) tokens.append(cur);
+    return tokens;
+}
+
+bool isSafePathInsideRootfs(const QString &rootfsCanonical, const QString &absInDeb, QString *hostPathOut) {
+    if (hostPathOut) hostPathOut->clear();
+    if (rootfsCanonical.isEmpty() || !absInDeb.startsWith(QLatin1Char('/')) || absInDeb.contains(QChar('\0'))) {
+        return false;
+    }
+    const QStringList segs = absInDeb.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    for (const QString &seg : segs) {
+        if (seg == QLatin1String("..") || seg == QLatin1String(".")) {
+            return false;
+        }
+    }
+    const QString candidate = QDir::cleanPath(rootfsCanonical + QLatin1Char('/') + segs.join(QLatin1Char('/')));
+    if (!candidate.startsWith(rootfsCanonical + QLatin1Char('/'))) {
+        return false;
+    }
+    struct stat st{};
+    const QByteArray native = QFile::encodeName(candidate);
+    if (::lstat(native.constData(), &st) != 0) {
+        return false;
+    }
+    if (S_ISLNK(st.st_mode)) {
+        return false;
+    }
+    // Verify parent directory canonical path still lies inside rootfsCanonical (no symlink escape)
+    const QString parentCanon = QFileInfo(QFileInfo(candidate).absolutePath()).canonicalFilePath();
+    if (parentCanon.isEmpty()
+        || (parentCanon != rootfsCanonical && !parentCanon.startsWith(rootfsCanonical + QLatin1Char('/')))) {
+        return false;
+    }
+    if (hostPathOut) *hostPathOut = candidate;
+    return true;
+}
+
 } // namespace
+
+XattrRestoreReport PreparedPackage::restoreXattrsFromDeb(const QString &debPath,
+                                                         const QString &rootfsDir) {
+    XattrRestoreReport rep;
+    if (debPath.isEmpty() || rootfsDir.isEmpty() || !QFileInfo(debPath).isFile() || !QFileInfo(rootfsDir).isDir()) {
+        return rep;
+    }
+
+    const QString rootfsCanon = QFileInfo(rootfsDir).canonicalFilePath();
+    if (rootfsCanon.isEmpty()) {
+        return rep;
+    }
+
+    QTemporaryDir ctrlTmp;
+    if (!ctrlTmp.isValid()) {
+        return rep;
+    }
+    const QString ctrlDir = ctrlTmp.filePath(QStringLiteral("DEBIAN"));
+    QProcess dpkg;
+    dpkg.start(QStringLiteral("dpkg-deb"), {QStringLiteral("-e"), debPath, ctrlDir});
+    if (!dpkg.waitForStarted(3000) || !dpkg.waitForFinished(30000) || dpkg.exitCode() != 0) {
+        return rep;
+    }
+
+    const QString postinstPath = ctrlDir + QStringLiteral("/postinst");
+    QFile pf(postinstPath);
+    if (!pf.open(QIODevice::ReadOnly)) {
+        return rep;
+    }
+    const QString content = QString::fromUtf8(pf.read(2 * 1024 * 1024));
+    pf.close();
+
+    // Collect simple top-level shell variable assignments (e.g. APP_ROOT="/opt/exeharbor-apps/...")
+    QHash<QString, QString> shellVars;
+    static const QRegularExpression varRx(QStringLiteral(R"(^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$)"));
+    bool fsUnsupported = false;
+
+    const QStringList lines = content.split('\n');
+    for (const QString &rawLine : lines) {
+        const QString line = rawLine.trimmed();
+        if (line.isEmpty() || line.startsWith(QLatin1Char('#'))) continue;
+
+        const auto vm = varRx.match(line);
+        if (vm.hasMatch() && !line.contains(QLatin1String("setfattr"))) {
+            shellVars.insert(vm.captured(1), unquoteShellToken(vm.captured(2)));
+            continue;
+        }
+        if (!line.contains(QLatin1String("setfattr"))) continue;
+
+        // Handle chained commands separated by && or ;
+        const QStringList subCmds = line.split(QRegularExpression(QStringLiteral(R"(\s*(?:&&|;)\s*)")), Qt::SkipEmptyParts);
+        for (const QString &cmd : subCmds) {
+            if (!cmd.contains(QLatin1String("setfattr"))) continue;
+            const QStringList toks = tokenizeShellLine(cmd);
+            int sfIdx = -1;
+            for (int i = 0; i < toks.size(); ++i) {
+                const QString base = QFileInfo(toks[i]).fileName();
+                if (base == QLatin1String("setfattr")) {
+                    sfIdx = i;
+                    break;
+                }
+            }
+            if (sfIdx < 0) continue;
+
+            QString attrName;
+            QString attrValRaw;
+            QStringList targetPaths;
+            for (int i = sfIdx + 1; i < toks.size(); ++i) {
+                const QString &t = toks[i];
+                if ((t == QLatin1String("-n") || t == QLatin1String("--name")) && i + 1 < toks.size()) {
+                    attrName = toks[++i];
+                } else if (t.startsWith(QLatin1String("--name="))) {
+                    attrName = t.mid(7);
+                } else if ((t == QLatin1String("-v") || t == QLatin1String("--value")) && i + 1 < toks.size()) {
+                    attrValRaw = toks[++i];
+                } else if (t.startsWith(QLatin1String("--value="))) {
+                    attrValRaw = t.mid(8);
+                } else if (t == QLatin1String("-h") || t == QLatin1String("--no-dereference")
+                           || t == QLatin1String("--")) {
+                    continue;
+                } else if (t.startsWith(QLatin1Char('-'))) {
+                    continue;
+                } else {
+                    targetPaths.append(t);
+                }
+            }
+
+            // Only allow safe user.* namespace attributes (specifically user.WINEREPARSE, etc.)
+            if (!attrName.startsWith(QLatin1String("user.")) || targetPaths.isEmpty()) {
+                continue;
+            }
+            const QByteArray valBytes = decodeSetfattrValue(attrValRaw);
+
+            for (QString tp : targetPaths) {
+                for (auto vit = shellVars.constBegin(); vit != shellVars.constEnd(); ++vit) {
+                    tp.replace(QStringLiteral("${%1}").arg(vit.key()), vit.value());
+                    tp.replace(QStringLiteral("$%1").arg(vit.key()), vit.value());
+                }
+                rep.declaredCount += 1;
+                QString hostTarget;
+                if (!isSafePathInsideRootfs(rootfsCanon, tp, &hostTarget)) {
+                    rep.rejectedUnsafePaths += 1;
+                    continue;
+                }
+                const QByteArray hostNative = QFile::encodeName(hostTarget);
+                const QByteArray attrUtf8 = attrName.toUtf8();
+                if (::lsetxattr(hostNative.constData(), attrUtf8.constData(),
+                                valBytes.constData(), static_cast<size_t>(valBytes.size()), 0) == 0) {
+                    rep.restoredCount += 1;
+                } else {
+                    rep.failedCount += 1;
+                    if (errno == ENOTSUP || errno == EOPNOTSUPP) {
+                        fsUnsupported = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (fsUnsupported) {
+        rep.health = QStringLiteral("FS_UNSUPPORTED");
+        rep.detail = QStringLiteral("Filesystem hosting cache/rootfs does not support user.* extended attributes");
+    } else if (rep.failedCount > 0) {
+        rep.health = QStringLiteral("MISSING");
+        rep.detail = QStringLiteral("Restored %1/%2 user.* xattr(s); %3 failed")
+                         .arg(rep.restoredCount).arg(rep.declaredCount).arg(rep.failedCount);
+    } else if (rep.restoredCount > 0) {
+        rep.health = QStringLiteral("RESTORED");
+        rep.detail = QStringLiteral("Restored %1 user.* xattr(s) from DEBIAN/postinst (rejected %2 unsafe path(s))")
+                         .arg(rep.restoredCount).arg(rep.rejectedUnsafePaths);
+    } else {
+        rep.health = QStringLiteral("OK");
+    }
+    return rep;
+}
 
 QString PreparedPackage::defaultCacheRoot() {
     QString base = QString::fromUtf8(qgetenv("XDG_CACHE_HOME")).trimmed();
@@ -107,6 +342,7 @@ bool PreparedPackage::acquire(const QString &inputPath,
         const QString entryDir = cacheRoot + QLatin1Char('/') + sha;
         const QString rootfsDir = entryDir + QStringLiteral("/rootfs");
         const QString readyMarker = entryDir + QStringLiteral("/.ready");
+        const QString xattrMarker = entryDir + QStringLiteral("/.xattr_v1");
 
         QMutexLocker lock(&cacheMutex());
         if (QFileInfo(readyMarker).isFile() && QFileInfo(rootfsDir).isDir()) {
@@ -114,6 +350,15 @@ bool PreparedPackage::acquire(const QString &inputPath,
             if (mf.open(QIODevice::ReadOnly) && QString::fromUtf8(mf.readAll()).trimmed() == sha) {
                 pkg.readOnlyRootfsDir = rootfsDir;
                 pkg.fromCache = true;
+                if (!QFileInfo(xattrMarker).isFile()) {
+                    // Upgrade legacy cache entry in-place by restoring declared user.WINEREPARSE xattrs
+                    pkg.xattrReport = restoreXattrsFromDeb(fi.absoluteFilePath(), rootfsDir);
+                    QFile xf(xattrMarker);
+                    if (xf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                        xf.write(pkg.xattrReport.health.toUtf8());
+                        xf.close();
+                    }
+                }
                 if (progressCb) {
                     AnalyzeProgress p;
                     p.percent = 100;
@@ -214,6 +459,9 @@ bool PreparedPackage::acquire(const QString &inputPath,
                 return false;
             }
 
+            // F9: Safely restore user.WINEREPARSE xattrs declared in DEBIAN/postinst without executing postinst
+            pkg.xattrReport = restoreXattrsFromDeb(fi.absoluteFilePath(), stageRootfs);
+
             // Pre-create ExeHarbor containers mountpoint inside read-only rootfs
             for (const auto &e : manifest.entries) {
                 if (e.layoutType == QLatin1String("exeharbor")
@@ -221,6 +469,11 @@ bool PreparedPackage::acquire(const QString &inputPath,
                     && !e.appRoot.isEmpty()) {
                     QDir().mkpath(stageRootfs + e.appRoot + QStringLiteral("/containers"));
                 }
+            }
+            QFile xf(stageDir + QStringLiteral("/.xattr_v1"));
+            if (xf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                xf.write(pkg.xattrReport.health.toUtf8());
+                xf.close();
             }
             QFile rf(stageDir + QStringLiteral("/.ready"));
             if (rf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {

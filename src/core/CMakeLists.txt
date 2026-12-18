@@ -84,6 +84,8 @@ add_library(wineverity-core STATIC
     probe/control_probe.cpp
     probe/capability_probe.h
     probe/capability_probe.cpp
+    probe/locator_chain.h
+    probe/locator_chain.cpp
     probe/som_annotator.h
     probe/som_annotator.cpp
     ai/privacy_guard.h

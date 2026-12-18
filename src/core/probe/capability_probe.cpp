@@ -2,6 +2,7 @@
 
 #include "ai/ai_gateway.h"
 #include "ai/privacy_guard.h"
+#include "arch/arch_probe.h"
 #include "engine/run_session.h"
 #include "probe/control_probe.h"
 
@@ -142,6 +143,25 @@ CapabilityReport CapabilityProbe::probeRuntime(RunSession &session,
     probeLocalOcr(&cap.tesseractAvailable, &cap.tesseractChiSimAvailable);
     cap.offlineOcrAvailable = cap.tesseractAvailable;
 
+    // 2b. KeyTips accelerator capability (A4: requires profile keytips_map + keyboard + verification channel)
+    const QJsonObject &ktMap = session.result().plan.keytipsMap;
+    if (!ktMap.isEmpty()) {
+        const QJsonObject bindings = ktMap.value(QLatin1String("bindings")).isObject()
+            ? ktMap.value(QLatin1String("bindings")).toObject()
+            : ktMap;
+        cap.keytipsOfficeVersion = ktMap.value(QLatin1String("office_version")).toString();
+        const QJsonArray langs = ktMap.value(QLatin1String("supported_languages")).toArray();
+        QStringList langList;
+        for (const QJsonValue &lv : langs) {
+            if (!lv.toString().isEmpty()) langList.append(lv.toString());
+        }
+        cap.keytipsUiLanguage = langList.join(QStringLiteral(","));
+        const bool canVerify = cap.offlineOcrAvailable || session.availableCaps.contains(QStringLiteral("display_capture"));
+        cap.keytipsAvailable = !bindings.isEmpty()
+                               && session.availableCaps.contains(QStringLiteral("keyboard"))
+                               && canVerify;
+    }
+
     // 3. Active vision capability probe (64x64 PNG random-digit verification; overrides name guessing!)
     // Privacy guard: NEVER trigger outbound vision requests while a sensitive/password screen is active.
     if (aiGateway && aiGateway->config().enabled) {
@@ -184,13 +204,30 @@ CapabilityReport CapabilityProbe::probeRuntime(RunSession &session,
         }
     }
 
-    // 5. Wine fingerprint (effective + system reference)
+    // 5. F11: Effective runtime Wine fingerprint (running /proc/<pid>/exe -> install-manifest -> launcher -> system)
     cap.systemWinePath = session.result().hostEnv.systemWinePath;
     cap.systemWineVersion = session.result().hostEnv.systemWineVersion;
-    cap.effectiveWinePath = cap.systemWinePath;
-    cap.effectiveWineVersion = cap.systemWineVersion;
-    if (!session.selectedEntry.wineBinExpr.isEmpty() && session.selectedEntry.wineBinExpr != QLatin1String("wine")) {
-        cap.effectiveWinePath = session.selectedEntry.wineBinExpr;
+
+    QList<qint64> runningPids;
+    if (!session.options().disableProcessTelemetry) {
+        for (const auto &p : session.telemetry().scanTaskProcesses()) {
+            if (p.state != 'Z') runningPids.append(p.pid);
+        }
+    }
+    const QString rootfs = session.preparedRootfsDir.isEmpty()
+        ? session.sandbox().paths().rootfsDir
+        : session.preparedRootfsDir;
+    const EffectiveWineInfo ew = ArchProbe::resolveEffectiveWine(
+        session.selectedEntry, rootfs, runningPids, session.result().hostEnv,
+        session.options().useInstalledAppRoot);
+    cap.effectiveWinePath = ew.winePath;
+    cap.effectiveWineVersion = ew.wineVersion;
+    session.result().hostEnv.effectiveWinePath = ew.winePath;
+    session.result().hostEnv.effectiveWineVersion = ew.wineVersion;
+    session.result().hostEnv.effectiveWineSource = ew.source;
+
+    if (!session.xattrReport.health.isEmpty()) {
+        cap.xattrHealth = session.xattrReport.health;
     }
 
     return cap;

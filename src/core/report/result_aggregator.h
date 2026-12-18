@@ -134,12 +134,31 @@ struct AggregatedSummary {
     QJsonObject toJson() const;
 };
 
+struct TelemetryPhaseSummary {
+    QString phaseName; // "steady_baseline" | "active_operation"
+    int samplesCollected = 0;
+    bool hasRss = false;
+    double peakRssMiB = 0.0;
+    bool hasPss = false;
+    double peakPssMiB = 0.0;
+    bool hasCpu = false;
+    double peakCpuPercent = 0.0;
+    QString memoryTrend = QStringLiteral("insufficient_samples");
+    bool hasMemorySlope = false;
+    double memorySlopeMiBPerMin = 0.0;
+    bool highCpuObserved = false;
+
+    QJsonObject toJson() const;
+};
+
 struct TelemetrySummary {
     qint64 templateSeedMs = -1;
     qint64 firstWindowMapMs = -1;
     qint64 firstReadyMs = -1;
     qint64 secondReadyMs = -1;
     qint64 gracefulExitMs = -1;
+    int effectiveReadyTimeoutMs = 0;
+    QString readyTimeoutSource; // "override" | "profile" | "step_default"
 
     bool hasPss = false;
     double peakPssMiB = 0.0;
@@ -159,6 +178,10 @@ struct TelemetrySummary {
     int zombieProcsBeforeCleanup = 0;
     QString wineserverExitNote;
     QStringList observedBusinessProcesses;
+
+    // F13: Two-stage telemetry separating post-ready steady baseline from active workload phase
+    TelemetryPhaseSummary steadyBaseline;
+    TelemetryPhaseSummary activeOperation;
 
     QJsonObject toJson() const;
 };

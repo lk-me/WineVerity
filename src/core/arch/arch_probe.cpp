@@ -224,4 +224,129 @@ HostEnvironment ArchProbe::probeHost() {
     return env;
 }
 
+EffectiveWineInfo ArchProbe::resolveEffectiveWine(const CandidateEntry &entry,
+                                                  const QString &rootfsDir,
+                                                  const QList<qint64> &candidatePids,
+                                                  const HostEnvironment &hostEnv,
+                                                  bool useInstalledAppRoot) {
+    EffectiveWineInfo out;
+
+    auto mapToHostExec = [&](const QString &logicalPath) -> QString {
+        if (logicalPath.isEmpty()) return {};
+        if (!useInstalledAppRoot && !rootfsDir.isEmpty() && logicalPath.startsWith(QLatin1Char('/'))) {
+            const QString inRootfs = rootfsDir + logicalPath;
+            if (QFileInfo(inRootfs).isExecutable()) {
+                return inRootfs;
+            }
+        }
+        if (QFileInfo(logicalPath).isExecutable()) {
+            return logicalPath;
+        }
+        return {};
+    };
+
+    auto tryCandidate = [&](const QString &logicalPath, const QString &source) -> bool {
+        const QString cleanPath = logicalPath.trimmed();
+        if (cleanPath.isEmpty()) return false;
+        const QString hostExec = mapToHostExec(cleanPath);
+        if (hostExec.isEmpty()) return false;
+        out.winePath = cleanPath;
+        out.hostExecPath = hostExec;
+        out.source = source;
+        out.wineVersion = probeWineVersion(hostExec);
+        return true;
+    };
+
+    // 1. Inspect live running business / wineserver processes (/proc/<pid>/environ WINELOADER and /proc/<pid>/exe)
+    for (qint64 pid : candidatePids) {
+        if (pid <= 1) continue;
+        QFile envFile(QStringLiteral("/proc/%1/environ").arg(pid));
+        if (envFile.open(QIODevice::ReadOnly)) {
+            const QByteArray rawEnv = envFile.readAll();
+            for (const QByteArray &kv : rawEnv.split('\0')) {
+                if (kv.startsWith("WINELOADER=")) {
+                    const QString loader = QString::fromUtf8(kv.mid(11)).trimmed();
+                    if (tryCandidate(loader, QStringLiteral("proc_exe"))) {
+                        return out;
+                    }
+                }
+            }
+        }
+        const QString exeLink = QFileInfo(QStringLiteral("/proc/%1/exe").arg(pid)).symLinkTarget();
+        const QString exeBase = QFileInfo(exeLink).fileName().toLower();
+        if (exeBase == QLatin1String("wine") || exeBase == QLatin1String("wine64")
+            || exeBase == QLatin1String("wine-preloader") || exeBase == QLatin1String("wine64-preloader")
+            || exeBase == QLatin1String("wineserver")) {
+            QString logicalWine = exeLink;
+            if (exeBase == QLatin1String("wineserver") || exeBase.endsWith(QLatin1String("-preloader"))) {
+                const QString siblingWine = QFileInfo(exeLink).absolutePath() + QStringLiteral("/wine");
+                if (QFileInfo(siblingWine).isExecutable()) logicalWine = siblingWine;
+            }
+            if (tryCandidate(logicalWine, QStringLiteral("proc_exe"))) {
+                return out;
+            }
+        }
+    }
+
+    // 2. Inspect ExeHarbor install-manifest.txt (Bundled-Wine: ...) and <appRoot>/wine/bin/wine
+    if (!entry.appRoot.isEmpty()) {
+        const QString manifestLogical = entry.appRoot + QStringLiteral("/install-manifest.txt");
+        const QString manifestHost = (!useInstalledAppRoot && !rootfsDir.isEmpty())
+            ? (rootfsDir + manifestLogical)
+            : manifestLogical;
+        QFile mf(manifestHost);
+        if (mf.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            while (!mf.atEnd()) {
+                const QString line = QString::fromUtf8(mf.readLine()).trimmed();
+                if (line.startsWith(QLatin1String("Bundled-Wine:"), Qt::CaseInsensitive)
+                    || line.startsWith(QLatin1String("Wine-Bin:"), Qt::CaseInsensitive)) {
+                    const QString val = line.section(QLatin1Char(':'), 1).trimmed();
+                    if (tryCandidate(val, QStringLiteral("bundled_manifest"))) {
+                        return out;
+                    }
+                }
+            }
+        }
+
+        for (const QString &rel : {QStringLiteral("/wine/bin/wine"), QStringLiteral("/wine/bin/wine64"),
+                                   QStringLiteral("/runtime/wine/bin/wine")}) {
+            if (tryCandidate(entry.appRoot + rel, QStringLiteral("bundled_manifest"))) {
+                return out;
+            }
+        }
+    }
+
+    // 3. Parse launcher script for WINE_BIN= / WINELOADER= / WINE=
+    if (!entry.resolvedLauncher.isEmpty()) {
+        const QString launcherHost = (!useInstalledAppRoot && !rootfsDir.isEmpty()
+                                      && entry.resolvedLauncher.startsWith(QLatin1Char('/')))
+            ? (rootfsDir + entry.resolvedLauncher)
+            : entry.resolvedLauncher;
+        QFile lf(launcherHost);
+        if (lf.open(QIODevice::ReadOnly)) {
+            const QString text = QString::fromUtf8(lf.read(65536));
+            static const QRegularExpression rx(QStringLiteral(
+                R"((?:^|\n)\s*(?:export\s+)?(?:WINE_BIN|WINELOADER|WINE_EXEC|WINE)\s*=\s*["']?([^"'\n#]+)["']?)"));
+            QRegularExpressionMatchIterator it = rx.globalMatch(text);
+            while (it.hasNext()) {
+                QString val = it.next().captured(1).trimmed();
+                if (!entry.appRoot.isEmpty()) {
+                    val.replace(QStringLiteral("$APP_ROOT"), entry.appRoot);
+                    val.replace(QStringLiteral("${APP_ROOT}"), entry.appRoot);
+                }
+                if (val.startsWith(QLatin1Char('/')) && tryCandidate(val, QStringLiteral("launcher_script"))) {
+                    return out;
+                }
+            }
+        }
+    }
+
+    // 4. Fallback to host system Wine
+    out.winePath = hostEnv.systemWinePath;
+    out.hostExecPath = hostEnv.systemWinePath;
+    out.wineVersion = hostEnv.systemWineVersion;
+    out.source = QStringLiteral("system_default");
+    return out;
+}
+
 } // namespace wv

@@ -173,6 +173,16 @@ StepResult TelemetryActions::sampleMemoryWindow(const StepSpec &step,
     tel.memoryTrend = trend.trend;
     tel.hasMemorySlope = trend.hasSlope;
     tel.memorySlopeMiBPerMin = trend.slopeMiBPerMin;
+    // F13: Record post-ready steady_baseline phase separately from active_operation workload phase
+    tel.steadyBaseline.phaseName = QStringLiteral("steady_baseline");
+    tel.steadyBaseline.samplesCollected = std::max(tel.steadyBaseline.samplesCollected, taken);
+    tel.steadyBaseline.hasRss = tel.hasRss;
+    tel.steadyBaseline.peakRssMiB = std::max(tel.steadyBaseline.peakRssMiB, tel.peakRssMiB);
+    tel.steadyBaseline.hasPss = tel.hasPss;
+    tel.steadyBaseline.peakPssMiB = std::max(tel.steadyBaseline.peakPssMiB, tel.peakPssMiB);
+    tel.steadyBaseline.memoryTrend = trend.trend;
+    tel.steadyBaseline.hasMemorySlope = trend.hasSlope;
+    tel.steadyBaseline.memorySlopeMiBPerMin = trend.slopeMiBPerMin;
     if (!tel.hasPss) {
         tel.pssUnavailableReason = QStringLiteral("smaps_rollup unavailable or insufficient permission");
     }
@@ -308,8 +318,13 @@ StepResult TelemetryActions::sampleCpuWindow(const StepSpec &step,
         th.idleCpuWarnDurationMs);
 
     auto &tel = session.result().telemetry;
+    tel.steadyBaseline.phaseName = QStringLiteral("steady_baseline");
+    tel.steadyBaseline.samplesCollected = std::max(tel.steadyBaseline.samplesCollected, taken);
+    tel.steadyBaseline.hasCpu = tel.hasCpu;
+    tel.steadyBaseline.peakCpuPercent = std::max(tel.steadyBaseline.peakCpuPercent, tel.peakCpuPercent);
     if (cpuEval.highCpuSustained) {
         tel.highCpuObserved = true;
+        tel.steadyBaseline.highCpuObserved = true;
         recorder.recordWarning(
             QStringLiteral("Sustained high CPU observed (>=%1% for %2 ms, peak %3%)")
                 .arg(th.idleCpuWarnPercent, 0, 'f', 1)

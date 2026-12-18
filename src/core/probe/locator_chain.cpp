@@ -1,0 +1,684 @@
+#include "probe/locator_chain.h"
+
+#include "ai/ai_gateway.h"
+#include "ai/privacy_guard.h"
+#include "display/display_driver.h"
+#include "parity/image_diff.h"
+#include "probe/som_annotator.h"
+
+#include <QBuffer>
+#include <QJsonArray>
+#include <QProcess>
+#include <QSet>
+#include <QStandardPaths>
+#include <QThread>
+
+#include <algorithm>
+#include <memory>
+
+namespace wv {
+
+namespace {
+
+QString currentWindowTitle(IDisplayDriver *display, quint64 windowId, const QString &fallback) {
+    if (!display || windowId == 0) return fallback;
+    for (const WindowInfo &w : display->listWindows()) {
+        if (w.windowId == windowId && !w.title.isEmpty()) {
+            return w.title;
+        }
+    }
+    return fallback;
+}
+
+QSet<quint64> currentWindowIds(IDisplayDriver *display) {
+    QSet<quint64> ids;
+    if (!display) return ids;
+    for (const WindowInfo &w : display->listWindows()) {
+        ids.insert(w.windowId);
+    }
+    return ids;
+}
+
+QList<ControlNode> runTesseractOnWindowFrame(const QImage &frame, const QPoint &winOrigin, quint64 winId) {
+    if (frame.isNull() || frame.width() < 64 || frame.height() < 48) return {};
+    const QString tessBin = QStandardPaths::findExecutable(QStringLiteral("tesseract"));
+    if (tessBin.isEmpty()) return {};
+
+    bool hasChiSim = false;
+    {
+        QProcess lp;
+        lp.start(tessBin, {QStringLiteral("--list-langs")});
+        if (lp.waitForStarted(2000) && lp.waitForFinished(3000) && lp.exitCode() == 0) {
+            const QString out = QString::fromUtf8(lp.readAllStandardOutput())
+                                + QString::fromUtf8(lp.readAllStandardError());
+            hasChiSim = out.contains(QLatin1String("chi_sim"), Qt::CaseInsensitive);
+        }
+    }
+    const QString langs = hasChiSim ? QStringLiteral("chi_sim+eng") : QStringLiteral("eng");
+    const QString winHex = QStringLiteral("0x%1").arg(winId, 0, 16);
+
+    auto ocrCrop = [&](const QImage &crop, double scale, const QPoint &subOrigin) -> QList<ControlNode> {
+        QByteArray png;
+        QBuffer buf(&png);
+        buf.open(QIODevice::WriteOnly);
+        if (!crop.save(&buf, "PNG") || png.isEmpty()) return {};
+        QProcess tp;
+        tp.start(tessBin, {QStringLiteral("stdin"), QStringLiteral("stdout"),
+                           QStringLiteral("-l"), langs,
+                           QStringLiteral("--psm"), QStringLiteral("11"),
+                           QStringLiteral("tsv")});
+        if (!tp.waitForStarted(2000)) return {};
+        tp.write(png);
+        tp.closeWriteChannel();
+        if (!tp.waitForFinished(5000) || tp.exitCode() != 0) {
+            tp.kill();
+            tp.waitForFinished(500);
+            return {};
+        }
+        QList<ControlNode> nodes = ControlTreeSnapshot::parseTesseractTsv(
+            tp.readAllStandardOutput(), QPoint(0, 0), crop.size(), winHex, scale, subOrigin.y());
+        for (ControlNode &n : nodes) {
+            if (scale > 1.01) {
+                n.rect = QRect(static_cast<int>(n.rect.x() / scale),
+                               static_cast<int>(n.rect.y() / scale),
+                               std::max(8, static_cast<int>(n.rect.width() / scale)),
+                               std::max(8, static_cast<int>(n.rect.height() / scale)));
+            }
+            n.rect.translate(winOrigin + subOrigin);
+        }
+        return nodes;
+    };
+
+    QList<ControlNode> all;
+    const int ribbonH = std::min(frame.height(), 235);
+    if (ribbonH >= 48) {
+        const QImage ribbon = frame.copy(0, 0, frame.width(), ribbonH)
+                                  .scaled(frame.width() * 2, ribbonH * 2,
+                                          Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        all.append(ocrCrop(ribbon, 2.0, QPoint(0, 0)));
+    }
+    if (frame.height() > ribbonH + 30) {
+        const int bodyY = std::max(0, ribbonH - 16);
+        const int bodyH = std::min(frame.height() - bodyY, 440);
+        if (bodyH >= 40) {
+            const QImage body = frame.copy(0, bodyY, frame.width(), bodyH)
+                                    .scaled((frame.width() * 3) / 2, (bodyH * 3) / 2,
+                                            Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+            all.append(ocrCrop(body, 1.5, QPoint(0, bodyY)));
+        }
+    }
+    return all;
+}
+
+bool detectKeyTipOcrBadge(const QList<ControlNode> &nodes, const QString &expectedKey) {
+    const QString wanted = expectedKey.trimmed().toUpper();
+    for (const ControlNode &n : nodes) {
+        const QString t = n.name.trimmed().toUpper();
+        if (t.isEmpty()) continue;
+        if (!wanted.isEmpty() && (t == wanted || (t.contains(QStringLiteral("KEYTIP")) && t.contains(wanted)))) {
+            return true;
+        }
+        if (wanted.isEmpty() && ((t.size() == 1 && t[0].isLetter()) || t.contains(QStringLiteral("KEYTIP")))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QStringList lookupKeyTipSequence(const QJsonObject &keytipsMap, const LocatorTarget &target) {
+    const QJsonObject bindings = keytipsMap.value(QLatin1String("bindings")).isObject()
+        ? keytipsMap.value(QLatin1String("bindings")).toObject()
+        : keytipsMap;
+    if (bindings.isEmpty()) return {};
+
+    auto extractSeq = [&](const QString &key) -> QStringList {
+        if (key.isEmpty()) return {};
+        auto it = bindings.constFind(key);
+        if (it == bindings.constEnd()) {
+            for (auto ci = bindings.constBegin(); ci != bindings.constEnd(); ++ci) {
+                if (ci.key().compare(key, Qt::CaseInsensitive) == 0) {
+                    it = ci;
+                    break;
+                }
+            }
+        }
+        if (it == bindings.constEnd() || !it.value().isArray()) return {};
+        QStringList seq;
+        for (const QJsonValue &v : it.value().toArray()) {
+            const QString s = v.toString().trimmed();
+            if (!s.isEmpty()) seq.append(s);
+        }
+        return seq;
+    };
+
+    QStringList seq = extractSeq(target.targetPath.trimmed());
+    if (!seq.isEmpty()) return seq;
+    seq = extractSeq(target.targetName.trimmed());
+    if (!seq.isEmpty()) return seq;
+
+    // Also try leaf segment of a "Parent > Child" path
+    if (target.targetPath.contains(QLatin1String(">"))) {
+        const QString leaf = target.targetPath.section(QLatin1Char('>'), -1).trimmed();
+        seq = extractSeq(leaf);
+    }
+    return seq;
+}
+
+class ControlTreeStrategy final : public ILocatorStrategy {
+public:
+    QString name() const override { return QStringLiteral("win32_control_tree"); }
+    LocatorMatch locate(const LocatorTarget &target, const LocatorContext &ctx) override {
+        return LocatorChain::locateViaControlTree(target, ctx);
+    }
+};
+
+class KeyTipsStrategy final : public ILocatorStrategy {
+public:
+    QString name() const override { return QStringLiteral("keytips_accelerator"); }
+    LocatorMatch locate(const LocatorTarget &target, const LocatorContext &ctx) override {
+        return LocatorChain::locateViaKeyTips(target, ctx);
+    }
+};
+
+class OfflineOcrStrategy final : public ILocatorStrategy {
+public:
+    QString name() const override { return QStringLiteral("offline_ocr"); }
+    LocatorMatch locate(const LocatorTarget &target, const LocatorContext &ctx) override {
+        return LocatorChain::locateViaOfflineOcr(target, ctx);
+    }
+};
+
+class VisionSomStrategy final : public ILocatorStrategy {
+public:
+    QString name() const override { return QStringLiteral("vision_som"); }
+    LocatorMatch locate(const LocatorTarget &target, const LocatorContext &ctx) override {
+        return LocatorChain::locateViaVisionSom(target, ctx);
+    }
+};
+
+} // namespace
+
+bool LocatorChain::isKeyTipsMapCompatible(const QJsonObject &keytipsMap,
+                                          const QString &officeVersionHint,
+                                          const QString &uiLanguageHint,
+                                          QString *mismatchReasonOut) {
+    if (mismatchReasonOut) mismatchReasonOut->clear();
+    if (keytipsMap.isEmpty()) {
+        if (mismatchReasonOut) *mismatchReasonOut = QStringLiteral("KEYTIPS_MAP_EMPTY");
+        return false;
+    }
+
+    const QString mapVer = keytipsMap.value(QLatin1String("office_version")).toString().trimmed();
+    const QJsonArray verPrefixes = keytipsMap.value(QLatin1String("supported_version_prefixes")).toArray();
+    const QString hintVer = officeVersionHint.trimmed();
+    if (!mapVer.isEmpty() && !hintVer.isEmpty()) {
+        bool verMatched = hintVer.contains(mapVer, Qt::CaseInsensitive)
+                          || mapVer.contains(hintVer, Qt::CaseInsensitive);
+        if (!verMatched) {
+            for (const QJsonValue &vp : verPrefixes) {
+                const QString s = vp.toString().trimmed();
+                if (!s.isEmpty() && hintVer.contains(s, Qt::CaseInsensitive)) {
+                    verMatched = true;
+                    break;
+                }
+            }
+        }
+        if (!verMatched) {
+            if (mismatchReasonOut) {
+                *mismatchReasonOut = QStringLiteral("KEYTIPS_VERSION_MISMATCH (map=%1, runtime=%2)").arg(mapVer, hintVer);
+            }
+            return false;
+        }
+    }
+
+    const QJsonArray langs = keytipsMap.value(QLatin1String("supported_languages")).toArray();
+    const QString hintLang = uiLanguageHint.trimmed();
+    if (!langs.isEmpty() && !hintLang.isEmpty()) {
+        bool matched = false;
+        for (const QJsonValue &lv : langs) {
+            const QString s = lv.toString().trimmed();
+            if (s.compare(hintLang, Qt::CaseInsensitive) == 0
+                || s.left(2).compare(hintLang.left(2), Qt::CaseInsensitive) == 0) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            if (mismatchReasonOut) {
+                *mismatchReasonOut = QStringLiteral("KEYTIPS_LANGUAGE_MISMATCH (runtime=%1)").arg(hintLang);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+LocatorMatch LocatorChain::locateViaControlTree(const LocatorTarget &target, const LocatorContext &ctx) {
+    LocatorMatch m;
+    m.strategyUsed = QStringLiteral("win32_control_tree");
+    if (!ctx.controlTree || !ctx.controlTree->valid) {
+        m.reasonCode = QStringLiteral("CONTROL_TREE_UNAVAILABLE");
+        m.detail = QStringLiteral("Live Win32 control tree unavailable");
+        return m;
+    }
+
+    const QString tName = target.targetName.trimmed();
+    const QString tRole = target.targetRole.trimmed();
+    const QString tClass = target.targetClass.trimmed();
+    const QString tPath = target.targetPath.trimmed();
+
+    QList<ControlNode> matches;
+    for (const auto &w : ctx.controlTree->windows) {
+        for (const auto &c : w.controls) {
+            if (c.sourceLayer == QLatin1String("ocr")) continue;
+            if (!c.visible || !c.enabled || !c.rect.isValid()) continue;
+            if (!tName.isEmpty() && c.name.trimmed().compare(tName, Qt::CaseInsensitive) != 0) continue;
+            if (!tRole.isEmpty() && c.role.trimmed().compare(tRole, Qt::CaseInsensitive) != 0) continue;
+            if (!tClass.isEmpty() && c.className.trimmed().compare(tClass, Qt::CaseInsensitive) != 0) continue;
+            if (!tPath.isEmpty()
+                && c.fullUiPath().compare(tPath, Qt::CaseInsensitive) != 0
+                && c.parentPath.trimmed().compare(tPath, Qt::CaseInsensitive) != 0) {
+                continue;
+            }
+            matches.append(c);
+        }
+    }
+
+    if (matches.isEmpty()) {
+        m.reasonCode = QStringLiteral("CLICK_TARGET_NOT_FOUND");
+        m.detail = QStringLiteral("No Win32 control tree match for '%1'").arg(tPath.isEmpty() ? tName : tPath);
+        return m;
+    }
+    if (matches.size() > 1) {
+        m.ambiguous = true;
+        m.reasonCode = QStringLiteral("CLICK_TARGET_AMBIGUOUS");
+        m.detail = QStringLiteral("Ambiguous Win32 control match (%1 controls); 0 clicks dispatched").arg(matches.size());
+        return m;
+    }
+    if (matches.first().destructive) {
+        m.destructive = true;
+        m.reasonCode = QStringLiteral("CLICK_TARGET_DESTRUCTIVE");
+        m.detail = QStringLiteral("Matched control '%1' is flagged destructive; click blocked").arg(matches.first().name);
+        return m;
+    }
+
+    m.ok = true;
+    m.verified = true;
+    m.confidence = 0.95;
+    m.matchedControl = matches.first();
+    m.bounds = matches.first().rect;
+    m.clickPoint = matches.first().rect.center();
+    m.detail = QStringLiteral("Located uniquely via Win32 control tree at (%1,%2)")
+                   .arg(m.clickPoint.x()).arg(m.clickPoint.y());
+    return m;
+}
+
+LocatorMatch LocatorChain::locateViaKeyTips(const LocatorTarget &target, const LocatorContext &ctx) {
+    LocatorMatch m;
+    m.strategyUsed = QStringLiteral("keytips_accelerator");
+
+    if (!ctx.display || ctx.windowId == 0) {
+        m.reasonCode = QStringLiteral("NO_TARGET_WINDOW");
+        m.detail = QStringLiteral("No target display/window for KeyTips accelerator");
+        return m;
+    }
+
+    QString compatErr;
+    if (!isKeyTipsMapCompatible(ctx.keytipsMap, target.officeVersionHint, target.uiLanguageHint, &compatErr)) {
+        m.reasonCode = QStringLiteral("KEYTIPS_INCOMPATIBLE");
+        m.detail = compatErr;
+        return m;
+    }
+
+    const QStringList keySeq = lookupKeyTipSequence(ctx.keytipsMap, target);
+    if (keySeq.isEmpty()) {
+        m.reasonCode = QStringLiteral("KEYTIPS_BINDING_NOT_FOUND");
+        m.detail = QStringLiteral("No KeyTips binding for '%1'").arg(target.targetPath.isEmpty() ? target.targetName : target.targetPath);
+        return m;
+    }
+
+    auto probeFrameOcr = [&](const QImage &frame) -> QList<ControlNode> {
+        if (frame.isNull()) return {};
+        if (ctx.ocrOverride) {
+            return ctx.ocrOverride(frame, ctx.windowGeometry.topLeft());
+        }
+        if (ctx.capabilities.offlineOcrAvailable) {
+            return runTesseractOnWindowFrame(frame, ctx.windowGeometry.topLeft(), ctx.windowId);
+        }
+        return {};
+    };
+
+    auto cancelKeyTips = [&]() {
+        (void)ctx.display->sendKeyCombo({QStringLiteral("Escape")}, ctx.windowId, ctx.cancelFlag);
+    };
+
+    // Step 0: Activate window and press Alt to enter KeyTips overlay, then VERIFY before sending next key!
+    if (!ctx.display->activateWindow(ctx.windowId)) {
+        m.reasonCode = QStringLiteral("WINDOW_ACTIVATE_FAILED");
+        m.detail = QStringLiteral("Could not activate window before Alt KeyTips");
+        return m;
+    }
+
+    const QImage beforeAlt = ctx.display->captureWindow(ctx.windowId);
+    const QString beforeAltTitle = currentWindowTitle(ctx.display, ctx.windowId, ctx.windowTitle);
+    const QSet<quint64> beforeAltWins = currentWindowIds(ctx.display);
+
+    const KeyComboResult altRes = ctx.display->sendKeyCombo({QStringLiteral("Alt")}, ctx.windowId, ctx.cancelFlag);
+    if (!altRes.ok) {
+        m.reasonCode = altRes.reasonCode.isEmpty() ? QStringLiteral("KEYTIPS_ALT_FAILED") : altRes.reasonCode;
+        m.detail = altRes.detail;
+        return m;
+    }
+    QThread::msleep(90);
+
+    const QImage afterAlt = ctx.display->captureWindow(ctx.windowId);
+    const QString afterAltTitle = currentWindowTitle(ctx.display, ctx.windowId, beforeAltTitle);
+    const QSet<quint64> afterAltWins = currentWindowIds(ctx.display);
+    double altVisualDiff = 0.0;
+    if (!beforeAlt.isNull() && !afterAlt.isNull()) {
+        const ImageDiffResult diff = ImageDiff::compare(beforeAlt, afterAlt, QRect(), 8);
+        if (diff.comparable) altVisualDiff = diff.pixelDiffRatio;
+    }
+    const QList<ControlNode> altOcr = probeFrameOcr(afterAlt);
+    const bool altOcrHit = detectKeyTipOcrBadge(altOcr, keySeq.first());
+    const bool altVisualHit = (altVisualDiff >= 0.0004)
+                              || (afterAltTitle != beforeAltTitle)
+                              || (afterAltWins != beforeAltWins);
+
+    m.keytipStepLogs.append(QStringLiteral("Alt: ocr=%1, visual_diff=%2")
+                                .arg(altOcrHit ? QStringLiteral("hit") : QStringLiteral("none"))
+                                .arg(altVisualDiff, 0, 'f', 4));
+
+    if (!altOcrHit && !altVisualHit) {
+        cancelKeyTips();
+        m.ok = false;
+        m.executedDirectly = true;
+        m.verified = false;
+        m.unverified = true;
+        m.confidence = 0.25;
+        m.reasonCode = QStringLiteral("KEYTIPS_UNVERIFIED");
+        m.detail = QStringLiteral("Pressed Alt for KeyTips but observed neither OCR badge nor visual/state change");
+        return m;
+    }
+
+    int ocrVerifiedSteps = altOcrHit ? 1 : 0;
+    const int totalCheckpoints = 1 + keySeq.size();
+    QImage prevFrame = afterAlt;
+    QString prevTitle = afterAltTitle;
+    QSet<quint64> prevWins = afterAltWins;
+
+    // Step 1..N: Send each accelerator key ONLY after verifying the previous checkpoint!
+    for (int i = 0; i < keySeq.size(); ++i) {
+        const QString key = keySeq[i].toUpper();
+        const KeyComboResult kRes = ctx.display->sendKeyCombo({key}, ctx.windowId, ctx.cancelFlag);
+        if (!kRes.ok) {
+            cancelKeyTips();
+            m.ok = false;
+            m.executedDirectly = true;
+            m.verified = false;
+            m.unverified = true;
+            m.confidence = 0.30;
+            m.reasonCode = kRes.reasonCode.isEmpty() ? QStringLiteral("KEYTIPS_KEY_FAILED") : kRes.reasonCode;
+            m.detail = QStringLiteral("KeyTips step '%1' dispatch failed: %2").arg(key, kRes.detail);
+            return m;
+        }
+        QThread::msleep(90);
+
+        const QImage curFrame = ctx.display->captureWindow(ctx.windowId);
+        const QString curTitle = currentWindowTitle(ctx.display, ctx.windowId, prevTitle);
+        const QSet<quint64> curWins = currentWindowIds(ctx.display);
+        double stepDiff = 0.0;
+        if (!prevFrame.isNull() && !curFrame.isNull()) {
+            const ImageDiffResult diff = ImageDiff::compare(prevFrame, curFrame, QRect(), 8);
+            if (diff.comparable) stepDiff = diff.pixelDiffRatio;
+        }
+        const QString nextKey = (i + 1 < keySeq.size()) ? keySeq[i + 1].toUpper() : QString();
+        const QList<ControlNode> stepOcr = probeFrameOcr(curFrame);
+        const bool stepOcrHit = detectKeyTipOcrBadge(stepOcr, nextKey);
+        const bool stepVisualHit = (stepDiff >= 0.0004) || (curTitle != prevTitle) || (curWins != prevWins);
+
+        m.keytipStepLogs.append(QStringLiteral("%1: ocr=%2, visual_diff=%3, title_changed=%4")
+                                    .arg(key,
+                                         stepOcrHit ? QStringLiteral("hit") : QStringLiteral("none"))
+                                    .arg(stepDiff, 0, 'f', 4)
+                                    .arg(curTitle != prevTitle ? QStringLiteral("true") : QStringLiteral("false")));
+
+        if (!stepOcrHit && !stepVisualHit) {
+            cancelKeyTips();
+            m.ok = false;
+            m.executedDirectly = true;
+            m.verified = false;
+            m.unverified = true;
+            m.confidence = 0.35;
+            m.reasonCode = QStringLiteral("KEYTIPS_STEP_UNVERIFIED");
+            m.detail = QStringLiteral("KeyTips step %1 ('%2') produced no verifiable OCR/visual/title change")
+                           .arg(i + 1).arg(key);
+            return m;
+        }
+        if (stepOcrHit) ocrVerifiedSteps += 1;
+        prevFrame = curFrame;
+        prevTitle = curTitle;
+        prevWins = curWins;
+    }
+
+    // Dynamic confidence based on actual step verification (NEVER hardcoded 1.0!)
+    if (ocrVerifiedSteps >= totalCheckpoints) {
+        m.confidence = 0.90;
+    } else if (ocrVerifiedSteps > 0) {
+        m.confidence = 0.84;
+    } else {
+        m.confidence = 0.78;
+    }
+    m.ok = true;
+    m.executedDirectly = true;
+    m.verified = true;
+    m.detail = QStringLiteral("KeyTips sequence Alt+%1 verified across %2 checkpoint(s) (ocr_verified=%3/%4, conf=%5)")
+                   .arg(keySeq.join(QLatin1Char('+')))
+                   .arg(totalCheckpoints)
+                   .arg(ocrVerifiedSteps)
+                   .arg(totalCheckpoints)
+                   .arg(m.confidence, 0, 'f', 2);
+    return m;
+}
+
+LocatorMatch LocatorChain::locateViaOfflineOcr(const LocatorTarget &target, const LocatorContext &ctx) {
+    LocatorMatch m;
+    m.strategyUsed = QStringLiteral("offline_ocr");
+    const QString tName = target.targetName.trimmed();
+    const QString leafPath = target.targetPath.contains(QLatin1Char('>'))
+        ? target.targetPath.section(QLatin1Char('>'), -1).trimmed()
+        : target.targetPath.trimmed();
+    const QString wanted = !tName.isEmpty() ? tName : leafPath;
+    if (wanted.isEmpty()) {
+        m.reasonCode = QStringLiteral("OCR_TARGET_EMPTY");
+        m.detail = QStringLiteral("Offline OCR requires non-empty target_name or target_path");
+        return m;
+    }
+
+    QList<ControlNode> ocrNodes;
+    // 1. Reuse already-captured OCR nodes from controlTree if present
+    if (ctx.controlTree && ctx.controlTree->valid) {
+        for (const auto &w : ctx.controlTree->windows) {
+            for (const auto &c : w.controls) {
+                if (c.sourceLayer == QLatin1String("ocr") && c.visible && c.enabled && c.rect.isValid()) {
+                    ocrNodes.append(c);
+                }
+            }
+        }
+    }
+    // 2. Otherwise run fresh OCR on live window frame (via test override or local tesseract)
+    if (ocrNodes.isEmpty() && ctx.display && ctx.windowId != 0) {
+        const QImage frame = ctx.display->captureWindow(ctx.windowId);
+        if (!frame.isNull()) {
+            if (ctx.ocrOverride) {
+                ocrNodes = ctx.ocrOverride(frame, ctx.windowGeometry.topLeft());
+            } else if (ctx.capabilities.offlineOcrAvailable) {
+                ocrNodes = runTesseractOnWindowFrame(frame, ctx.windowGeometry.topLeft(), ctx.windowId);
+            }
+        }
+    }
+
+    if (ocrNodes.isEmpty()) {
+        m.reasonCode = QStringLiteral("OFFLINE_OCR_UNAVAILABLE");
+        m.detail = QStringLiteral("No offline OCR nodes discovered (tesseract_available=%1)")
+                       .arg(ctx.capabilities.offlineOcrAvailable ? QStringLiteral("true") : QStringLiteral("false"));
+        return m;
+    }
+
+    QList<ControlNode> exactMatches;
+    for (const ControlNode &n : ocrNodes) {
+        if (n.name.trimmed().compare(wanted, Qt::CaseInsensitive) == 0) {
+            exactMatches.append(n);
+        }
+    }
+    if (exactMatches.isEmpty()) {
+        m.reasonCode = QStringLiteral("CLICK_TARGET_NOT_FOUND");
+        m.detail = QStringLiteral("Offline OCR did not find exact label '%1' among %2 OCR item(s)")
+                       .arg(wanted).arg(ocrNodes.size());
+        return m;
+    }
+    if (exactMatches.size() > 1) {
+        // R9 hard block: ambiguous OCR labels MUST NEVER blindly pick the first one!
+        m.ambiguous = true;
+        m.reasonCode = QStringLiteral("CLICK_TARGET_AMBIGUOUS");
+        m.detail = QStringLiteral("Offline OCR found %1 ambiguous matches for '%2'; 0 clicks dispatched")
+                       .arg(exactMatches.size()).arg(wanted);
+        return m;
+    }
+    if (exactMatches.first().destructive) {
+        m.destructive = true;
+        m.reasonCode = QStringLiteral("CLICK_TARGET_DESTRUCTIVE");
+        m.detail = QStringLiteral("OCR-matched control '%1' is flagged destructive; click blocked").arg(wanted);
+        return m;
+    }
+
+    m.ok = true;
+    m.verified = true;
+    m.confidence = 0.80;
+    m.matchedControl = exactMatches.first();
+    m.bounds = exactMatches.first().rect;
+    m.clickPoint = exactMatches.first().rect.center();
+    m.detail = QStringLiteral("Located uniquely via offline OCR '%1' at (%2,%3)")
+                   .arg(wanted).arg(m.clickPoint.x()).arg(m.clickPoint.y());
+    return m;
+}
+
+LocatorMatch LocatorChain::locateViaVisionSom(const LocatorTarget &target, const LocatorContext &ctx) {
+    LocatorMatch m;
+    m.strategyUsed = QStringLiteral("vision_som");
+    if (!ctx.capabilities.visionModelAvailable || !ctx.aiGateway || !ctx.aiGateway->config().enabled) {
+        m.reasonCode = QStringLiteral("VISION_MODEL_UNAVAILABLE");
+        m.detail = QStringLiteral("Probed vision model unavailable for vision_som locator");
+        return m;
+    }
+    if (!ctx.display || ctx.windowId == 0) {
+        m.reasonCode = QStringLiteral("NO_TARGET_WINDOW");
+        m.detail = QStringLiteral("No display window for vision_som locator");
+        return m;
+    }
+    const PrivacyCheckResult priv = PrivacyGuard::checkScreenContext(ctx.windowTitle, ctx.controlTree);
+    if (!priv.safeToSend) {
+        m.reasonCode = QStringLiteral("PRIVACY_BLOCKED");
+        m.detail = priv.blockReason;
+        return m;
+    }
+
+    const QImage frame = ctx.display->captureWindow(ctx.windowId);
+    if (frame.isNull() || !ctx.controlTree || !ctx.controlTree->valid) {
+        m.reasonCode = QStringLiteral("SOM_FRAME_UNAVAILABLE");
+        m.detail = QStringLiteral("Window frame or candidate regions unavailable for SoM");
+        return m;
+    }
+
+    const SomAnnotationResult som = SomAnnotator::annotate(frame, *ctx.controlTree, ctx.windowGeometry.topLeft());
+    if (som.markToControl.isEmpty()) {
+        m.reasonCode = QStringLiteral("SOM_NO_MARKS");
+        m.detail = QStringLiteral("No SoM markable candidates on current frame");
+        return m;
+    }
+
+    const QString wanted = !target.targetPath.isEmpty() ? target.targetPath : target.targetName;
+    const QStringList hist{QStringLiteral("LOCATE_TARGET:%1").arg(wanted)};
+    const AiExploreProposal prop = ctx.aiGateway->proposeExplorationStep(
+        som.annotatedImage, ctx.windowTitle, *ctx.controlTree, som.markToControl,
+        hist, 1, QStringLiteral("locator_som"), ctx.cancelFlag);
+    if (!prop.ok || prop.targetMarkId <= 0 || !som.markToControl.contains(prop.targetMarkId)) {
+        m.reasonCode = prop.reasonCode.isEmpty() ? QStringLiteral("VISION_SOM_NOT_FOUND") : prop.reasonCode;
+        m.detail = QStringLiteral("Vision SoM could not resolve target '%1'").arg(wanted);
+        return m;
+    }
+
+    const ControlNode hit = som.markToControl.value(prop.targetMarkId);
+    if (hit.destructive) {
+        m.destructive = true;
+        m.reasonCode = QStringLiteral("CLICK_TARGET_DESTRUCTIVE");
+        m.detail = QStringLiteral("Vision SoM resolved destructive control '%1'; blocked").arg(hit.name);
+        return m;
+    }
+
+    m.ok = true;
+    m.verified = true;
+    m.confidence = 0.82;
+    m.matchedControl = hit;
+    m.bounds = hit.rect;
+    m.clickPoint = hit.rect.center();
+    m.detail = QStringLiteral("Located via PrivacyGuard-redacted vision_som mark #%1 at (%2,%3)")
+                   .arg(prop.targetMarkId).arg(m.clickPoint.x()).arg(m.clickPoint.y());
+    return m;
+}
+
+LocatorMatch LocatorChain::locate(const LocatorTarget &target, const LocatorContext &ctx) {
+    QList<std::shared_ptr<ILocatorStrategy>> strategies;
+    strategies.append(std::make_shared<ControlTreeStrategy>());
+    strategies.append(std::make_shared<KeyTipsStrategy>());
+    strategies.append(std::make_shared<OfflineOcrStrategy>());
+    strategies.append(std::make_shared<VisionSomStrategy>());
+
+    // Replay hint: move preferred strategy to front when specified
+    const QString pref = target.preferredLocator.trimmed();
+    if (!pref.isEmpty()) {
+        for (int i = 1; i < strategies.size(); ++i) {
+            if (strategies[i]->name() == pref) {
+                auto chosen = strategies.takeAt(i);
+                strategies.prepend(chosen);
+                break;
+            }
+        }
+    }
+
+    QStringList tried;
+    LocatorMatch unverifiedFallback;
+    bool hasUnverified = false;
+    LocatorMatch lastFail;
+
+    for (const auto &strat : strategies) {
+        tried.append(strat->name());
+        LocatorMatch res = strat->locate(target, ctx);
+        res.triedStrategies = tried;
+        if (res.ambiguous || res.destructive) {
+            // R9 hard short-circuit: NEVER bypass ambiguous or destructive control rejection!
+            return res;
+        }
+        if (res.ok) {
+            return res;
+        }
+        if (res.unverified && !hasUnverified) {
+            unverifiedFallback = res;
+            hasUnverified = true;
+        }
+        lastFail = res;
+    }
+
+    if (hasUnverified) {
+        unverifiedFallback.triedStrategies = tried;
+        return unverifiedFallback;
+    }
+    if (lastFail.reasonCode.isEmpty()) {
+        lastFail.reasonCode = QStringLiteral("CLICK_TARGET_NOT_FOUND");
+        lastFail.detail = QStringLiteral("All locator strategies failed (%1)").arg(tried.join(QStringLiteral(", ")));
+    }
+    lastFail.triedStrategies = tried;
+    return lastFail;
+}
+
+} // namespace wv

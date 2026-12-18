@@ -194,6 +194,10 @@ void RunRecorder::recordStepResult(const QString &stage,
     if (!sr.evidencePaths.isEmpty()) {
         ev.insert(QStringLiteral("evidence"), sr.evidencePaths.first());
     }
+    if (!sr.locatorUsed.isEmpty()) {
+        ev.insert(QStringLiteral("locator_used"), sr.locatorUsed);
+        ev.insert(QStringLiteral("locator_confidence"), sr.locatorConfidence);
+    }
     for (auto it = sr.extra.constBegin(); it != sr.extra.constEnd(); ++it) {
         ev.insert(it.key(), it.value());
     }

@@ -225,6 +225,10 @@ QString ReportWriter::renderMarkdown(const RunResult &run) {
         }
         md += QStringLiteral("- **阻塞根因 Top3**：%1\n").arg(topParts.join(QStringLiteral(" · ")));
     }
+    if (run.fatalEnvBlocked) {
+        md += QStringLiteral("- **环境/框架阻断 (`ENV_BLOCKED`)**：%1（未计入应用缺陷）\n")
+                  .arg(run.fatalEnvReason.isEmpty() ? QStringLiteral("检测到环境阻断") : run.fatalEnvReason);
+    }
     if (run.runAnomaly) {
         md += QStringLiteral("- **运行异常熔断 (`RUN_ANOMALY`)**：`%1`\n").arg(run.runAnomalyReason);
     }
@@ -316,10 +320,21 @@ QString ReportWriter::renderMarkdown(const RunResult &run) {
     md += QStringLiteral("| 图形与显示 | GPU `%1` · 显示模式 `%2` |\n")
               .arg(run.hostEnv.gpuInfo.isEmpty() ? QStringLiteral("未采到") : run.hostEnv.gpuInfo,
                    run.displayMode);
-    md += QStringLiteral("| 运行时 | 系统 Wine `%1` (`%2`) · 用户命名空间隔离 `%3` |\n")
-              .arg(run.hostEnv.systemWineVersion.isEmpty() ? QStringLiteral("未采到") : run.hostEnv.systemWineVersion,
-                   run.hostEnv.systemWinePath.isEmpty() ? QStringLiteral("未采到") : run.hostEnv.systemWinePath,
+    const QString effWineVer = run.hostEnv.effectiveWineVersion.isEmpty()
+        ? (run.hostEnv.systemWineVersion.isEmpty() ? QStringLiteral("未采到") : run.hostEnv.systemWineVersion)
+        : run.hostEnv.effectiveWineVersion;
+    const QString effWinePath = run.hostEnv.effectiveWinePath.isEmpty()
+        ? (run.hostEnv.systemWinePath.isEmpty() ? QStringLiteral("未采到") : run.hostEnv.systemWinePath)
+        : run.hostEnv.effectiveWinePath;
+    const QString effWineSrc = run.hostEnv.effectiveWineSource.isEmpty()
+        ? QStringLiteral("system_default")
+        : run.hostEnv.effectiveWineSource;
+    md += QStringLiteral("| 运行时 Wine（实际生效） | `%1` (`%2`, 来源=`%3`) · 用户命名空间隔离 `%4` |\n")
+              .arg(effWineVer, effWinePath, effWineSrc,
                    run.hostEnv.userNamespaceReady ? QStringLiteral("可用") : QStringLiteral("不可用"));
+    md += QStringLiteral("| 系统默认 Wine（参考） | `%1` (`%2`) |\n")
+              .arg(run.hostEnv.systemWineVersion.isEmpty() ? QStringLiteral("未采到") : run.hostEnv.systemWineVersion,
+                   run.hostEnv.systemWinePath.isEmpty() ? QStringLiteral("未采到") : run.hostEnv.systemWinePath);
     md += QStringLiteral("| 应用 | 包 `%1` `%2` · 输入类型 `%3` · SHA-256 `%4` |\n")
               .arg(run.manifest.debPackage.isEmpty() ? titleApp : run.manifest.debPackage,
                    run.manifest.debVersion.isEmpty() ? run.appVersion : run.manifest.debVersion,
@@ -404,11 +419,19 @@ QString ReportWriter::renderMarkdown(const RunResult &run) {
     }
 
     md += QStringLiteral("## 4. L0 与性能\n");
-    md += QStringLiteral("- 模板释放：%1 · 首次映射：%2 · 首次就绪：%3 · 再次就绪：%4\n")
+    const int effReadyTimeout = (run.telemetry.effectiveReadyTimeoutMs > 0)
+        ? run.telemetry.effectiveReadyTimeoutMs
+        : run.plan.thresholds.readyTimeoutMs;
+    const QString readyTimeoutSrc = run.telemetry.readyTimeoutSource.isEmpty()
+        ? QStringLiteral("profile")
+        : run.telemetry.readyTimeoutSource;
+    md += QStringLiteral("- 模板释放：%1 · 首次映射：%2 · 首次就绪：%3 · 再次就绪：%4 · 实际就绪超时阈值：%5 ms (`%6`)\n")
               .arg(fmtMs(run.telemetry.templateSeedMs),
                    fmtMs(run.telemetry.firstWindowMapMs),
                    fmtMs(run.telemetry.firstReadyMs),
-                   fmtMs(run.telemetry.secondReadyMs));
+                   fmtMs(run.telemetry.secondReadyMs))
+              .arg(effReadyTimeout)
+              .arg(readyTimeoutSrc);
     const QString pssStr = run.telemetry.hasPss
         ? QStringLiteral("%1 MiB").arg(run.telemetry.peakPssMiB, 0, 'f', 1)
         : QStringLiteral("未采到 (%1)").arg(run.telemetry.pssUnavailableReason.isEmpty() ? QStringLiteral("不可读") : run.telemetry.pssUnavailableReason);
@@ -422,6 +445,17 @@ QString ReportWriter::renderMarkdown(const RunResult &run) {
               .arg(pssStr, rssStr, run.telemetry.memoryTrend, cpuStr,
                    run.telemetry.highCpuObserved ? QStringLiteral("是") : QStringLiteral("否"),
                    run.telemetry.anrDetected ? QStringLiteral("是") : QStringLiteral("否"));
+    // F13: Two-stage telemetry breakdown (steady_baseline vs active_operation)
+    auto formatPhaseLine = [](const QString &title, const TelemetryPhaseSummary &ph) -> QString {
+        const QString pRss = ph.hasRss ? QStringLiteral("%1 MiB").arg(ph.peakRssMiB, 0, 'f', 1) : QStringLiteral("未采到");
+        const QString pPss = ph.hasPss ? QStringLiteral("%1 MiB").arg(ph.peakPssMiB, 0, 'f', 1) : QStringLiteral("未采到");
+        const QString pCpu = ph.hasCpu ? QStringLiteral("%1%").arg(ph.peakCpuPercent, 0, 'f', 1) : QStringLiteral("未采到");
+        return QStringLiteral("- %1：样本 %2 次 · 峰值 PSS=%3 · 峰值 RSS=%4 · 峰值 CPU=%5 · 趋势=`%6`\n")
+            .arg(title).arg(ph.samplesCollected).arg(pPss, pRss, pCpu,
+                                                     ph.memoryTrend.isEmpty() ? QStringLiteral("insufficient_samples") : ph.memoryTrend);
+    };
+    md += formatPhaseLine(QStringLiteral("就绪后稳态基线 (`steady_baseline`)"), run.telemetry.steadyBaseline);
+    md += formatPhaseLine(QStringLiteral("操作期全程观测 (`active_operation`)"), run.telemetry.activeOperation);
     md += QStringLiteral("- 正常退出：%1 · 回收前业务残留：%2 · 回收前僵尸进程：%3 · 框架清理：`%4`\n\n")
               .arg(fmtMs(run.telemetry.gracefulExitMs))
               .arg(run.telemetry.residualBusinessProcsBeforeCleanup)

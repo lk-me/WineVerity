@@ -7,8 +7,10 @@
 #include "engine/test_runner.h"
 #include "monitor/telemetry_monitor.h"
 #include "plan/action_registry.h"
+#include "probe/capability_probe.h"
 #include "probe/control_probe.h"
 #include "sandbox/l1_sandbox.h"
+#include "sandbox/prepared_package.h"
 
 #include <QElapsedTimer>
 #include <QHash>
@@ -136,6 +138,11 @@ public:
     FailureAttribution sessionLostAttribution = FailureAttribution::None;
     QStringList sessionLostEvidencePaths;
     RunHealthMonitor healthMonitor;
+
+    // A3/A4/F9/F13: Runtime capability snapshot, xattr restore report & active-operation telemetry samples
+    CapabilityReport runtimeCapabilities;
+    XattrRestoreReport xattrReport;
+    QList<TelemetrySample> activeOperationSamples;
 
 private:
     RunOptions m_options;

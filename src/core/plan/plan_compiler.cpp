@@ -174,6 +174,9 @@ QJsonObject TestPlan::toJson() const {
     if (!effectiveOverrides.isEmpty()) {
         obj.insert(QStringLiteral("effective_overrides"), effectiveOverrides);
     }
+    if (!keytipsMap.isEmpty()) {
+        obj.insert(QStringLiteral("keytips_map"), keytipsMap);
+    }
     if (!requirementsCoverage.isEmpty()) {
         obj.insert(QStringLiteral("requirements_coverage"), requirementsCoverage);
     }
@@ -826,6 +829,22 @@ bool PlanCompiler::compile(const CandidateEntry &entry,
                 }
                 plan.thresholds = parseThresholds(mergedThr);
             }
+            if (layer.value(QLatin1String("keytips_map")).isObject()) {
+                const QJsonObject km = layer.value(QLatin1String("keytips_map")).toObject();
+                for (auto it = km.constBegin(); it != km.constEnd(); ++it) {
+                    if (it.key() == QLatin1String("bindings") && it.value().isObject()
+                        && plan.keytipsMap.value(QLatin1String("bindings")).isObject()) {
+                        QJsonObject mergedBindings = plan.keytipsMap.value(QLatin1String("bindings")).toObject();
+                        const QJsonObject sub = it.value().toObject();
+                        for (auto bit = sub.constBegin(); bit != sub.constEnd(); ++bit) {
+                            mergedBindings.insert(bit.key(), bit.value());
+                        }
+                        plan.keytipsMap.insert(QStringLiteral("bindings"), mergedBindings);
+                    } else {
+                        plan.keytipsMap.insert(it.key(), it.value());
+                    }
+                }
+            }
             ingestCases(layer.value(QLatin1String("cases")).toArray(), idx > 0);
         }
     }
@@ -858,6 +877,29 @@ QJsonObject DynamicPlanResolution::toPlanPhasesJson(int staticCaseCount) const {
     };
 }
 
+    QStringList PlanCompiler::findRenderCasesWithoutVisualReference(const TestPlan &plan) {
+    QStringList missing;
+    for (const TestCaseSpec &c : plan.cases) {
+        if (c.category != CategoryId::Render) continue;
+        bool hasVisualRef = false;
+        for (const StepSpec &s : c.steps) {
+            if (s.action == QLatin1String("assert_visual_match")) {
+                hasVisualRef = true;
+                break;
+            }
+            if (s.action == QLatin1String("assert_visible")
+                && !s.params.value(QLatin1String("reference_image")).toString().trimmed().isEmpty()) {
+                hasVisualRef = true;
+                break;
+            }
+        }
+        if (!hasVisualRef) {
+            missing.append(c.caseId);
+        }
+    }
+    return missing;
+}
+
 QString PlanCompiler::computePlanSha256(const TestPlan &plan) {
     const QByteArray bytes = QJsonDocument(plan.toJson()).toJson(QJsonDocument::Compact);
     return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
@@ -877,10 +919,20 @@ DynamicPlanResolution PlanCompiler::resolveDynamicPlan(const TestPlan &staticPla
         if (!t.isEmpty()) ocrLowerSet.insert(t);
     }
 
+    const QJsonObject effectiveKeytips = keytipsMap.isEmpty() ? staticPlan.keytipsMap : keytipsMap;
+    const QJsonObject ktBindings = effectiveKeytips.value(QLatin1String("bindings")).isObject()
+        ? effectiveKeytips.value(QLatin1String("bindings")).toObject()
+        : effectiveKeytips;
+
     auto hasKeytipMatch = [&](const QString &path, const QString &name) -> bool {
-        if (!caps.keytipsAvailable || keytipsMap.isEmpty()) return false;
-        if (!path.isEmpty() && keytipsMap.contains(path)) return true;
-        if (!name.isEmpty() && keytipsMap.contains(name)) return true;
+        if (!caps.keytipsAvailable || ktBindings.isEmpty()) return false;
+        if (!path.isEmpty() && ktBindings.contains(path)) return true;
+        if (!name.isEmpty() && ktBindings.contains(name)) return true;
+        // Case-insensitive match
+        for (auto it = ktBindings.constBegin(); it != ktBindings.constEnd(); ++it) {
+            if (!path.isEmpty() && it.key().compare(path, Qt::CaseInsensitive) == 0) return true;
+            if (!name.isEmpty() && it.key().compare(name, Qt::CaseInsensitive) == 0) return true;
+        }
         return false;
     };
 

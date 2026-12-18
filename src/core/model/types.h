@@ -239,6 +239,9 @@ struct HostEnvironment {
     QString gpuInfo;
     QString systemWinePath;
     QString systemWineVersion;
+    QString effectiveWinePath;
+    QString effectiveWineVersion;
+    QString effectiveWineSource; // "proc_exe" | "bundled_manifest" | "launcher_script" | "system_default"
     QJsonObject toolAvailability; // bwrap, Xvfb, Xephyr, openbox, dpkg-deb, 7z, dbus-run-session, x11vnc
     bool userNamespaceReady = false;
     QString userNamespaceError;

@@ -79,6 +79,7 @@ struct TestPlan {
     ProfileThresholds thresholds;
     QJsonObject effectiveOverrides;                 // T3: frozen runtime overrides (timeouts, sample durations, exit_action)
     QJsonObject requirementsCoverage;               // Phase 2: product spec / version / expected behavior coverage summary
+    QJsonObject keytipsMap;                         // A4: optional profile-declared KeyTips map (office_version, supported_languages, bindings)
     QList<TestCaseSpec> cases;
 
     QJsonObject toJson() const;
@@ -126,6 +127,9 @@ public:
 
     static bool validatePlan(const TestPlan &plan,
                              QList<ValidationError> *errorsOut);
+
+    // F6: Lists CAT_RENDER case IDs that lack assert_visual_match / reference_image (advisory audit)
+    static QStringList findRenderCasesWithoutVisualReference(const TestPlan &plan);
 
     // Deterministic execution stage assignment & stable intra-stage topological sort (T6)
     static int caseExecutionStage(const QString &caseId);

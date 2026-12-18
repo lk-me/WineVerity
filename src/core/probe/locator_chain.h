@@ -1,0 +1,95 @@
+#pragma once
+
+#include "probe/capability_probe.h"
+#include "probe/control_probe.h"
+
+#include <QImage>
+#include <QJsonObject>
+#include <QList>
+#include <QPoint>
+#include <QRect>
+#include <QString>
+#include <QStringList>
+
+#include <atomic>
+#include <functional>
+
+namespace wv {
+
+class AiGateway;
+class IDisplayDriver;
+class RunRecorder;
+class RunSession;
+
+struct LocatorTarget {
+    QString targetName;
+    QString targetRole;
+    QString targetClass;
+    QString targetPath;
+    QString preferredLocator;   // Optional replay hint: prefer same strategy first
+    QString officeVersionHint;  // Optional version check for KeyTips map
+    QString uiLanguageHint;     // Optional UI language check for KeyTips map (e.g. "zh_CN", "en_US")
+};
+
+struct LocatorMatch {
+    bool ok = false;
+    bool executedDirectly = false; // True for KeyTips accelerator (keys already dispatched & step-verified)
+    bool verified = false;         // True when observable effect/OCR verification succeeded
+    bool unverified = false;       // True when action was dispatched (e.g. KeyTips Alt) but unverified -> DISPATCHED_UNVERIFIED
+    bool ambiguous = false;        // R9 hard block: multiple matches -> CLICK_TARGET_AMBIGUOUS (0 clicks)
+    bool destructive = false;      // R9 hard block: destructive control -> CLICK_TARGET_DESTRUCTIVE
+    QString strategyUsed;          // "win32_control_tree" | "keytips_accelerator" | "offline_ocr" | "vision_som"
+    double confidence = 0.0;       // Dynamic confidence in [0.0, 0.99]; KeyTips is NEVER hardcoded 1.0!
+    QPoint clickPoint;
+    QRect bounds;
+    ControlNode matchedControl;
+    QString reasonCode;
+    QString detail;
+    QStringList triedStrategies;
+    QStringList keytipStepLogs;
+};
+
+using OcrFrameCallback = std::function<QList<ControlNode>(const QImage &frame, const QPoint &winOrigin)>;
+
+struct LocatorContext {
+    IDisplayDriver *display = nullptr;
+    quint64 windowId = 0;
+    QRect windowGeometry;
+    QString windowTitle;
+    const ControlTreeSnapshot *controlTree = nullptr;
+    QJsonObject keytipsMap;
+    CapabilityReport capabilities;
+    AiGateway *aiGateway = nullptr;
+    const std::atomic<bool> *cancelFlag = nullptr;
+    OcrFrameCallback ocrOverride; // Optional deterministic OCR hook for unit tests
+};
+
+class ILocatorStrategy {
+public:
+    virtual ~ILocatorStrategy() = default;
+    virtual QString name() const = 0;
+    virtual LocatorMatch locate(const LocatorTarget &target, const LocatorContext &ctx) = 0;
+};
+
+class LocatorChain {
+public:
+    // Executes ordered strategies:
+    //   win32_control_tree -> keytips_accelerator -> offline_ocr -> vision_som
+    // Moves target.preferredLocator to the front when set (for consistent replay).
+    // Short-circuits immediately on R9 ambiguous/destructive hits.
+    static LocatorMatch locate(const LocatorTarget &target, const LocatorContext &ctx);
+
+    // Individual strategy helpers exposed for targeted testing and diagnostics
+    static LocatorMatch locateViaControlTree(const LocatorTarget &target, const LocatorContext &ctx);
+    static LocatorMatch locateViaKeyTips(const LocatorTarget &target, const LocatorContext &ctx);
+    static LocatorMatch locateViaOfflineOcr(const LocatorTarget &target, const LocatorContext &ctx);
+    static LocatorMatch locateViaVisionSom(const LocatorTarget &target, const LocatorContext &ctx);
+
+    // Helper: validates whether keytips_map matches requested office version / UI language
+    static bool isKeyTipsMapCompatible(const QJsonObject &keytipsMap,
+                                       const QString &officeVersionHint,
+                                       const QString &uiLanguageHint,
+                                       QString *mismatchReasonOut = nullptr);
+};
+
+} // namespace wv
