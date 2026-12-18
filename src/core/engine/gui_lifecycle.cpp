@@ -126,8 +126,8 @@ bool GuiLifecycle::isSplashWindow(const WindowInfo &w) {
     if (t == QLatin1String("splash") || t.contains(QLatin1String("splash screen"))) {
         return true;
     }
-    // Filter compact localized startup loading splashes (e.g. Office "正在打开 - Excel" 400x248)
-    // while never misclassifying normal small app dialogs/windows without loading titles.
+    // Filter compact localized startup loading splashes (e.g. Office "正在打开 - Excel" 400x248,
+    // "Excel Startup", "Loading...", etc.) while never misclassifying normal small app dialogs/windows.
     const bool compactLoadingSize = (w.geometry.width() <= 560 && w.geometry.height() <= 380);
     if (compactLoadingSize
         && (t.contains(QStringLiteral("正在打开"))
@@ -136,7 +136,11 @@ bool GuiLifecycle::isSplashWindow(const WindowInfo &w) {
             || t.contains(QStringLiteral("启动中"))
             || t.startsWith(QLatin1String("opening "))
             || t.startsWith(QLatin1String("starting "))
-            || t.startsWith(QLatin1String("loading ")))) {
+            || t.startsWith(QLatin1String("loading "))
+            || t.contains(QLatin1String("startup"))
+            || t.contains(QLatin1String("initializing"))
+            || t.contains(QLatin1String("launching"))
+            || t.contains(QLatin1String("splash")))) {
         return true;
     }
     return false;
@@ -681,11 +685,17 @@ StepResult GuiLifecycle::assertWindowReady(const StepSpec &step,
     // Strictly read min_width, min_height, timeout_ms from the frozen StepSpec (R1)!
     const int minWidth = step.params.value(QLatin1String("min_width")).toInt(100);
     const int minHeight = step.params.value(QLatin1String("min_height")).toInt(80);
-    const int timeoutMs = step.params.value(QLatin1String("timeout_ms")).toInt(5000);
+    const int rawTimeoutMs = step.params.value(QLatin1String("timeout_ms")).toInt(5000);
+    // F3: Continuous stability window requirement (default 0 for fast legacy mocks, 3000ms for Office, overridable via CLI/GUI)
+    const int stableWindowMs = session.resolvedStableWindowMs();
+    const int timeoutMs = (stableWindowMs > 0)
+        ? std::max(rawTimeoutMs, stableWindowMs + 10000)
+        : rawTimeoutMs;
 
-    sr.expected = QStringLiteral("Non-blank business window >=%1x%2 within %3 ms (attempt=%4)")
+    sr.expected = QStringLiteral("Non-blank stable business window >=%1x%2 (stable=%3 ms) within %4 ms (attempt=%5)")
                       .arg(minWidth)
                       .arg(minHeight)
+                      .arg(stableWindowMs)
                       .arg(timeoutMs)
                       .arg(attempt);
 
@@ -695,6 +705,9 @@ StepResult GuiLifecycle::assertWindowReady(const StepSpec &step,
 
     WindowInfo lastWin = session.mainWindow;
     bool lastNonBlank = false;
+    quint64 stableCandidateId = 0;
+    QSize stableCandidateSize;
+    QElapsedTimer stableTimer;
 
     while (true) {
         if (session.isCancelled()) {
@@ -724,7 +737,7 @@ StepResult GuiLifecycle::assertWindowReady(const StepSpec &step,
             return sr;
         }
 
-        // Re-evaluate ALL candidate windows every tick (never stay locked on an auxiliary small window — T5!)
+        // Re-evaluate ALL candidate windows every tick (never stay locked on a splash or auxiliary small window — F3 / T5!)
         const QList<WindowInfo> wins = session.display()->listWindows();
         const WindowCandidateEval bestEval = selectBestWindowCandidate(
             wins, infraPids, bizPids, session.display(),
@@ -737,6 +750,24 @@ StepResult GuiLifecycle::assertWindowReady(const StepSpec &step,
             lastNonBlank = bestEval.nonBlank;
 
             if (bestEval.nonBlank && bestEval.meetsSize) {
+                // F3: Continuous stability window check — if window handle changed (splash -> successor)
+                // or geometry jumped substantially (>100px), reset stability timer and follow the successor!
+                const bool sizeJumped = stableCandidateSize.isValid()
+                    && (std::abs(best.geometry.width() - stableCandidateSize.width()) > 100
+                        || std::abs(best.geometry.height() - stableCandidateSize.height()) > 100);
+                if (stableCandidateId != best.windowId || sizeJumped) {
+                    stableCandidateId = best.windowId;
+                    stableCandidateSize = best.geometry.size();
+                    stableTimer.restart();
+                }
+
+                if (stableWindowMs > 0 && stableTimer.elapsed() < stableWindowMs) {
+                    const qint64 rem = session.remainingBudgetMs(deadlineMs);
+                    if (rem <= 0) break;
+                    QThread::msleep(static_cast<unsigned long>(std::min<qint64>(100, rem)));
+                    continue;
+                }
+
                 session.mainWindow = best;
                 session.mainWindowReady = true;
                 if (isLoginDialogWindow(best)) {
@@ -769,7 +800,7 @@ StepResult GuiLifecycle::assertWindowReady(const StepSpec &step,
                     session.result().telemetry.secondReadyMs = readyElapsed;
                 }
 
-                // Always save the actual frame that satisfied assert_window_ready and list it first for BASE-02 (T1 / T5)
+                // Always save the actual frame AFTER stability window and list it first for BASE-02 (F3 / T1 / T5)
                 const QString readyTag = (attempt >= 2)
                     ? QStringLiteral("base02_attempt%1_ready_%2").arg(attempt).arg(step.id)
                     : QStringLiteral("base02_ready_%1").arg(step.id);
@@ -783,18 +814,20 @@ StepResult GuiLifecycle::assertWindowReady(const StepSpec &step,
                 sr.durationMs = stepTimer.elapsed();
                 sr.assertionExecuted = true;
                 sr.outcome = StepOutcome::Pass;
-                sr.observed = QStringLiteral("Window '%1' (%2x%3) satisfies >=%4x%5 in %6 ms (attempt=%7)%8")
+                sr.observed = QStringLiteral("Window '%1' (%2x%3) satisfies >=%4x%5 (stable=%6 ms) in %7 ms (attempt=%8)%9")
                                   .arg(best.title)
                                   .arg(best.geometry.width())
                                   .arg(best.geometry.height())
                                   .arg(minWidth)
                                   .arg(minHeight)
+                                  .arg(stableWindowMs > 0 ? stableTimer.elapsed() : 0)
                                   .arg(readyElapsed)
                                   .arg(attempt)
                                   .arg(session.loginGateDetected ? QStringLiteral(" [login_dialog]") : QString());
                 sr.extra = QJsonObject{
                     {"attempt", attempt},
                     {"ready_ms", readyElapsed},
+                    {"stable_window_ms", stableWindowMs},
                     {"planned_min_width", minWidth},
                     {"planned_min_height", minHeight},
                     {"observed_width", best.geometry.width()},
@@ -803,6 +836,13 @@ StepResult GuiLifecycle::assertWindowReady(const StepSpec &step,
                 };
                 return sr;
             }
+            // Window dropped below threshold or became blank -> reset stability timer
+            stableCandidateId = 0;
+            stableCandidateSize = QSize();
+        } else {
+            // Candidate window disappeared (e.g. splash closed before successor mapped) -> reset stability timer
+            stableCandidateId = 0;
+            stableCandidateSize = QSize();
         }
 
         const qint64 rem = session.remainingBudgetMs(deadlineMs);

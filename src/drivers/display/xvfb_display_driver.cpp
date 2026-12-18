@@ -8,9 +8,12 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QPair>
 #include <QRandomGenerator>
+#include <QSet>
 #include <QStandardPaths>
 #include <QThread>
+#include <QVector>
 
 #include <xcb/xcb.h>
 #include <xcb/xcb_ewmh.h>
@@ -938,6 +941,235 @@ bool XvfbDisplayDriver::sendAsciiChar(QChar ch) {
     return shiftUpOk;
 }
 
+bool XvfbDisplayDriver::sendUnicodeText(const QString &text,
+                                        quint64 targetWindowId,
+                                        const std::atomic<bool> *cancelFlag) {
+    if (text.isEmpty()) return true;
+    if (!m_conn || xcb_connection_has_error(m_conn)) return false;
+
+    auto cancelled = [&]() -> bool {
+        return cancelFlag != nullptr && cancelFlag->load();
+    };
+    if (cancelled()) return false;
+
+    const xcb_setup_t *setup = xcb_get_setup(m_conn);
+    if (!setup || setup->max_keycode < setup->min_keycode) return false;
+    const int minKc = static_cast<int>(setup->min_keycode);
+    const int maxKc = static_cast<int>(setup->max_keycode);
+    const int totalKc = maxKc - minKc + 1;
+    if (totalKc <= 0 || totalKc > 255) return false;
+
+    // 1. Collect modifier keycodes so we NEVER overwrite Shift/Ctrl/Alt/Super/Lock
+    QSet<int> modKeycodes;
+    xcb_get_modifier_mapping_reply_t *modRep = xcb_get_modifier_mapping_reply(
+        m_conn, xcb_get_modifier_mapping(m_conn), nullptr);
+    if (modRep) {
+        const xcb_keycode_t *modKcs = xcb_get_modifier_mapping_keycodes(modRep);
+        const int modLen = xcb_get_modifier_mapping_keycodes_length(modRep);
+        for (int i = 0; i < modLen; ++i) {
+            if (modKcs[i] != 0) modKeycodes.insert(static_cast<int>(modKcs[i]));
+        }
+        std::free(modRep);
+    }
+
+    // 2. Inspect full keyboard mapping and find genuinely empty/unused keycodes
+    xcb_get_keyboard_mapping_reply_t *mapRep = xcb_get_keyboard_mapping_reply(
+        m_conn, xcb_get_keyboard_mapping(m_conn, static_cast<xcb_keycode_t>(minKc), static_cast<uint8_t>(totalKc)),
+        nullptr);
+    if (!mapRep) return false;
+
+    const int symsPerCode = mapRep->keysyms_per_keycode;
+    const xcb_keysym_t *syms = xcb_get_keyboard_mapping_keysyms(mapRep);
+    const int totalSyms = xcb_get_keyboard_mapping_keysyms_length(mapRep);
+
+    QList<quint8> allFreeKcs;
+    if (symsPerCode > 0) {
+        for (int i = 0; i < totalKc; ++i) {
+            const int kc = minKc + i;
+            if (modKeycodes.contains(kc)) continue;
+            const int base = i * symsPerCode;
+            bool empty = true;
+            for (int col = 0; col < symsPerCode && (base + col) < totalSyms; ++col) {
+                if (syms[base + col] != XCB_NO_SYMBOL) {
+                    empty = false;
+                    break;
+                }
+            }
+            if (empty) {
+                allFreeKcs.append(static_cast<quint8>(kc));
+            }
+        }
+    }
+    std::free(mapRep);
+
+    if (allFreeKcs.isEmpty()) {
+        return false;
+    }
+
+    // Prefer the longest contiguous run of free keycodes so an entire chunk maps in ONE
+    // xcb_change_keyboard_mapping call (minimizing Wine x11drv MappingNotify reloads!).
+    int bestStart = 0;
+    int bestLen = 1;
+    int curStart = 0;
+    for (int i = 1; i <= allFreeKcs.size(); ++i) {
+        const bool contig = (i < allFreeKcs.size()
+                             && static_cast<int>(allFreeKcs[i]) == static_cast<int>(allFreeKcs[i - 1]) + 1);
+        if (!contig) {
+            const int runLen = i - curStart;
+            if (runLen > bestLen) {
+                bestLen = runLen;
+                bestStart = curStart;
+            }
+            curStart = i;
+        }
+    }
+
+    QList<quint8> batchKcs;
+    const bool singleContiguousBlock = (bestLen >= 8 || bestLen == allFreeKcs.size());
+    if (singleContiguousBlock) {
+        const int take = std::min(bestLen, 48);
+        for (int i = 0; i < take; ++i) {
+            batchKcs.append(allFreeKcs[bestStart + i]);
+        }
+    } else {
+        const int take = std::min(allFreeKcs.size(), 48);
+        for (int i = 0; i < take; ++i) {
+            batchKcs.append(allFreeKcs[i]);
+        }
+    }
+    const int maxUniquePerChunk = batchKcs.size();
+
+    auto applyMappingRuns = [&](const QList<QPair<quint8, xcb_keysym_t>> &pairs) -> bool {
+        if (pairs.isEmpty()) return true;
+        int idx = 0;
+        while (idx < pairs.size()) {
+            int end = idx + 1;
+            while (end < pairs.size()
+                   && static_cast<int>(pairs[end].first) == static_cast<int>(pairs[end - 1].first) + 1) {
+                ++end;
+            }
+            const int runLen = end - idx;
+            QVector<xcb_keysym_t> vec(runLen);
+            for (int k = 0; k < runLen; ++k) {
+                vec[k] = pairs[idx + k].second;
+            }
+            xcb_void_cookie_t ck = xcb_change_keyboard_mapping_checked(
+                m_conn,
+                static_cast<uint8_t>(runLen),
+                pairs[idx].first,
+                1,
+                vec.constData());
+            xcb_generic_error_t *err = xcb_request_check(m_conn, ck);
+            if (err) {
+                std::free(err);
+                return false;
+            }
+            idx = end;
+        }
+        xcb_flush(m_conn);
+        // Round-trip sync + single settle wait so Wine x11drv finishes reloading keyboard mapping once per chunk
+        xcb_get_input_focus_reply_t *syncRep = xcb_get_input_focus_reply(
+            m_conn, xcb_get_input_focus(m_conn), nullptr);
+        if (syncRep) std::free(syncRep);
+        QThread::msleep(35);
+        return !xcb_connection_has_error(m_conn);
+    };
+
+    const QVector<uint> cps = text.toUcs4();
+    int pos = 0;
+    while (pos < cps.size()) {
+        if (cancelled()) {
+            releaseAllKeys();
+            return false;
+        }
+
+        // Collect the largest segment starting at `pos` using <= maxUniquePerChunk unique non-ASCII codepoints
+        QHash<uint, quint8> cpToKc;
+        QList<QPair<quint8, xcb_keysym_t>> mapPairs;
+        QList<QPair<quint8, xcb_keysym_t>> restorePairs;
+        int segEnd = pos;
+        while (segEnd < cps.size()) {
+            const uint cp = cps[segEnd];
+            const bool isDirect = (cp == '\n' || cp == '\r' || cp == '\t' || (cp >= 0x20u && cp <= 0x7eu));
+            if (!isDirect && !cpToKc.contains(cp)) {
+                if (cpToKc.size() >= maxUniquePerChunk) {
+                    break;
+                }
+                const quint8 kc = batchKcs[cpToKc.size()];
+                const xcb_keysym_t uniSym = static_cast<xcb_keysym_t>(0x01000000u | (cp & 0x00ffffffu));
+                cpToKc.insert(cp, kc);
+                mapPairs.append(qMakePair(kc, uniSym));
+                restorePairs.append(qMakePair(kc, static_cast<xcb_keysym_t>(XCB_NO_SYMBOL)));
+            }
+            ++segEnd;
+        }
+
+        if (!mapPairs.isEmpty()) {
+            if (!applyMappingRuns(mapPairs)) {
+                (void)applyMappingRuns(restorePairs);
+                return false;
+            }
+        }
+
+        bool segOk = true;
+        for (int i = pos; i < segEnd; ++i) {
+            if (cancelled() || (targetWindowId != 0 && activeWindow() != targetWindowId)) {
+                releaseAllKeys();
+                segOk = false;
+                break;
+            }
+            const uint cp = cps[i];
+            if (cp == '\r') {
+                continue;
+            } else if (cp == '\n') {
+                if (!sendKeySym(0xff0du)) { segOk = false; break; }
+            } else if (cp == '\t') {
+                if (!sendKeySym(0xff09u)) { segOk = false; break; }
+            } else if (cp >= 0x20u && cp <= 0x7eu) {
+                if (!sendAsciiChar(QChar(static_cast<ushort>(cp)))) { segOk = false; break; }
+            } else {
+                const quint8 kc = cpToKc.value(cp, 0);
+                if (kc == 0) { segOk = false; break; }
+                xcb_void_cookie_t downCk = xcb_test_fake_input_checked(
+                    m_conn, XCB_KEY_PRESS, kc, XCB_CURRENT_TIME, m_rootWin, 0, 0, 0);
+                xcb_generic_error_t *downErr = xcb_request_check(m_conn, downCk);
+                if (downErr) {
+                    std::free(downErr);
+                    segOk = false;
+                    break;
+                }
+                if (!m_pressedKeycodes.contains(kc)) m_pressedKeycodes.append(kc);
+                QThread::msleep(10);
+
+                xcb_void_cookie_t upCk = xcb_test_fake_input_checked(
+                    m_conn, XCB_KEY_RELEASE, kc, XCB_CURRENT_TIME, m_rootWin, 0, 0, 0);
+                xcb_generic_error_t *upErr = xcb_request_check(m_conn, upCk);
+                m_pressedKeycodes.removeAll(kc);
+                if (upErr) {
+                    std::free(upErr);
+                    segOk = false;
+                    break;
+                }
+            }
+            QThread::msleep(8);
+        }
+
+        if (!restorePairs.isEmpty()) {
+            // Brief grace so the target app's XLookupString processes the last KeyPress before unmapping
+            QThread::msleep(25);
+            (void)applyMappingRuns(restorePairs);
+        }
+
+        if (!segOk) {
+            return false;
+        }
+        pos = segEnd;
+    }
+
+    m_lastTextInputMode = QStringLiteral("xtest_keysym_batched");
+    return true;
+}
+
 bool XvfbDisplayDriver::supportsClipboard() const {
     return !QStandardPaths::findExecutable(QStringLiteral("xclip")).isEmpty();
 }
@@ -1079,6 +1311,7 @@ bool XvfbDisplayDriver::sendKeySym(quint32) { return false; }
 bool XvfbDisplayDriver::sendKeyDown(quint32) { return false; }
 bool XvfbDisplayDriver::sendKeyUp(quint32) { return false; }
 bool XvfbDisplayDriver::sendAsciiChar(QChar) { return false; }
+bool XvfbDisplayDriver::sendUnicodeText(const QString &, quint64, const std::atomic<bool> *) { return false; }
 bool XvfbDisplayDriver::supportsClipboard() const { return false; }
 bool XvfbDisplayDriver::setClipboardText(const QString &) { return false; }
 QString XvfbDisplayDriver::getClipboardText() { return {}; }

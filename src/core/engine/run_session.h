@@ -3,6 +3,7 @@
 #include "ai/ai_gateway.h"
 #include "display/display_driver.h"
 #include "engine/mock_http_server.h"
+#include "engine/run_health_monitor.h"
 #include "engine/test_runner.h"
 #include "monitor/telemetry_monitor.h"
 #include "plan/action_registry.h"
@@ -34,6 +35,8 @@ public:
     qint64 elapsedMs() const;
     qint64 remainingBudgetMs(qint64 deadlineElapsedMs) const;
     int resolvedReadyTimeoutMs(int stepTimeoutMs) const;
+    int resolvedStableWindowMs() const;
+    int resolvedMaxAutoRelaunch() const;
     int resolvedExitTimeoutMs(int stepTimeoutMs) const;
     // Materializes effective runtime overrides (timeouts, sample durations, exit_action)
     // directly into the frozen TestPlan contract so archived replay & ParityComparator see exact rules (T3).
@@ -118,6 +121,21 @@ public:
 
     int functionalExecuted = 0;
     int functionalFailed = 0;
+
+    // A1/A5/F2: Live session health, last action attribution, controlled relaunch & circuit breaker
+    QString lastExecutedCaseId;
+    QString lastExecutedStepId;
+    QString lastExecutedAction;
+    QJsonObject lastExecutedStepParams;
+    qint64 lastActionMonoMs = -1;
+    int autoRelaunchCount = 0;
+    bool sessionLostUnrecoverable = false;
+    QString sessionLostRootCauseCase;
+    QString sessionLostRootCauseStep;
+    QString sessionLostReasonCode;
+    FailureAttribution sessionLostAttribution = FailureAttribution::None;
+    QStringList sessionLostEvidencePaths;
+    RunHealthMonitor healthMonitor;
 
 private:
     RunOptions m_options;

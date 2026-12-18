@@ -549,11 +549,11 @@ void TestGuiWorkbench::testDeepSeekApiKeyConfigAndButtonSummary() {
     wv::I18n::instance().setLanguage(wv::UiLanguage::ZhCN);
     wv::MainWindow win(profilesDir);
 
-    // Default unconfigured GUI preset is DeepSeek without a key
+    // Default unconfigured GUI preset is DeepSeek (deepseek-flash) without a key
     QCOMPARE(win.aiConfig().providerId, QStringLiteral("deepseek"));
     QCOMPARE(win.aiConfig().endpoint, QStringLiteral("https://api.deepseek.com/v1"));
-    QCOMPARE(win.aiConfig().model, QStringLiteral("deepseek-chat"));
-    QVERIFY(!win.aiConfig().shouldSendVisionImage());
+    QCOMPARE(win.aiConfig().model, QStringLiteral("deepseek-flash"));
+    QVERIFY(win.aiConfig().shouldSendVisionImage());
     QVERIFY2(win.aiConfigButtonText().contains(QStringLiteral("DeepSeek")), qPrintable(win.aiConfigButtonText()));
     QVERIFY2(win.aiConfigButtonText().contains(QStringLiteral("未填 Key")), qPrintable(win.aiConfigButtonText()));
 

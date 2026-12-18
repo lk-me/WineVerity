@@ -4,7 +4,9 @@
 #include "report/report_writer.h"
 
 #include <QDateTime>
+#include <QDir>
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 
 #include <algorithm>
@@ -169,10 +171,9 @@ void RunRecorder::recordStepResult(const QString &stage,
                                    const QString &caseId,
                                    const StepResult &sr,
                                    bool requiredCase) {
-    QString statusStr = toString(sr.outcome);
-    if (sr.outcome == StepOutcome::Blocked && !requiredCase) {
-        statusStr = QStringLiteral("SKIP");
-    }
+    Q_UNUSED(requiredCase);
+    // F1: Runtime inability to complete is ALWAYS recorded as BLOCKED (never rewritten to SKIP).
+    const QString statusStr = toString(sr.outcome);
     QJsonObject ev{
         {"seq", ++m_eventSeq},
         {"ts", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
@@ -223,6 +224,105 @@ QString RunRecorder::saveScreenshot(const QString &name, const QImage &img) {
     return rel;
 }
 
+QStringList RunRecorder::captureFailureEvidenceTrio(const QString &tag, const QString &dedupKey) {
+    if (!m_session.reportTreeReady) return {};
+    if (!dedupKey.isEmpty() && m_failureTrioByDedupKey.contains(dedupKey)) {
+        return m_failureTrioByDedupKey.value(dedupKey);
+    }
+
+    QString safeTag = tag;
+    for (QChar &ch : safeTag) {
+        if (!ch.isLetterOrNumber() && ch != QLatin1Char('_') && ch != QLatin1Char('-')) {
+            ch = QLatin1Char('_');
+        }
+    }
+    if (safeTag.isEmpty()) safeTag = QStringLiteral("failure");
+
+    QStringList paths;
+    const QString diagDir = m_session.outcome().reportDir + QStringLiteral("/assets/diagnostics");
+    QDir().mkpath(diagDir);
+
+    // 1. Root fullscreen screenshot
+    if (m_session.display() && m_session.display()->isRunning()) {
+        const QImage rootImg = m_session.display()->captureScreen();
+        if (!rootImg.isNull()) {
+            const QString pngRel = saveScreenshot(safeTag + QStringLiteral("_root"), rootImg);
+            if (!pngRel.isEmpty()) paths.append(pngRel);
+        }
+    }
+
+    // 2. Window list JSON snapshot
+    {
+        QJsonArray winArr;
+        quint64 activeId = 0;
+        if (m_session.display() && m_session.display()->isRunning()) {
+            activeId = m_session.display()->activeWindow();
+            for (const WindowInfo &w : m_session.display()->listWindows()) {
+                winArr.append(QJsonObject{
+                    {"window_id", QStringLiteral("0x%1").arg(w.windowId, 0, 16)},
+                    {"pid", w.pid},
+                    {"title", w.title},
+                    {"wm_class", w.wmClass},
+                    {"x", w.geometry.x()},
+                    {"y", w.geometry.y()},
+                    {"width", w.geometry.width()},
+                    {"height", w.geometry.height()},
+                    {"supports_ping", w.supportsPing},
+                    {"supports_delete", w.supportsDelete},
+                });
+            }
+        }
+        const QJsonObject winDoc{
+            {"captured_at", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
+            {"active_window_id", QStringLiteral("0x%1").arg(activeId, 0, 16)},
+            {"bound_main_window_id", QStringLiteral("0x%1").arg(m_session.mainWindow.windowId, 0, 16)},
+            {"windows", winArr},
+        };
+        const QString rel = QStringLiteral("assets/diagnostics/%1_windows.json").arg(safeTag);
+        QFile wf(m_session.outcome().reportDir + QLatin1Char('/') + rel);
+        if (wf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            wf.write(QJsonDocument(winDoc).toJson(QJsonDocument::Indented));
+            wf.close();
+            paths.append(rel);
+        }
+    }
+
+    // 3. Task process list JSON snapshot
+    {
+        QJsonArray procArr;
+        if (!m_session.options().disableProcessTelemetry) {
+            for (const auto &p : m_session.telemetry().scanTaskProcesses()) {
+                procArr.append(QJsonObject{
+                    {"pid", p.pid},
+                    {"ppid", p.ppid},
+                    {"comm", p.comm},
+                    {"state", QString(QChar(p.state))},
+                    {"role", (p.role == ProcessRole::Business)
+                                 ? QStringLiteral("business")
+                                 : (p.role == ProcessRole::WineInfra ? QStringLiteral("wine_infra") : QStringLiteral("other"))},
+                });
+            }
+        }
+        const QJsonObject procDoc{
+            {"captured_at", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
+            {"telemetry_disabled", m_session.options().disableProcessTelemetry},
+            {"processes", procArr},
+        };
+        const QString rel = QStringLiteral("assets/diagnostics/%1_processes.json").arg(safeTag);
+        QFile pf(m_session.outcome().reportDir + QLatin1Char('/') + rel);
+        if (pf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            pf.write(QJsonDocument(procDoc).toJson(QJsonDocument::Indented));
+            pf.close();
+            paths.append(rel);
+        }
+    }
+
+    if (!dedupKey.isEmpty()) {
+        m_failureTrioByDedupKey.insert(dedupKey, paths);
+    }
+    return paths;
+}
+
 void RunRecorder::emitFrame(const QImage &frame, const HudEvent &hud) {
     if (m_session.options().callbacks.onFrame && !frame.isNull()) {
         m_session.options().callbacks.onFrame(frame, hud);
@@ -253,7 +353,7 @@ void RunRecorder::recordCaseResult(const CaseResult &inputCr) {
             cr.status = CaseStatus::Fail;
             if (cr.reasonCode.isEmpty()) cr.reasonCode = QStringLiteral("ASSERTION_FAILED");
         } else {
-            cr.status = cr.required ? CaseStatus::Blocked : CaseStatus::Skip;
+            cr.status = CaseStatus::Blocked;
             cr.reasonCode = QStringLiteral("NO_VERIFIED_ASSERTION");
             cr.detail = QStringLiteral("Case finished without any executed assertion (refused PASS)");
         }
@@ -279,10 +379,14 @@ void RunRecorder::recordDefect(Severity sev,
                                const QString &impact,
                                const QString &expected,
                                const QString &observed,
-                               const QStringList &evidence) {
+                               const QStringList &evidence,
+                               FailureAttribution attribution,
+                               const QString &reasonCode) {
     DefectRecord d;
     d.defectId = QStringLiteral("DEF-%1").arg(++m_defectSeq, 3, 10, QLatin1Char('0'));
     d.defectSeverity = sev;
+    d.attribution = attribution;
+    d.reasonCode = reasonCode;
     d.caseIds = QStringList{caseId};
     d.stepId = stepId;
     d.impact = impact;

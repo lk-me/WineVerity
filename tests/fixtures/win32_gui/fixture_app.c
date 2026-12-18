@@ -21,6 +21,7 @@
 #define ID_TIMER_LEAK 2001
 #define ID_TIMER_SPLASH 2002
 #define ID_TIMER_GROW 2003
+#define ID_TIMER_SPLASH_TRANSITION 2004
 #define ID_MENU_FILE_STATUS 3001
 #define ID_MENU_FILE_EXIT   3002
 #define MAX_LEAK_CHUNKS 128
@@ -55,11 +56,16 @@ typedef struct {
     BOOL corrupt_pdf;
     BOOL service_listen;
     BOOL hang_triggered;
+    BOOL self_close_hotkey;
+    BOOL no_new_doc;
+    DWORD splash_ms;
+    DWORD crash_after_clicks;
     DWORD hang_after_clicks;
     DWORD hang_after_hotkeys;
     DWORD grow_after_ms;
     DWORD leak_mb_per_tick;
     wchar_t title[256];
+    wchar_t splash_title[128];
     wchar_t receipt_path[MAX_PATH];
     wchar_t args_log_path[MAX_PATH];
     wchar_t last_http_body[512];
@@ -696,6 +702,10 @@ static LRESULT CALLBACK fixture_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                        (unsigned long)g_state.second_click_count);
             status[(sizeof(status) / sizeof(status[0])) - 1] = L'\0';
             SetWindowTextW(hwnd, status);
+            if (g_state.crash_after_clicks > 0
+                && g_state.click_count >= g_state.crash_after_clicks) {
+                ExitProcess(139u);
+            }
             if (!g_state.hang_triggered
                 && g_state.hang_after_clicks > 0
                 && g_state.click_count >= g_state.hang_after_clicks) {
@@ -786,6 +796,8 @@ static void init_defaults(void) {
     g_state.listen_sock = INVALID_SOCKET;
     wcsncpy(g_state.title, L"ExeHarbor P0 Windows fixture",
             (sizeof(g_state.title) / sizeof(g_state.title[0])) - 1);
+    wcsncpy(g_state.splash_title, L"WineVerity Startup Banner",
+            (sizeof(g_state.splash_title) / sizeof(g_state.splash_title[0])) - 1);
     wcsncpy(g_state.receipt_path, L"C:\\ExeHarbor P0 launches.txt",
             (sizeof(g_state.receipt_path) / sizeof(g_state.receipt_path[0])) - 1);
     wcsncpy(g_state.args_log_path, L"C:\\wv_fixture_args.txt",
@@ -810,6 +822,22 @@ static void parse_cli(int argc, wchar_t **argv) {
             g_state.mode = MODE_OFFICE_EDITOR;
             wcsncpy(g_state.title, L"WineVerity Office Fixture",
                     (sizeof(g_state.title) / sizeof(g_state.title[0])) - 1);
+        } else if (wcscmp(argv[i], L"--unicode-edit") == 0) {
+            g_state.mode = MODE_OFFICE_EDITOR;
+            wcsncpy(g_state.title, L"WineVerity Unicode Edit",
+                    (sizeof(g_state.title) / sizeof(g_state.title[0])) - 1);
+        } else if (wcscmp(argv[i], L"--self-close-hotkey") == 0) {
+            g_state.self_close_hotkey = TRUE;
+        } else if (wcscmp(argv[i], L"--no-new-doc") == 0) {
+            g_state.no_new_doc = TRUE;
+        } else if (wcscmp(argv[i], L"--splash") == 0 && i + 1 < argc) {
+            (void)parse_u32_bounded(argv[++i], 60000u, &g_state.splash_ms);
+        } else if (wcscmp(argv[i], L"--splash-title") == 0 && i + 1 < argc) {
+            wcsncpy(g_state.splash_title, argv[++i],
+                    (sizeof(g_state.splash_title) / sizeof(g_state.splash_title[0])) - 1);
+            g_state.splash_title[(sizeof(g_state.splash_title) / sizeof(g_state.splash_title[0])) - 1] = L'\0';
+        } else if (wcscmp(argv[i], L"--crash-after-clicks") == 0 && i + 1 < argc) {
+            (void)parse_u32_bounded(argv[++i], 10000u, &g_state.crash_after_clicks);
         } else if (wcscmp(argv[i], L"--browser-mock") == 0) {
             g_state.mode = MODE_BROWSER_MOCK;
             wcsncpy(g_state.title, L"WineVerity Browser Fixture",
@@ -887,6 +915,54 @@ static void parse_cli(int argc, wchar_t **argv) {
         DWORD v = 0;
         if (parse_u32_bounded(env_buf, 10000u, &v)) g_state.hang_after_hotkeys = v;
     }
+    if (GetEnvironmentVariableW(L"WV_FIXTURE_SPLASH_MS", env_buf, 64) > 0) {
+        DWORD v = 0;
+        if (parse_u32_bounded(env_buf, 60000u, &v)) g_state.splash_ms = v;
+    }
+    if (GetEnvironmentVariableW(L"WV_FIXTURE_CRASH_AFTER_CLICKS", env_buf, 64) > 0) {
+        DWORD v = 0;
+        if (parse_u32_bounded(env_buf, 10000u, &v)) g_state.crash_after_clicks = v;
+    }
+}
+
+static LRESULT CALLBACK splash_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    switch (msg) {
+    case WM_CREATE:
+        SetTimer(hwnd, ID_TIMER_SPLASH_TRANSITION, g_state.splash_ms, NULL);
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        HBRUSH bg = CreateSolidBrush(RGB(24, 118, 72));
+        FillRect(hdc, &rc, bg);
+        DeleteObject(bg);
+        HBRUSH card = CreateSolidBrush(RGB(255, 255, 255));
+        RECT inner = {24, 24, rc.right - 24, rc.bottom - 24};
+        FillRect(hdc, &inner, card);
+        DeleteObject(card);
+        SetBkMode(hdc, TRANSPARENT);
+        RECT trc = {36, 92, rc.right - 36, 156};
+        DrawTextW(hdc, g_state.splash_title, -1, &trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_TIMER:
+        if (wparam == ID_TIMER_SPLASH_TRANSITION) {
+            KillTimer(hwnd, ID_TIMER_SPLASH_TRANSITION);
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+    case WM_DESTROY:
+        KillTimer(hwnd, ID_TIMER_SPLASH_TRANSITION);
+        PostQuitMessage(0);
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
@@ -935,6 +1011,32 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
 
     if (g_state.high_cpu) {
         g_state.cpu_thread = CreateThread(NULL, 0, cpu_burn_proc, NULL, 0, NULL);
+    }
+
+    if (g_state.splash_ms > 0) {
+        WNDCLASSW swc;
+        memset(&swc, 0, sizeof(swc));
+        swc.lpfnWndProc = splash_wnd_proc;
+        swc.hInstance = inst;
+        swc.lpszClassName = L"WineVerityFixtureSplash";
+        swc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        if (RegisterClassW(&swc)) {
+            HWND shwnd = CreateWindowExW(WS_EX_TOPMOST,
+                                         swc.lpszClassName,
+                                         g_state.splash_title,
+                                         WS_POPUP | WS_BORDER | WS_VISIBLE,
+                                         200, 180, 400, 248,
+                                         NULL, NULL, inst, NULL);
+            if (shwnd) {
+                ShowWindow(shwnd, SW_SHOW);
+                UpdateWindow(shwnd);
+                MSG smsg;
+                while (GetMessageW(&smsg, NULL, 0, 0) > 0) {
+                    TranslateMessage(&smsg);
+                    DispatchMessageW(&smsg);
+                }
+            }
+        }
     }
 
     WNDCLASSW wc;
@@ -987,8 +1089,10 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     }
 
     int width = (g_state.mode == MODE_SPLASH_EXIT) ? 260
+              : (g_state.splash_ms > 0) ? 800
               : (g_state.mode == MODE_OFFICE_EDITOR || g_state.mode == MODE_BROWSER_MOCK) ? 620 : 460;
     int height = (g_state.mode == MODE_SPLASH_EXIT) ? 140
+               : (g_state.splash_ms > 0) ? 600
                : (g_state.mode == MODE_OFFICE_EDITOR || g_state.mode == MODE_BROWSER_MOCK) ? 430 : 260;
     HWND hwnd = CreateWindowExW(0,
                                 wc.lpszClassName,
@@ -1009,6 +1113,11 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         if (msg.message == WM_KEYDOWN) {
             BOOL ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            BOOL shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (g_state.self_close_hotkey && ctrl && shift && msg.wParam == 'Q') {
+                SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                continue;
+            }
             if (g_state.mode == MODE_OFFICE_EDITOR && ctrl) {
                 if (msg.wParam == 'A') {
                     if (g_state.hwnd_edit) {
@@ -1022,11 +1131,13 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
                     continue;
                 }
                 if (msg.wParam == 'N') {
-                    if (g_state.hwnd_edit) {
-                        SetWindowTextW(g_state.hwnd_edit, L"");
-                        SetFocus(g_state.hwnd_edit);
+                    if (!g_state.no_new_doc) {
+                        if (g_state.hwnd_edit) {
+                            SetWindowTextW(g_state.hwnd_edit, L"");
+                            SetFocus(g_state.hwnd_edit);
+                        }
+                        SetWindowTextW(hwnd, L"WineVerity Office Fixture [new]");
                     }
-                    SetWindowTextW(hwnd, L"WineVerity Office Fixture [new]");
                     continue;
                 }
                 if (msg.wParam == 'S') {

@@ -126,6 +126,16 @@ public:
                                  const std::atomic<bool> *cancelFlag = nullptr) override;
 };
 
+struct VisionProbeResult {
+    bool supported = false;
+    QString status = QStringLiteral("NOT_PROBED"); // "PROBED_SUPPORTED" | "PROBED_UNSUPPORTED" | "PROBE_FAILED_FALLBACK_TEXT_ONLY" | "DISABLED"
+    QString model;
+    qint64 latencyMs = -1;
+    QString expectedCode;
+    QString modelReply;
+    QString detail;
+};
+
 struct AiPlanProposal {
     bool ok = false;
     QString reasonCode;
@@ -213,6 +223,12 @@ public:
                     QString *detailOut = nullptr,
                     const std::atomic<bool> *cancelFlag = nullptr);
 
+    // A3 active vision capability probe: sends a tiny 64x64 PNG with a random numeric code
+    // and marks supported=true ONLY when the model accurately reads the code back.
+    VisionProbeResult probeVisionCapability(const std::atomic<bool> *cancelFlag = nullptr);
+    bool hasProbedVision() const { return m_visionProbed; }
+    const VisionProbeResult &lastVisionProbe() const { return m_lastVisionProbe; }
+
     // IP-1: Propose classification & candidate cases from redacted AppManifest + fixed plan
     AiPlanProposal planCandidates(const AppManifest &manifest,
                                   const TestPlan &basePlan,
@@ -266,6 +282,8 @@ private:
     int m_textCallsUsed = 0;
     int m_visionCallsUsed = 0;
     bool m_sessionVisionUnsupported = false;
+    bool m_visionProbed = false;
+    VisionProbeResult m_lastVisionProbe;
     QHash<QString, QJsonObject> m_scopedCache;
 };
 

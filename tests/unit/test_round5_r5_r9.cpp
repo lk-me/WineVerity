@@ -102,7 +102,9 @@ public:
         wv::WindowInfo w;
         w.windowId = 0x9600;
         w.pid = ::getpid();
-        w.title = QStringLiteral("R5b Dual Button Tool");
+        w.title = (m_clickCount > 0)
+            ? QStringLiteral("R5b Dual Button Tool [clicks=%1]").arg(m_clickCount)
+            : QStringLiteral("R5b Dual Button Tool");
         w.wmClass = QStringLiteral("r5b.exe");
         w.geometry = QRect(40, 40, 520, 340);
         w.supportsPing = true;
@@ -155,6 +157,7 @@ public:
         return !m_closed;
     }
     bool sendClick(int x, int y, int) override {
+        m_clickCount += 1;
         if (clickedPoints) clickedPoints->append(QPoint(x, y));
         return true;
     }
@@ -176,6 +179,7 @@ private:
     bool m_running = false;
     bool m_closed = false;
     bool m_menuOpen = false;
+    int m_clickCount = 0;
     QList<quint32> m_held;
 };
 
@@ -241,11 +245,16 @@ public:
     }
     wv::AiRawResponse chatCompletion(const wv::AiConfig &, const QString &,
                                      const QString &sys, const QString &,
-                                     const QByteArray &, const std::atomic<bool> *) override {
+                                     const QByteArray &pngBytes, const std::atomic<bool> *) override {
         wv::AiRawResponse r;
         r.ok = true;
         r.httpStatus = 200;
-        if (sys.contains(QLatin1String("IP-1"))) {
+        if (sys.contains(QLatin1String("vision capability probe")) && !pngBytes.isEmpty()) {
+            QImage probeImg;
+            probeImg.loadFromData(pngBytes, "PNG");
+            const QString code = probeImg.text(QStringLiteral("wv_probe_code"));
+            r.content = QStringLiteral("{\"digits\":\"%1\"}").arg(code);
+        } else if (sys.contains(QLatin1String("IP-1"))) {
             r.content = QStringLiteral("{\"suggested_profile_id\":\"PROFILE_UTILITY_TOOL\",\"suggested_login_gate\":\"NONE\",\"candidate_cases\":[]}");
         } else if (sys.contains(QLatin1String("IP-2"))) {
             r.content = (idx < ip2Replies.size()) ? ip2Replies[idx++] : QStringLiteral("{\"done\":true}");
@@ -650,15 +659,15 @@ void TestRound5R5R9::testR9_AiLowReplaySemanticRelocationAndSwappedOrderCompare(
     });
     const wv::RunOutcome missOut = missRunner.run(missOpts);
     QCOMPARE(missingClicks.size(), 0);
-    bool sawNotFoundSkip = false;
+    bool sawNotFoundBlocked = false;
     for (const auto &c : missOut.result.cases) {
         if (c.caseId.startsWith(QLatin1String("TC-AI-CLK-"))
-            && c.status == wv::CaseStatus::Skip
+            && c.status == wv::CaseStatus::Blocked
             && c.reasonCode == QLatin1String("CLICK_TARGET_NOT_FOUND")) {
-            sawNotFoundSkip = true;
+            sawNotFoundBlocked = true;
         }
     }
-    QVERIFY2(sawNotFoundSkip, "R9 BUG: Missing semantic click target did not skip with CLICK_TARGET_NOT_FOUND!");
+    QVERIFY2(sawNotFoundBlocked, "R9 BUG: Missing semantic click target did not block with CLICK_TARGET_NOT_FOUND!");
 }
 
 QTEST_MAIN(TestRound5R5R9)

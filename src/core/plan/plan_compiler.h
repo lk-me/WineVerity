@@ -37,6 +37,10 @@ struct TestCaseSpec {
     QStringList requiresCaps;
     QStringList preconditions;
     QStringList requirementIds;
+    QString caseOrigin;          // "fixed" | "ai_parsed" | "doc_derived" | "dynamic_crawl"
+    bool planNotSupported = false;
+    QString planNotSupportedReason;
+    QString planNotSupportedDetail;
     bool hasStressProfile = false;
     QJsonObject stressProfile;
     QList<StepSpec> steps;
@@ -55,6 +59,8 @@ struct ProfileThresholds {
     int stressTelemetryIntervalMs = 200;
     int memoryWarmupMs = 5000;
     int memoryMinSamples = 10;
+    int stableWindowMs = 0;      // F3: continuous stable main window requirement (e.g. 3000ms for Office)
+    int maxAutoRelaunch = 1;     // F2: controlled session recovery relaunch budget (default 1, Office 2)
 
     QJsonObject toJson() const;
 };
@@ -88,6 +94,21 @@ struct ProfileMatchResult {
 };
 
 class ActionRegistry;
+struct CapabilityReport;
+
+struct DynamicPlanResolution {
+    QList<TestCaseSpec> resolvedCases;
+    QList<TestCaseSpec> executableCases;
+    QList<TestCaseSpec> notSupportedCases;
+    QList<TestCaseSpec> rejectedDestructiveCases;
+    int aiParsedCaseCount = 0;
+    int docDerivedCaseCount = 0;
+    int notSupportedFilteredCount = 0;
+    QString staticPlanSha256;
+    QString dynamicPlanSha256;
+
+    QJsonObject toPlanPhasesJson(int staticCaseCount) const;
+};
 
 class PlanCompiler {
 public:
@@ -136,6 +157,16 @@ public:
                         QList<ValidationError> *errorsOut,
                         QString *blockReasonCodeOut,
                         QString *blockMessageOut);
+
+    // A3 Stage-2 dynamic plan resolution: rejects unguarded session-destructive AI cases,
+    // resolves semantic click cases against CapabilityReport (marking unlocatable cases
+    // NOT_SUPPORTED / CAPABILITY_MISSING at plan time), and computes dual plan SHA-256 digests.
+    static QString computePlanSha256(const TestPlan &plan);
+    static DynamicPlanResolution resolveDynamicPlan(const TestPlan &staticPlan,
+                                                    const QList<TestCaseSpec> &candidateDynamicCases,
+                                                    const CapabilityReport &caps,
+                                                    const QJsonObject &keytipsMap = QJsonObject(),
+                                                    const QStringList &discoveredOcrLabels = QStringList());
 };
 
 } // namespace wv

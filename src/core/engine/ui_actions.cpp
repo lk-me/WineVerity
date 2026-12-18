@@ -410,6 +410,16 @@ StepResult UiActions::hotkey(const StepSpec &step,
         return sr;
     }
 
+    const QImage beforeFrame = display->captureWindow(session.mainWindow.windowId);
+    QString beforeTitle = session.mainWindow.title;
+    QSet<quint64> beforeWinIds;
+    for (const WindowInfo &w : display->listWindows()) {
+        beforeWinIds.insert(w.windowId);
+        if (w.windowId == session.mainWindow.windowId && !w.title.isEmpty()) {
+            beforeTitle = w.title;
+        }
+    }
+
     const KeyComboResult kr = display->sendKeyCombo(keys, session.mainWindow.windowId, session.options().cancelFlag);
     sr.durationMs = t.elapsed();
     sr.extra = QJsonObject{
@@ -431,6 +441,121 @@ StepResult UiActions::hotkey(const StepSpec &step,
         return sr;
     }
 
+    // F4 & F5: Observe real business state change (title, window set, or visual frame diff) after hotkey!
+    ctx.hadInteractiveAction = true;
+    sr.dispatchStatus = DispatchStatus::Dispatched;
+
+    const bool requireObs = step.params.value(QLatin1String("require_observable_effect")).toBool(false);
+    const bool expectTitleChange = step.params.value(QLatin1String("expect_title_change")).toBool(false);
+    const QString expectedTitleRegex = step.params.value(QLatin1String("expected_title_regex")).toString().trimmed();
+    const double minVisualDiff = step.params.value(QLatin1String("min_visual_diff_ratio")).toDouble(0.002);
+
+    bool isCtrlN = false;
+    {
+        bool hasCtrl = false, hasN = false;
+        for (const QString &k : keys) {
+            if (k.compare(QLatin1String("Ctrl"), Qt::CaseInsensitive) == 0) hasCtrl = true;
+            else if (k.compare(QLatin1String("N"), Qt::CaseInsensitive) == 0) hasN = true;
+        }
+        isCtrlN = hasCtrl && hasN && keys.size() == 2;
+    }
+
+    if (requireObs || expectTitleChange || !expectedTitleRegex.isEmpty() || !ctx.caseId.startsWith(QLatin1String("BASE-"))) {
+        QThread::msleep(100);
+    }
+
+    QString afterTitle = beforeTitle;
+    QSet<quint64> afterWinIds;
+    bool mainStillPresent = false;
+    for (const WindowInfo &w : display->listWindows()) {
+        afterWinIds.insert(w.windowId);
+        if (w.windowId == session.mainWindow.windowId) {
+            mainStillPresent = true;
+            if (!w.title.isEmpty()) afterTitle = w.title;
+        }
+    }
+    const QImage afterFrame = mainStillPresent ? display->captureWindow(session.mainWindow.windowId) : QImage();
+
+    const bool titleChanged = !beforeTitle.isEmpty() && !afterTitle.isEmpty() && (beforeTitle != afterTitle);
+    const bool winSetChanged = (beforeWinIds != afterWinIds);
+    double visualDiffRatio = 0.0;
+    if (!beforeFrame.isNull() && !afterFrame.isNull()) {
+        const ImageDiffResult diff = ImageDiff::compare(beforeFrame, afterFrame, QRect(), 10);
+        if (diff.comparable) {
+            visualDiffRatio = diff.pixelDiffRatio;
+        }
+    }
+    const bool visualChanged = (visualDiffRatio >= minVisualDiff);
+    const bool observedEffect = titleChanged || winSetChanged || visualChanged;
+    if (observedEffect) {
+        ctx.hadObservableBusinessEffect = true;
+        sr.verificationStatus = VerificationStatus::Verified;
+    } else {
+        sr.verificationStatus = VerificationStatus::Unverified;
+    }
+
+    // F5: Capture before/after frame evidence on non-baseline hotkey steps
+    if (!ctx.caseId.startsWith(QLatin1String("BASE-")) && !beforeFrame.isNull() && !afterFrame.isNull()) {
+        const QString bEv = recorder.saveScreenshot(QStringLiteral("%1_%2_before").arg(ctx.caseId, step.id), beforeFrame);
+        const QString aEv = recorder.saveScreenshot(QStringLiteral("%1_%2_after").arg(ctx.caseId, step.id), afterFrame);
+        if (!bEv.isEmpty()) {
+            sr.beforeFrameThumb = bEv;
+            sr.evidencePaths.append(bEv);
+            ctx.caseEvidence.append(bEv);
+        }
+        if (!aEv.isEmpty()) {
+            sr.afterFrameThumb = aEv;
+            sr.evidencePaths.append(aEv);
+            ctx.caseEvidence.append(aEv);
+        }
+    }
+
+    sr.extra.insert(QStringLiteral("before_title"), beforeTitle);
+    sr.extra.insert(QStringLiteral("after_title"), afterTitle);
+    sr.extra.insert(QStringLiteral("title_changed"), titleChanged);
+    sr.extra.insert(QStringLiteral("window_set_changed"), winSetChanged);
+    sr.extra.insert(QStringLiteral("visual_diff_ratio"), std::round(visualDiffRatio * 10000.0) / 10000.0);
+    sr.extra.insert(QStringLiteral("business_effect_observed"), observedEffect);
+
+    if (isCtrlN && observedEffect) {
+        session.satisfiedPreconditions.insert(QStringLiteral("NEW_DOC_OPENED"));
+    }
+
+    const bool hasExplicitEffectAssertion = requireObs || expectTitleChange || !expectedTitleRegex.isEmpty();
+    if (hasExplicitEffectAssertion) {
+        sr.isAssertion = true;
+        sr.assertionExecuted = true;
+        if (expectTitleChange && !titleChanged) {
+            sr.verificationStatus = VerificationStatus::Contradicted;
+            sr.outcome = StepOutcome::Fail;
+            sr.reasonCode = isCtrlN ? QStringLiteral("NEW_DOC_NOT_OPENED") : QStringLiteral("HOTKEY_NO_TITLE_CHANGE");
+            sr.observed = QStringLiteral("Hotkey [%1] produced no window title change ('%2')")
+                              .arg(keys.join(QLatin1Char('+')), afterTitle);
+            return sr;
+        }
+        if (!expectedTitleRegex.isEmpty()) {
+            const QRegularExpression re(expectedTitleRegex);
+            if (!re.isValid() || !re.match(afterTitle).hasMatch()) {
+                sr.verificationStatus = VerificationStatus::Contradicted;
+                sr.outcome = StepOutcome::Fail;
+                sr.reasonCode = QStringLiteral("HOTKEY_TITLE_MISMATCH");
+                sr.observed = QStringLiteral("Window title '%1' did not match regex '%2' after [%3]")
+                                  .arg(afterTitle, expectedTitleRegex, keys.join(QLatin1Char('+')));
+                return sr;
+            }
+        }
+        if (requireObs && !observedEffect) {
+            sr.verificationStatus = VerificationStatus::Contradicted;
+            sr.outcome = StepOutcome::Fail;
+            sr.reasonCode = isCtrlN ? QStringLiteral("NEW_DOC_NOT_OPENED") : QStringLiteral("HOTKEY_NO_OBSERVABLE_EFFECT");
+            sr.observed = QStringLiteral("Hotkey [%1] produced no observable title, window, or visual change (diff=%2)")
+                              .arg(keys.join(QLatin1Char('+'))).arg(visualDiffRatio, 0, 'f', 4);
+            return sr;
+        }
+        ctx.hadNonLivenessAssertion = true;
+    }
+
+    sr.durationMs = t.elapsed();
     sr.outcome = StepOutcome::Pass;
     sr.observed = kr.detail;
     return sr;
@@ -1071,6 +1196,14 @@ StepResult UiActions::click(const StepSpec &step,
     const double minVisualDiff = step.params.value(QLatin1String("min_visual_diff_ratio")).toDouble(0.005);
     const bool visualChanged = (visualDiffRatio >= minVisualDiff);
     const bool businessEffectObserved = titleChanged || visualChanged;
+    ctx.hadInteractiveAction = true;
+    sr.dispatchStatus = DispatchStatus::Dispatched;
+    if (businessEffectObserved) {
+        ctx.hadObservableBusinessEffect = true;
+        sr.verificationStatus = VerificationStatus::Verified;
+    } else {
+        sr.verificationStatus = VerificationStatus::Unverified;
+    }
 
     const bool expectTitleChange = step.params.value(QLatin1String("expect_title_change")).toBool(false);
     const QString expectedTitleRegex = step.params.value(QLatin1String("expected_title_regex")).toString().trimmed();
@@ -1390,6 +1523,14 @@ StepResult UiActions::typeText(const StepSpec &step,
         return sr;
     }
 
+    const QImage beforeFrame = display->captureWindow(session.mainWindow.windowId);
+    QString beforeTitle = session.mainWindow.title;
+    for (const WindowInfo &w : display->listWindows()) {
+        if (w.windowId == session.mainWindow.windowId && !w.title.isEmpty()) {
+            beforeTitle = w.title;
+            break;
+        }
+    }
     const bool ok = display->sendText(expanded, session.mainWindow.windowId, session.options().cancelFlag);
     sr.durationMs = t.elapsed();
     if (!ok) {
@@ -1406,10 +1547,34 @@ StepResult UiActions::typeText(const StepSpec &step,
         return sr;
     }
 
+    ctx.hadInteractiveAction = true;
+    sr.dispatchStatus = DispatchStatus::Dispatched;
+    QThread::msleep(60);
+    QString afterTitle = beforeTitle;
+    for (const WindowInfo &w : display->listWindows()) {
+        if (w.windowId == session.mainWindow.windowId && !w.title.isEmpty()) {
+            afterTitle = w.title;
+            break;
+        }
+    }
+    const QImage afterFrame = display->captureWindow(session.mainWindow.windowId);
+    bool observed = (!beforeTitle.isEmpty() && !afterTitle.isEmpty() && beforeTitle != afterTitle);
+    if (!observed && !beforeFrame.isNull() && !afterFrame.isNull()) {
+        const ImageDiffResult diff = ImageDiff::compare(beforeFrame, afterFrame, QRect(), 8);
+        if (diff.comparable && diff.pixelDiffRatio > 0.00001) {
+            observed = true;
+        }
+    }
+    if (observed) {
+        ctx.hadObservableBusinessEffect = true;
+        sr.verificationStatus = VerificationStatus::Verified;
+    }
+    sr.extra.insert(QStringLiteral("text_input_mode"), display->lastTextInputMode());
     sr.outcome = StepOutcome::Pass;
-    sr.observed = QStringLiteral("Typed %1 character(s) into window 0x%2")
+    sr.observed = QStringLiteral("Typed %1 character(s) into window 0x%2 [%3]")
                       .arg(expanded.size())
-                      .arg(session.mainWindow.windowId, 0, 16);
+                      .arg(session.mainWindow.windowId, 0, 16)
+                      .arg(display->lastTextInputMode());
     return sr;
 }
 
@@ -1442,6 +1607,7 @@ StepResult UiActions::typeUniqueToken(const StepSpec &step,
         return sr;
     }
 
+    const QImage beforeFrame = display->captureWindow(session.mainWindow.windowId);
     const bool ok = display->sendText(token, session.mainWindow.windowId, session.options().cancelFlag);
     sr.durationMs = t.elapsed();
     if (!ok) {
@@ -1458,12 +1624,28 @@ StepResult UiActions::typeUniqueToken(const StepSpec &step,
         return sr;
     }
 
+    ctx.hadInteractiveAction = true;
+    sr.dispatchStatus = DispatchStatus::Dispatched;
+    QThread::msleep(60);
+    const QImage afterFrame = display->captureWindow(session.mainWindow.windowId);
+    if (!beforeFrame.isNull() && !afterFrame.isNull()) {
+        const ImageDiffResult diff = ImageDiff::compare(beforeFrame, afterFrame, QRect(), 8);
+        if (diff.comparable && diff.pixelDiffRatio > 0.00001) {
+            ctx.hadObservableBusinessEffect = true;
+            sr.verificationStatus = VerificationStatus::Verified;
+        }
+    }
     if (!bindKey.isEmpty()) {
         ctx.boundStrings.insert(bindKey, token);
     }
-    sr.extra = QJsonObject{{"bind", bindKey}, {"token", token}};
+    sr.extra = QJsonObject{
+        {"bind", bindKey},
+        {"token", token},
+        {"text_input_mode", display->lastTextInputMode()},
+    };
     sr.outcome = StepOutcome::Pass;
-    sr.observed = QStringLiteral("Typed unique token '%1' and bound to '%2'").arg(token, bindKey);
+    sr.observed = QStringLiteral("Typed unique token '%1' and bound to '%2' [%3]")
+                      .arg(token, bindKey, display->lastTextInputMode());
     return sr;
 }
 

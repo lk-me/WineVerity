@@ -82,6 +82,8 @@ add_library(wineverity-core STATIC
     engine/test_runner.cpp
     probe/control_probe.h
     probe/control_probe.cpp
+    probe/capability_probe.h
+    probe/capability_probe.cpp
     probe/som_annotator.h
     probe/som_annotator.cpp
     ai/privacy_guard.h

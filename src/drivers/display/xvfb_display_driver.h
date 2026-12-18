@@ -37,6 +37,9 @@ public:
     bool sendKeyDown(quint32 keysym) override;
     bool sendKeyUp(quint32 keysym) override;
     bool sendAsciiChar(QChar ch) override;
+    bool sendUnicodeText(const QString &text,
+                         quint64 targetWindowId,
+                         const std::atomic<bool> *cancelFlag = nullptr) override;
     bool supportsClipboard() const override;
     bool setClipboardText(const QString &text) override;
     QString getClipboardText() override;

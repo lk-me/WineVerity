@@ -1,5 +1,6 @@
 #include "engine/case_executor.h"
 
+#include "engine/failure_attributor.h"
 #include "report/result_aggregator.h"
 
 #include <QElapsedTimer>
@@ -30,6 +31,9 @@ CaseResult buildBaseCaseResult(const TestCaseSpec &spec,
     cr.assertionsPassed = assertionsPassed;
     cr.assertionsFailed = assertionsFailed;
     cr.evidencePaths = evidence;
+    if (st != CaseStatus::Pass && st != CaseStatus::NotApplicable && st != CaseStatus::Skip) {
+        cr.attribution = FailureAttributor::classifyFailure(reasonCode, detail).attribution;
+    }
     return cr;
 }
 
@@ -52,6 +56,21 @@ bool isBusinessInputAction(const QString &action) {
     return kInputActions.contains(action);
 }
 
+bool isLivenessOnlyAssertion(const QString &action) {
+    return action == QLatin1String("assert_window_responsive")
+        || action == QLatin1String("assert_business_process_alive")
+        || action == QLatin1String("assert_frame_not_blank");
+}
+
+void appendUniqueEvidence(QStringList *dst, const QStringList &src) {
+    if (!dst) return;
+    for (const QString &p : src) {
+        if (!p.isEmpty() && !dst->contains(p)) {
+            dst->append(p);
+        }
+    }
+}
+
 } // namespace
 
 CaseExecutor::CaseExecutor(const StepExecutor &stepExecutor)
@@ -71,6 +90,23 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
         return CaseStatus::NotApplicable;
     }
 
+    // 1b. A3 Plan-time NOT_SUPPORTED resolution: do NOT dispatch unlocatable cases at runtime!
+    if (spec.planNotSupported) {
+        CaseResult cr = buildBaseCaseResult(
+            spec,
+            CaseStatus::NotSupported,
+            spec.planNotSupportedReason.isEmpty() ? QStringLiteral("CAPABILITY_MISSING") : spec.planNotSupportedReason,
+            spec.planNotSupportedDetail.isEmpty()
+                ? QStringLiteral("Marked NOT_SUPPORTED during A3 runtime capability resolution")
+                : spec.planNotSupportedDetail,
+            0, 0, 0);
+        cr.dispatchStatus = DispatchStatus::BlockedPrecheck;
+        cr.verificationStatus = VerificationStatus::NotApplicable;
+        cr.attribution = FailureAttribution::Env;
+        recorder.recordCaseResult(cr);
+        return CaseStatus::NotSupported;
+    }
+
     // 2. Check cancellation BEFORE starting case (R4)
     if (session.isCancelled()) {
         session.result().runStatus = RunStatus::Cancelled;
@@ -80,13 +116,42 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
         return CaseStatus::Skip;
     }
 
+    // 2b. F2 / A5 Single root-cause short-circuit when session is unrecoverably lost or circuit is open
+    if (session.sessionLostUnrecoverable
+        && spec.caseId != QLatin1String("BASE-01")
+        && spec.caseId != QLatin1String("BASE-02")
+        && spec.caseId != QLatin1String("BASE-06")
+        && spec.caseId != QLatin1String("BASE-02-REUSE")) {
+        const QString rc = session.sessionLostReasonCode.isEmpty()
+            ? QStringLiteral("APP_SESSION_LOST")
+            : session.sessionLostReasonCode;
+        const QString detail = session.sessionLostRootCauseCase.isEmpty()
+            ? QStringLiteral("Short-circuited due to unrecoverable session loss (%1)").arg(rc)
+            : QStringLiteral("Short-circuited due to %1 (root_cause=%2/%3)")
+                  .arg(rc, session.sessionLostRootCauseCase, session.sessionLostRootCauseStep);
+        CaseResult cr = buildBaseCaseResult(
+            spec, CaseStatus::Blocked, rc, detail, 0, 0, 0, session.sessionLostEvidencePaths);
+        cr.dispatchStatus = DispatchStatus::BlockedPrecheck;
+        cr.verificationStatus = VerificationStatus::NotApplicable;
+        cr.rootCauseCase = session.sessionLostRootCauseCase;
+        cr.rootCauseStep = session.sessionLostRootCauseStep;
+        cr.attribution = (session.sessionLostAttribution != FailureAttribution::None)
+            ? session.sessionLostAttribution
+            : FailureAttributor::classifyFailure(rc, detail).attribution;
+        recorder.recordCaseResult(cr);
+        return CaseStatus::Blocked;
+    }
+
     // 3. Check upstream dependencies
     for (const QString &dep : spec.dependsOn) {
         const CaseStatus depSt = recorder.caseStatuses().value(dep, CaseStatus::Blocked);
         if (depSt != CaseStatus::Pass) {
-            recorder.recordCaseResult(buildBaseCaseResult(
+            CaseResult cr = buildBaseCaseResult(
                 spec, CaseStatus::Blocked, QStringLiteral("UPSTREAM_FAILED"),
-                QStringLiteral("Blocked because dependency '%1' did not pass").arg(dep), 0, 0, 0));
+                QStringLiteral("Blocked because dependency '%1' did not pass").arg(dep), 0, 0, 0);
+            cr.rootCauseCase = dep;
+            cr.attribution = FailureAttribution::None;
+            recorder.recordCaseResult(cr);
             return CaseStatus::Blocked;
         }
     }
@@ -97,6 +162,7 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
 
     if (spec.requiresCaps.contains(QStringLiteral("login_session"))
         && session.options().loginStrategy == QLatin1String("skip")) {
+        // Planned policy exclusion for optional login cases under login_strategy=skip
         const CaseStatus st = spec.required ? CaseStatus::Blocked : CaseStatus::Skip;
         recorder.recordCaseResult(buildBaseCaseResult(
             spec, st, QStringLiteral("LOGIN_REQUIRED"),
@@ -108,12 +174,12 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
         if (session.satisfiedPreconditions.contains(pre)) {
             continue;
         }
-        const CaseStatus st = spec.required ? CaseStatus::Blocked : CaseStatus::Skip;
         const bool isLoginRelatedPre = (pre == QLatin1String("LOGIN_COMPLETED")
                                         || pre == QLatin1String("OFFLINE_OR_LOGGED_IN")
                                         || pre == QLatin1String("STANDARD_FILE_MENU")
                                         || pre == QLatin1String("NEW_DOC_OPENED"));
         if (pre == QLatin1String("LOGIN_COMPLETED") || (loginGateActive && isLoginRelatedPre)) {
+            const CaseStatus st = spec.required ? CaseStatus::Blocked : CaseStatus::Skip;
             recorder.recordCaseResult(buildBaseCaseResult(
                 spec, st, QStringLiteral("LOGIN_REQUIRED"),
                 QStringLiteral("Login dialog '%1' is active; precondition '%2' not satisfied under login_strategy=%3")
@@ -121,11 +187,13 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
                 0, 0, 0));
             return st;
         }
-        recorder.recordCaseResult(buildBaseCaseResult(
-            spec, st, QStringLiteral("PRECONDITION_NOT_MET"),
+        // F1: Runtime unmet precondition is ALWAYS BLOCKED (never rewritten to SKIP!)
+        CaseResult cr = buildBaseCaseResult(
+            spec, CaseStatus::Blocked, QStringLiteral("PRECONDITION_NOT_MET"),
             QStringLiteral("Required runtime precondition '%1' is not satisfied").arg(pre),
-            0, 0, 0));
-        return st;
+            0, 0, 0);
+        recorder.recordCaseResult(cr);
+        return CaseStatus::Blocked;
     }
 
     // F5: While a login dialog is active and unauthenticated, forbid dispatching business input
@@ -145,7 +213,7 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
         }
     }
 
-    // 5. Case-level capability check
+    // 5. Case-level capability check (F1: runtime capability inability is BLOCKED, never SKIP)
     QStringList missingCaps;
     for (const QString &cap : spec.requiresCaps) {
         if (!session.availableCaps.contains(cap) && !missingCaps.contains(cap)) {
@@ -153,15 +221,14 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
         }
     }
     if (!missingCaps.isEmpty()) {
-        const CaseStatus st = spec.required ? CaseStatus::Blocked : CaseStatus::Skip;
         recorder.recordCaseResult(buildBaseCaseResult(
-            spec, st, QStringLiteral("CAPABILITY_MISSING"),
+            spec, CaseStatus::Blocked, QStringLiteral("CAPABILITY_MISSING"),
             QStringLiteral("Missing required capabilities: %1").arg(missingCaps.join(QStringLiteral(", "))),
             0, 0, 0));
-        return st;
+        return CaseStatus::Blocked;
     }
 
-    // 6. Pre-step action registry, implementation, and capability check BEFORE side effects (G1.1)
+    // 6. Pre-step action registry, implementation, and capability check BEFORE side effects (G1.1 / F1)
     for (const StepSpec &st : spec.steps) {
         const ActionSpec *as = session.actionRegistry().find(st.action);
         if (!as) {
@@ -173,9 +240,8 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
             sr.expected = QStringLiteral("Action registered in ActionRegistry");
             sr.observed = QStringLiteral("Step %1 uses unregistered action '%2'").arg(st.id, st.action);
             recorder.recordStepResult(stage, spec.caseId, sr, spec.required);
-            const CaseStatus cst = spec.required ? CaseStatus::Blocked : CaseStatus::Skip;
-            recorder.recordCaseResult(buildBaseCaseResult(spec, cst, sr.reasonCode, sr.observed, 0, 0, 0));
-            return cst;
+            recorder.recordCaseResult(buildBaseCaseResult(spec, CaseStatus::Blocked, sr.reasonCode, sr.observed, 0, 0, 0));
+            return CaseStatus::Blocked;
         }
         if (!as->implemented || !m_stepExecutor.hasHandler(st.action)) {
             StepResult sr;
@@ -187,9 +253,8 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
             sr.observed = QStringLiteral("Step %1 action '%2' is registered but not implemented in current backend")
                               .arg(st.id, st.action);
             recorder.recordStepResult(stage, spec.caseId, sr, spec.required);
-            const CaseStatus cst = spec.required ? CaseStatus::Blocked : CaseStatus::Skip;
-            recorder.recordCaseResult(buildBaseCaseResult(spec, cst, sr.reasonCode, sr.observed, 0, 0, 0));
-            return cst;
+            recorder.recordCaseResult(buildBaseCaseResult(spec, CaseStatus::Blocked, sr.reasonCode, sr.observed, 0, 0, 0));
+            return CaseStatus::Blocked;
         }
         QStringList reqCaps = as->requiredCapabilities;
         const LifecycleType lc = session.result().plan.lifecycle;
@@ -215,9 +280,8 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
             sr.observed = QStringLiteral("Step %1 (%2) missing capabilities: %3")
                               .arg(st.id, st.action, stepMissing.join(QStringLiteral(", ")));
             recorder.recordStepResult(stage, spec.caseId, sr, spec.required);
-            const CaseStatus cst = spec.required ? CaseStatus::Blocked : CaseStatus::Skip;
-            recorder.recordCaseResult(buildBaseCaseResult(spec, cst, sr.reasonCode, sr.observed, 0, 0, 0));
-            return cst;
+            recorder.recordCaseResult(buildBaseCaseResult(spec, CaseStatus::Blocked, sr.reasonCode, sr.observed, 0, 0, 0));
+            return CaseStatus::Blocked;
         }
     }
 
@@ -235,16 +299,30 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
     bool stepCancelled = false;
     bool stepBlocked = false;
     bool stepFailed = false;
+    bool anyDispatched = false;
     QString failStepId, failRc, failExpected, failObserved, failMsg;
     QString lastSuccessObserved;
 
     for (const StepSpec &st : spec.steps) {
+        // Track last executed action for A1/F2 session-loss root-cause attribution
+        session.lastExecutedCaseId = spec.caseId;
+        session.lastExecutedStepId = st.id;
+        session.lastExecutedAction = st.action;
+        session.lastExecutedStepParams = st.params;
+        session.lastActionMonoMs = session.elapsedMs();
+
         const StepResult sr = m_stepExecutor.execute(st, ctx, session, recorder);
         recorder.recordStepResult(stage, spec.caseId, sr, spec.required);
 
+        if (sr.dispatchStatus == DispatchStatus::Dispatched) {
+            anyDispatched = true;
+        }
         if (sr.isAssertion && sr.assertionExecuted) {
             if (sr.outcome == StepOutcome::Pass) {
                 assertionsPassed += 1;
+                if (!isLivenessOnlyAssertion(sr.action)) {
+                    ctx.hadNonLivenessAssertion = true;
+                }
             } else if (sr.outcome == StepOutcome::Fail) {
                 assertionsFailed += 1;
             }
@@ -292,10 +370,16 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
     }
 
     if (stepBlocked) {
-        const CaseStatus cst = spec.required ? CaseStatus::Blocked : CaseStatus::Skip;
-        recorder.recordCaseResult(buildBaseCaseResult(
-            spec, cst, failRc, failMsg, durMs, assertionsPassed, assertionsFailed, ctx.caseEvidence));
-        return cst;
+        // F8: Automatically capture root fullscreen + windows.json + processes.json on first non-PASS per case
+        appendUniqueEvidence(&ctx.caseEvidence,
+                             recorder.captureFailureEvidenceTrio(QStringLiteral("%1_%2_blocked").arg(spec.caseId, failStepId)));
+        // F1: Runtime step block is ALWAYS CaseStatus::Blocked (NEVER SKIP!)
+        CaseResult cr = buildBaseCaseResult(
+            spec, CaseStatus::Blocked, failRc, failMsg, durMs, assertionsPassed, assertionsFailed, ctx.caseEvidence);
+        cr.dispatchStatus = anyDispatched ? DispatchStatus::Dispatched : DispatchStatus::DispatchFailed;
+        cr.verificationStatus = VerificationStatus::NotApplicable;
+        recorder.recordCaseResult(cr);
+        return CaseStatus::Blocked;
     }
 
     if (stepFailed) {
@@ -303,18 +387,55 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
             session.functionalExecuted += 1;
             session.functionalFailed += 1;
         }
-        recorder.recordCaseResult(buildBaseCaseResult(
-            spec, CaseStatus::Fail, failRc, failMsg, durMs, assertionsPassed, assertionsFailed, ctx.caseEvidence));
-        recorder.recordDefect(spec.severity, spec.caseId, failStepId, failMsg, failExpected, failObserved, ctx.caseEvidence);
+        // F8: Automatically capture failure evidence trio on FAIL
+        appendUniqueEvidence(&ctx.caseEvidence,
+                             recorder.captureFailureEvidenceTrio(QStringLiteral("%1_%2_failed").arg(spec.caseId, failStepId)));
+        CaseResult cr = buildBaseCaseResult(
+            spec, CaseStatus::Fail, failRc, failMsg, durMs, assertionsPassed, assertionsFailed, ctx.caseEvidence);
+        cr.dispatchStatus = anyDispatched ? DispatchStatus::Dispatched : DispatchStatus::DispatchFailed;
+        cr.verificationStatus = VerificationStatus::Contradicted;
+        recorder.recordCaseResult(cr);
+        const FailureAttribution defAttr = (cr.attribution != FailureAttribution::None)
+            ? cr.attribution
+            : FailureAttribution::App;
+        recorder.recordDefect(spec.severity, spec.caseId, failStepId, failMsg, failExpected, failObserved,
+                              ctx.caseEvidence, defAttr, failRc);
         return CaseStatus::Fail;
     }
 
+    // F5: Interactive non-baseline case whose steps dispatched actions WITHOUT any observable business effect
+    // AND without any non-liveness business assertion MUST be marked DISPATCHED_UNVERIFIED (NEVER PASS)!
+    if (!isBaselineCaseId(spec.caseId)
+        && ctx.hadInteractiveAction
+        && !ctx.hadObservableBusinessEffect
+        && !ctx.hadNonLivenessAssertion) {
+        CaseResult cr = buildBaseCaseResult(
+            spec, CaseStatus::DispatchedUnverified, QStringLiteral("NO_BUSINESS_ASSERTION"),
+            QStringLiteral("Interactive action(s) dispatched with liveness check only and no observable business state change"),
+            durMs, assertionsPassed, assertionsFailed, ctx.caseEvidence);
+        cr.dispatchStatus = DispatchStatus::Dispatched;
+        cr.verificationStatus = VerificationStatus::Unverified;
+        cr.attribution = FailureAttribution::TestDesign;
+        recorder.recordCaseResult(cr);
+        return CaseStatus::DispatchedUnverified;
+    }
+
     if (assertionsPassed <= 0) {
-        const CaseStatus cst = spec.required ? CaseStatus::Blocked : CaseStatus::Skip;
+        if (ctx.hadInteractiveAction || anyDispatched) {
+            CaseResult cr = buildBaseCaseResult(
+                spec, CaseStatus::DispatchedUnverified, QStringLiteral("NO_VERIFIED_ASSERTION"),
+                QStringLiteral("Action(s) dispatched without any executed business assertion"),
+                durMs, 0, 0, ctx.caseEvidence);
+            cr.dispatchStatus = DispatchStatus::Dispatched;
+            cr.verificationStatus = VerificationStatus::Unverified;
+            cr.attribution = FailureAttribution::TestDesign;
+            recorder.recordCaseResult(cr);
+            return CaseStatus::DispatchedUnverified;
+        }
         recorder.recordCaseResult(buildBaseCaseResult(
-            spec, cst, QStringLiteral("NO_VERIFIED_ASSERTION"),
+            spec, CaseStatus::Blocked, QStringLiteral("NO_VERIFIED_ASSERTION"),
             QStringLiteral("No registered assertion was executed"), durMs, 0, 0, ctx.caseEvidence));
-        return cst;
+        return CaseStatus::Blocked;
     }
 
     if (!isBaselineCaseId(spec.caseId)) {
@@ -323,9 +444,15 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
     const QString passDetail = lastSuccessObserved.isEmpty()
         ? QStringLiteral("All %1 assertion(s) passed").arg(assertionsPassed)
         : QStringLiteral("%1 (%2 assertion(s) passed)").arg(lastSuccessObserved).arg(assertionsPassed);
-    recorder.recordCaseResult(buildBaseCaseResult(
-        spec, CaseStatus::Pass, {}, passDetail, durMs, assertionsPassed, assertionsFailed, ctx.caseEvidence));
-    return CaseStatus::Pass;
+    CaseResult passCr = buildBaseCaseResult(
+        spec, CaseStatus::Pass, {}, passDetail, durMs, assertionsPassed, assertionsFailed, ctx.caseEvidence);
+    passCr.dispatchStatus = (ctx.hadInteractiveAction || anyDispatched)
+        ? DispatchStatus::Dispatched
+        : DispatchStatus::NotRun;
+    passCr.verificationStatus = VerificationStatus::Verified;
+    (void)ResultAggregator::applyFastPassNoEvidenceGuard(&passCr);
+    recorder.recordCaseResult(passCr);
+    return passCr.status;
 }
 
 } // namespace wv

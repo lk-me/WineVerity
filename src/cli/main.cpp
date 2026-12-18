@@ -71,8 +71,8 @@ void printUsage() {
         "    --ai                        Enable AI mode (IP-1..IP-4, IP-6)\n"
         "    --ai-provider <id>          Preset: deepseek|openai|dashscope|zhipu|moonshot|siliconflow|ollama|custom\n"
         "    --ai-endpoint <url>         OpenAI-compatible / DeepSeek / Ollama API base URL\n"
-        "    --ai-model <name>           Text/chat model name (e.g. deepseek-chat)\n"
-        "    --ai-vision-model <name>    Multimodal VLM model name (optional; omit for DeepSeek text-only)\n"
+        "    --ai-model <name>           Model name (e.g. deepseek-flash or deepseek-v4-pro)\n"
+        "    --ai-vision-model <name>    Optional separate VLM model name (empty follows --ai-model; probed actively)\n"
         "    --ai-api-key <key>          Direct API key (e.g. sk-...)\n"
         "    --ai-api-key-file <path>    Read API key from a local file\n"
         "    --ai-api-key-env <VAR>      Environment variable holding API key (e.g. DEEPSEEK_API_KEY)\n"
@@ -92,7 +92,9 @@ void printUsage() {
         "    --keep-sandbox              Retain temporary sandbox after teardown\n"
         "    --verify-second-launch      Re-launch once reusing same task prefix\n"
         "    --exit-action <wm_close|return_key>\n"
-        "    --ready-timeout-ms <N>      Override readiness timeout\n"
+        "    --ready-timeout-ms <N>      Override readiness timeout (Office default: 120000 ms)\n"
+        "    --stable-window-ms <N>      Override BASE-02 continuous stability window (Office default: 3000 ms)\n"
+        "    --max-auto-relaunch <N>     Override controlled session relaunch budget (default: 1, Office: 2)\n"
         "    --exit-timeout-ms <N>       Override graceful exit timeout\n"
         "    --file-arg <arg>            Pass file argument for %f/%F (repeatable)\n"
         "    --json                      Print full JSON summary to stdout\n",
@@ -1206,6 +1208,14 @@ int main(int argc, char **argv) {
                 QString v;
                 if (!nextVal(&v)) return 2;
                 opts.readyTimeoutMsOverride = v.toInt();
+            } else if (a == QLatin1String("--stable-window-ms")) {
+                QString v;
+                if (!nextVal(&v)) return 2;
+                opts.stableWindowMsOverride = std::max(0, v.toInt());
+            } else if (a == QLatin1String("--max-auto-relaunch")) {
+                QString v;
+                if (!nextVal(&v)) return 2;
+                opts.maxAutoRelaunchOverride = std::max(0, v.toInt());
             } else if (a == QLatin1String("--exit-timeout-ms")) {
                 QString v;
                 if (!nextVal(&v)) return 2;

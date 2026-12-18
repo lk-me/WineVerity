@@ -67,6 +67,8 @@ struct RunOptions {
     QString exitAction = QStringLiteral("wm_close"); // "wm_close" or "return_key"
     QStringList fileArgs;                            // expanded into %f/%F
     int readyTimeoutMsOverride = 0;                  // 0 -> use profile threshold
+    int stableWindowMsOverride = -1;                 // -1 -> use profile threshold (F3)
+    int maxAutoRelaunchOverride = -1;                // -1 -> use profile threshold (F2: default 1, Office 2)
     int gracefulExitTimeoutMsOverride = 0;           // 0 -> use profile threshold
     int steadySampleMsOverride = 0;                  // 0 -> default 4000ms
     bool simulateIsolationUnavailable = false;       // for A03 preflight acceptance test

@@ -1,7 +1,10 @@
 #include "plan/plan_compiler.h"
+#include "engine/failure_attributor.h"
 #include "engine/lifecycle_strategy.h"
 #include "plan/action_registry.h"
+#include "probe/capability_probe.h"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -67,6 +70,8 @@ ProfileThresholds parseThresholds(const QJsonObject &obj) {
     if (obj.contains(QLatin1String("stress_telemetry_interval_ms"))) t.stressTelemetryIntervalMs = obj.value(QLatin1String("stress_telemetry_interval_ms")).toInt(t.stressTelemetryIntervalMs);
     if (obj.contains(QLatin1String("memory_warmup_ms"))) t.memoryWarmupMs = obj.value(QLatin1String("memory_warmup_ms")).toInt(t.memoryWarmupMs);
     if (obj.contains(QLatin1String("memory_min_samples"))) t.memoryMinSamples = obj.value(QLatin1String("memory_min_samples")).toInt(t.memoryMinSamples);
+    if (obj.contains(QLatin1String("stable_window_ms"))) t.stableWindowMs = std::max(0, obj.value(QLatin1String("stable_window_ms")).toInt(t.stableWindowMs));
+    if (obj.contains(QLatin1String("max_auto_relaunch"))) t.maxAutoRelaunch = std::max(0, obj.value(QLatin1String("max_auto_relaunch")).toInt(t.maxAutoRelaunch));
     return t;
 }
 
@@ -120,6 +125,13 @@ QJsonObject TestCaseSpec::toJson() const {
     if (!requirementIds.isEmpty()) {
         obj.insert(QStringLiteral("requirement_ids"), strListToJson(requirementIds));
     }
+    if (!caseOrigin.isEmpty()) {
+        obj.insert(QStringLiteral("case_origin"), caseOrigin);
+    }
+    if (planNotSupported) {
+        obj.insert(QStringLiteral("plan_not_supported"), true);
+        obj.insert(QStringLiteral("plan_not_supported_reason"), planNotSupportedReason);
+    }
     return obj;
 }
 
@@ -135,6 +147,8 @@ QJsonObject ProfileThresholds::toJson() const {
         {"stress_telemetry_interval_ms", stressTelemetryIntervalMs},
         {"memory_warmup_ms", memoryWarmupMs},
         {"memory_min_samples", memoryMinSamples},
+        {"stable_window_ms", stableWindowMs},
+        {"max_auto_relaunch", maxAutoRelaunch},
     };
 }
 
@@ -829,6 +843,139 @@ bool PlanCompiler::compile(const CandidateEntry &entry,
 
     if (planOut) *planOut = plan;
     return true;
+}
+
+QJsonObject DynamicPlanResolution::toPlanPhasesJson(int staticCaseCount) const {
+    return QJsonObject{
+        {"static_plan_sha256", staticPlanSha256},
+        {"static_case_count", staticCaseCount},
+        {"dynamic_plan_sha256", dynamicPlanSha256},
+        {"dynamic_added_count", executableCases.size()},
+        {"ai_parsed_case_count", aiParsedCaseCount},
+        {"doc_derived_case_count", docDerivedCaseCount},
+        {"not_supported_filtered_count", notSupportedFilteredCount},
+        {"rejected_destructive_count", rejectedDestructiveCases.size()},
+    };
+}
+
+QString PlanCompiler::computePlanSha256(const TestPlan &plan) {
+    const QByteArray bytes = QJsonDocument(plan.toJson()).toJson(QJsonDocument::Compact);
+    return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+}
+
+DynamicPlanResolution PlanCompiler::resolveDynamicPlan(const TestPlan &staticPlan,
+                                                       const QList<TestCaseSpec> &candidateDynamicCases,
+                                                       const CapabilityReport &caps,
+                                                       const QJsonObject &keytipsMap,
+                                                       const QStringList &discoveredOcrLabels) {
+    DynamicPlanResolution out;
+    out.staticPlanSha256 = computePlanSha256(staticPlan);
+
+    QSet<QString> ocrLowerSet;
+    for (const QString &lbl : discoveredOcrLabels) {
+        const QString t = lbl.trimmed().toLower();
+        if (!t.isEmpty()) ocrLowerSet.insert(t);
+    }
+
+    auto hasKeytipMatch = [&](const QString &path, const QString &name) -> bool {
+        if (!caps.keytipsAvailable || keytipsMap.isEmpty()) return false;
+        if (!path.isEmpty() && keytipsMap.contains(path)) return true;
+        if (!name.isEmpty() && keytipsMap.contains(name)) return true;
+        return false;
+    };
+
+    auto hasOcrMatch = [&](const QString &name) -> bool {
+        if (!caps.offlineOcrAvailable || name.trimmed().isEmpty()) return false;
+        if (ocrLowerSet.isEmpty()) return false;
+        const QString nLow = name.trimmed().toLower();
+        for (const QString &lbl : ocrLowerSet) {
+            if (lbl == nLow || lbl.contains(nLow)) return true;
+        }
+        return false;
+    };
+
+    QSet<QString> seenIds;
+    for (const auto &sc : staticPlan.cases) seenIds.insert(sc.caseId);
+
+    for (TestCaseSpec cand : candidateDynamicCases) {
+        if (cand.caseId.isEmpty() || cand.caseId.startsWith(QLatin1String("BASE-")) || seenIds.contains(cand.caseId)) {
+            continue;
+        }
+
+        // F2: Strictly reject unguarded session-destructive AI/dynamic cases at planning time!
+        bool hasSessionDestructiveStep = false;
+        for (const StepSpec &st : cand.steps) {
+            if (FailureAttributor::isSessionDestructiveAction(st.action, st.params)) {
+                hasSessionDestructiveStep = true;
+                break;
+            }
+        }
+        if (hasSessionDestructiveStep) {
+            out.rejectedDestructiveCases.append(cand);
+            continue;
+        }
+
+        seenIds.insert(cand.caseId);
+
+        // Addendum #3: Track AI-returned vs built-in checklist-derived cases separately!
+        const QString origin = cand.caseOrigin.trimmed().toLower();
+        if (origin == QLatin1String("ai_parsed")) {
+            out.aiParsedCaseCount += 1;
+        } else if (origin == QLatin1String("doc_derived") || cand.source == CaseSource::AiPlanned) {
+            if (cand.caseOrigin.isEmpty()) cand.caseOrigin = QStringLiteral("doc_derived");
+            out.docDerivedCaseCount += 1;
+        }
+
+        // A3 + Addendum #3: EVERY semantic click case (BOTH ai_parsed AND doc_derived!)
+        // MUST pass capability resolution BEFORE execution!
+        bool unlocatableClick = false;
+        QString unlocatableTarget;
+        for (const StepSpec &st : cand.steps) {
+            if (st.action != QLatin1String("click")) continue;
+            const QString targetName = st.params.value(QLatin1String("target_name")).toString().trimmed();
+            const QString targetPath = st.params.value(QLatin1String("target_path")).toString().trimmed();
+            const QString targetRef = st.params.value(QLatin1String("target_ref")).toString().trimmed();
+            const bool isSemanticClick = !targetName.isEmpty() || !targetPath.isEmpty() || !targetRef.isEmpty();
+            if (!isSemanticClick) continue;
+
+            const bool locatable =
+                caps.controlTreeUsable
+                || hasKeytipMatch(targetPath, targetName)
+                || hasOcrMatch(targetName)
+                || (caps.visionModelAvailable && caps.somAvailable);
+            if (!locatable) {
+                unlocatableClick = true;
+                unlocatableTarget = !targetPath.isEmpty() ? targetPath : (!targetName.isEmpty() ? targetName : targetRef);
+                break;
+            }
+        }
+
+        if (unlocatableClick) {
+            cand.planNotSupported = true;
+            cand.planNotSupportedReason = QStringLiteral("CAPABILITY_MISSING");
+            cand.planNotSupportedDetail = QStringLiteral(
+                "Plan-time capability check: semantic target '%1' cannot be located "
+                "(control_tree_usable=%2, keytips=%3, ocr=%4, vision_model=%5 [%6])")
+                .arg(unlocatableTarget,
+                     caps.controlTreeUsable ? QStringLiteral("true") : QStringLiteral("false"),
+                     caps.keytipsAvailable ? QStringLiteral("true") : QStringLiteral("false"),
+                     caps.offlineOcrAvailable ? QStringLiteral("true") : QStringLiteral("false"),
+                     caps.visionModelAvailable ? QStringLiteral("true") : QStringLiteral("false"),
+                     caps.visionProbeStatus);
+            out.notSupportedCases.append(cand);
+            out.notSupportedFilteredCount += 1;
+        } else {
+            out.executableCases.append(cand);
+        }
+        out.resolvedCases.append(cand);
+    }
+
+    TestPlan combined = staticPlan;
+    for (const auto &rc : out.resolvedCases) {
+        combined.cases.append(rc);
+    }
+    out.dynamicPlanSha256 = computePlanSha256(combined);
+    return out;
 }
 
 } // namespace wv

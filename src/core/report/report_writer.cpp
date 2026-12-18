@@ -250,6 +250,37 @@ QString ReportWriter::renderMarkdown(const RunResult &run) {
                    toString(run.intensity),
                    run.aiEnabled ? QStringLiteral("启用 (%1)").arg(run.aiModel) : QStringLiteral("关闭"),
                    run.loginStrategy);
+    // Review-7 Addendum #4: Explicit PrivacyGuard vision upload disclosure whenever vision is active
+    if (run.aiEnabled && run.capabilityReport.value(QLatin1String("vision_model_available")).toBool(false)) {
+        const QString vModel = run.capabilityReport.value(QLatin1String("vision_probe_model")).toString(run.aiModel);
+        md += QStringLiteral("- **视觉隐私脱敏声明**：截图已经过 PrivacyGuard 脱敏，并上传给 %1\n")
+                  .arg(vModel.isEmpty() ? run.aiModel : vModel);
+    }
+    // Review-7 A3 + Addendum #2/#3: CapabilityReport & Two-Stage Plan Summary (ai_parsed vs doc_derived split)
+    if (!run.capabilityReport.isEmpty()) {
+        const QString vStatus = run.capabilityReport.value(QLatin1String("vision_probe_status")).toString(QStringLiteral("NOT_PROBED"));
+        const QString vModel = run.capabilityReport.value(QLatin1String("vision_probe_model")).toString();
+        const qint64 vLat = static_cast<qint64>(run.capabilityReport.value(QLatin1String("vision_probe_latency_ms")).toDouble(-1));
+        md += QStringLiteral("- **运行时能力预检 (`CapabilityReport`)**：控件树=%1（%2 控件 / %3 功能区） · KeyTips=%4 · 离线 OCR=%5（chi_sim=%6） · 视觉探测=`%7`%8 · Unicode=`%9`\n")
+                  .arg(run.capabilityReport.value(QLatin1String("control_tree_usable")).toBool(false) ? QStringLiteral("可用") : QStringLiteral("不可用"))
+                  .arg(run.capabilityReport.value(QLatin1String("control_tree_controls_count")).toInt(0))
+                  .arg(run.capabilityReport.value(QLatin1String("ribbon_controls_count")).toInt(0))
+                  .arg(run.capabilityReport.value(QLatin1String("keytips_available")).toBool(false) ? QStringLiteral("可用") : QStringLiteral("不可用"))
+                  .arg(run.capabilityReport.value(QLatin1String("offline_ocr_available")).toBool(false) ? QStringLiteral("可用") : QStringLiteral("不可用"))
+                  .arg(run.capabilityReport.value(QLatin1String("tesseract_chi_sim_available")).toBool(false) ? QStringLiteral("是") : QStringLiteral("否"))
+                  .arg(vStatus)
+                  .arg(vModel.isEmpty() ? QString() : QStringLiteral(" (%1, %2 ms)").arg(vModel).arg(vLat))
+                  .arg(run.capabilityReport.value(QLatin1String("unicode_input_mode")).toString(QStringLiteral("unknown")));
+    }
+    if (!run.planPhases.isEmpty()) {
+        const int aiParsed = run.planPhases.value(QLatin1String("ai_parsed_case_count")).toInt(0);
+        const int docDerived = run.planPhases.value(QLatin1String("doc_derived_case_count")).toInt(0);
+        const int notSup = run.planPhases.value(QLatin1String("not_supported_filtered_count")).toInt(0);
+        const QString sSha = run.planPhases.value(QLatin1String("static_plan_sha256")).toString().left(12);
+        const QString dSha = run.planPhases.value(QLatin1String("dynamic_plan_sha256")).toString().left(12);
+        md += QStringLiteral("- **两段编排与用例来源拆分**：AI 实际返回 `%1` 条 · 内置清单派生 `%2` 条 · 编排期预过滤 `NOT_SUPPORTED` `%3` 条（`static=%4` / `dynamic=%5`）\n")
+                  .arg(aiParsed).arg(docDerived).arg(notSup).arg(sSha, dSha);
+    }
     md += QStringLiteral("- **固定计划（次级参考）**：适用 %1 项 · **执行通过率**：%2 · **计划覆盖率**：%3\n")
               .arg(run.summary.fixedTotal.applicable)
               .arg(run.summary.fixedExecPassRateText, run.summary.fixedCoverageRateText);

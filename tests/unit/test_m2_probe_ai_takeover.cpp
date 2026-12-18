@@ -123,7 +123,10 @@ public:
         wv::WindowInfo w;
         w.windowId = loginMode ? 0x9100 : 0x9200;
         w.pid = ::getpid();
-        w.title = loginMode ? QStringLiteral("WineVerity Sign In") : windowTitle;
+        w.title = loginMode ? QStringLiteral("WineVerity Sign In")
+                            : (m_clickCount > 0
+                                   ? QStringLiteral("%1 [clicks=%2]").arg(windowTitle).arg(m_clickCount)
+                                   : windowTitle);
         w.wmClass = QStringLiteral("m2demo.exe");
         w.geometry = QRect(40, 40, 520, 340);
         w.supportsPing = true;
@@ -136,15 +139,25 @@ public:
             w.fill(Qt::white);
             return w;
         }
+        QImage out = frame.copy();
         if (menuOpen) {
-            QImage m = frame.copy();
-            QPainter p(&m);
+            QPainter p(&out);
             p.fillRect(QRect(10, 24, 140, 90), QColor(245, 245, 245));
             p.setPen(Qt::black);
             p.drawRect(QRect(10, 24, 140, 90));
-            return m;
         }
-        return frame;
+        if (m_clickCount > 0) {
+            QPainter p(&out);
+            p.fillRect(QRect(30, 160, std::min(320, 40 + m_clickCount * 24), 28), QColor(34, 139, 90));
+        }
+        if (!typedTexts.isEmpty()) {
+            QPainter p(&out);
+            const QString tail = typedTexts.last();
+            p.fillRect(QRect(30, 210, 420, 44), QColor(250, 252, 255));
+            p.setPen(QColor(20, 40, 90));
+            p.drawText(QRect(36, 216, 408, 32), Qt::AlignVCenter | Qt::AlignLeft, tail.right(36));
+        }
+        return out;
     }
     QImage captureScreen() override { return captureWindow(0); }
     bool pingWindow(quint64, int, int *ms) override { if (ms) *ms = 4; return running && !closed; }
@@ -170,6 +183,7 @@ public:
         return true;
     }
     bool sendClick(int x, int y, int) override {
+        m_clickCount += 1;
         if (clicksSpy) clicksSpy->append(QPoint(x, y));
         return true;
     }
@@ -189,6 +203,7 @@ public:
 
 private:
     QString m_workDir;
+    int m_clickCount = 0;
     QList<quint32> m_down;
 };
 
@@ -206,6 +221,7 @@ class MockAiTransport : public wv::IAiTransport {
 public:
     bool healthy = true;
     int visionCalls = 0;
+    int visionProbeCalls = 0;
     int textCalls = 0;
     QList<QString> exploreResponses;
     QString ip1Response;
@@ -228,6 +244,16 @@ public:
         if (!healthy) {
             r.errorCode = QStringLiteral("AI_UNAVAILABLE");
             r.errorDetail = QStringLiteral("Mock AI offline");
+            return r;
+        }
+        if (systemPrompt.contains(QLatin1String("vision capability probe")) && !pngImageBytes.isEmpty()) {
+            visionProbeCalls += 1;
+            QImage probeImg;
+            probeImg.loadFromData(pngImageBytes, "PNG");
+            const QString code = probeImg.text(QStringLiteral("wv_probe_code"));
+            r.ok = true;
+            r.httpStatus = 200;
+            r.content = QStringLiteral("{\"digits\":\"%1\"}").arg(code);
             return r;
         }
         if (!pngImageBytes.isEmpty()) visionCalls += 1;
@@ -696,16 +722,17 @@ void TestM2ProbeAiTakeover::testVncManualLoginTakeoverCompletedAndSkipped() {
 }
 
 void TestM2ProbeAiTakeover::testDeepSeekApiKeyRealHttpAndTextOnlyExploration() {
-    // 1. DeepSeek preset, URL normalization, key priority & masking
+    // 1. DeepSeek preset (deepseek-flash default with vision, deepseek-v4-pro text-only), URL normalization, key priority & masking
     const wv::AiConfig preset = wv::AiConfig::fromProviderPreset(QStringLiteral("deepseek"));
     QCOMPARE(preset.providerId, QStringLiteral("deepseek"));
     QCOMPARE(preset.endpoint, QStringLiteral("https://api.deepseek.com/v1"));
-    QCOMPARE(preset.model, QStringLiteral("deepseek-chat"));
+    QCOMPARE(preset.model, QStringLiteral("deepseek-flash"));
     QCOMPARE(preset.apiKeyEnvVar, QStringLiteral("DEEPSEEK_API_KEY"));
-    QVERIFY(!preset.shouldSendVisionImage());
+    QVERIFY(preset.shouldSendVisionImage());
     QCOMPARE(wv::AiConfig::normalizeEndpointUrl(QStringLiteral("https://api.deepseek.com/v1/chat/completions/")),
              QStringLiteral("https://api.deepseek.com/v1"));
-    QVERIFY(wv::AiConfig::isLikelyTextOnlyModel(QStringLiteral("deepseek-chat")));
+    QVERIFY(!wv::AiConfig::isLikelyTextOnlyModel(QStringLiteral("deepseek-flash")));
+    QVERIFY(wv::AiConfig::isLikelyTextOnlyModel(QStringLiteral("deepseek-v4-pro")));
     QVERIFY(wv::AiConfig::isReasoningModel(QStringLiteral("deepseek-reasoner")));
     QVERIFY(!wv::AiConfig::isLikelyTextOnlyModel(QStringLiteral("gpt-4o-mini")));
 
@@ -741,9 +768,9 @@ void TestM2ProbeAiTakeover::testDeepSeekApiKeyRealHttpAndTextOnlyExploration() {
     QVERIFY2(wv::AiConfig::loadFromFile(cfgPath, &loaded, &err), qPrintable(err));
     QCOMPARE(loaded.providerId, QStringLiteral("deepseek"));
     QCOMPARE(loaded.endpoint, QStringLiteral("https://api.deepseek.com/v1"));
-    QCOMPARE(loaded.model, QStringLiteral("deepseek-chat"));
+    QCOMPARE(loaded.model, QStringLiteral("deepseek-flash"));
     QCOMPARE(loaded.apiKey, secretKey);
-    QVERIFY(!loaded.shouldSendVisionImage());
+    QVERIFY(loaded.shouldSendVisionImage());
 
     // Failure path clears output struct cleanly
     wv::AiConfig badLoaded = loaded;
@@ -847,10 +874,11 @@ void TestM2ProbeAiTakeover::testDeepSeekApiKeyRealHttpAndTextOnlyExploration() {
         QVERIFY(!detail.contains(badCfg.apiKey));
     }
 
-    // 3b. Valid DeepSeek key -> listModels + text-only IP-2 exploration (zero image_url sent!)
+    // 3b. Valid DeepSeek text-only model (deepseek-v4-pro) -> listModels + text-only IP-2 exploration (zero image_url sent!)
     {
         wv::AiConfig dsCfg = wv::AiConfig::fromProviderPreset(QStringLiteral("deepseek"));
         dsCfg.enabled = true;
+        dsCfg.model = QStringLiteral("deepseek-v4-pro");
         dsCfg.endpoint = mockEp;
         dsCfg.apiKey = secretKey;
         wv::AiGateway gw(dsCfg);

@@ -98,6 +98,20 @@ int RunSession::resolvedReadyTimeoutMs(int stepTimeoutMs) const {
     return (stepTimeoutMs > 0) ? stepTimeoutMs : m_outcome.result.plan.thresholds.readyTimeoutMs;
 }
 
+int RunSession::resolvedStableWindowMs() const {
+    if (m_options.stableWindowMsOverride >= 0) {
+        return m_options.stableWindowMsOverride;
+    }
+    return std::max(0, m_outcome.result.plan.thresholds.stableWindowMs);
+}
+
+int RunSession::resolvedMaxAutoRelaunch() const {
+    if (m_options.maxAutoRelaunchOverride >= 0) {
+        return m_options.maxAutoRelaunchOverride;
+    }
+    return std::max(0, m_outcome.result.plan.thresholds.maxAutoRelaunch);
+}
+
 int RunSession::resolvedExitTimeoutMs(int stepTimeoutMs) const {
     if (m_options.gracefulExitTimeoutMsOverride > 0) {
         return m_options.gracefulExitTimeoutMsOverride;

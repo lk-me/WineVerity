@@ -82,9 +82,18 @@ public:
     virtual bool sendKeyDown(quint32 keysym) { Q_UNUSED(keysym); return false; }
     virtual bool sendKeyUp(quint32 keysym) { Q_UNUSED(keysym); return false; }
     virtual bool sendAsciiChar(QChar ch);
+    virtual bool sendUnicodeText(const QString &text,
+                                 quint64 targetWindowId,
+                                 const std::atomic<bool> *cancelFlag = nullptr) {
+        Q_UNUSED(text);
+        Q_UNUSED(targetWindowId);
+        Q_UNUSED(cancelFlag);
+        return false;
+    }
     virtual bool sendText(const QString &text,
                           quint64 targetWindowId,
                           const std::atomic<bool> *cancelFlag = nullptr);
+    virtual QString lastTextInputMode() const { return m_lastTextInputMode; }
     virtual bool supportsClipboard() const { return false; }
     virtual bool setClipboardText(const QString &text) { Q_UNUSED(text); return false; }
     virtual QString getClipboardText() { return {}; }
@@ -101,6 +110,9 @@ public:
     static bool keyNameToKeySym(const QString &keyName, quint32 *keysymOut);
     static bool isModifierKeyName(const QString &keyName);
     static FrameBlankAnalysis analyzeBlankness(const QImage &image);
+
+protected:
+    QString m_lastTextInputMode = QStringLiteral("unknown");
 };
 
 } // namespace wv

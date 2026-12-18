@@ -37,6 +37,9 @@ struct StepExecutionContext {
     bool observedMenuOpened = false;
     bool observedMenuClosedAfterOpen = false;
     bool gracefulExitDispatched = false;
+    bool hadInteractiveAction = false;
+    bool hadObservableBusinessEffect = false;
+    bool hadNonLivenessAssertion = false;
     QStringList caseEvidence;
 };
 

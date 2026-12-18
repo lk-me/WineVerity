@@ -32,6 +32,8 @@ public:
                           bool requiredCase = true);
 
     QString saveScreenshot(const QString &name, const QImage &img);
+    // F8: Captures root fullscreen PNG + windows.json + processes.json (deduplicated per dedupKey)
+    QStringList captureFailureEvidenceTrio(const QString &tag, const QString &dedupKey = QString());
     void emitFrame(const QImage &frame, const HudEvent &hud);
 
     void recordCaseResult(const CaseResult &cr);
@@ -41,7 +43,9 @@ public:
                       const QString &impact,
                       const QString &expected,
                       const QString &observed,
-                      const QStringList &evidence = {});
+                      const QStringList &evidence = {},
+                      FailureAttribution attribution = FailureAttribution::App,
+                      const QString &reasonCode = QString());
 
     void recordWarning(const QString &warning);
     void recordIoFailure(const QString &filePath, const QString &err);
@@ -61,6 +65,7 @@ private:
     bool m_ioWriteFailed = false;
     QStringList m_ioWriteErrors;
     QHash<QString, CaseStatus> m_statusById;
+    QHash<QString, QStringList> m_failureTrioByDedupKey;
 };
 
 } // namespace wv

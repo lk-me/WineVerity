@@ -5,6 +5,12 @@
   "description": "适用于 WPS Office、MS Office、Foxit PDF 等文字/表格/演示/PDF 办公套件",
   "default_lifecycle": "GUI",
   "login_gate_hint": "OPTIONAL",
+  "thresholds": {
+    "ready_timeout_ms": 120000,
+    "cross_arch_ready_timeout_ms": 180000,
+    "stable_window_ms": 3000,
+    "max_auto_relaunch": 2
+  },
   "match_rules": {
     "desktop_categories": ["Office", "WordProcessor", "Spreadsheet", "Presentation"],
     "exe_keywords": ["wps", "et", "wpp", "wpspdf", "winword", "excel", "powerpnt", "foxit", "acrobat", "sumatrapdf"],

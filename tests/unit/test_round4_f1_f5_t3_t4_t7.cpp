@@ -2,6 +2,7 @@
 #include "display/display_driver.h"
 #include "engine/document_actions.h"
 #include "engine/high_explorer.h"
+#include "engine/run_session.h"
 #include "engine/test_runner.h"
 #include "parity/parity_comparator.h"
 #include "plan/plan_compiler.h"
@@ -153,7 +154,10 @@ public:
         wv::WindowInfo w;
         w.windowId = loginMode ? 0x9410 : 0x9400;
         w.pid = ::getpid();
-        w.title = loginMode ? QStringLiteral("WineVerity Sign In") : windowTitle;
+        w.title = loginMode ? QStringLiteral("WineVerity Sign In")
+                            : (m_clickCount > 0
+                                   ? QStringLiteral("%1 [clicks=%2]").arg(windowTitle).arg(m_clickCount)
+                                   : windowTitle);
         w.wmClass = QStringLiteral("r4fixture.exe");
         w.geometry = QRect(40, 40, 520, 340);
         w.supportsPing = true;
@@ -169,9 +173,18 @@ public:
         }
         QImage img = makeNonBlank(m_officeDocLoaded ? QColor(24, 128, 70) : QColor(42, 110, 187));
         if (officeMode && !m_editorText.isEmpty()) {
-            // Paint distinct indicator bar when editor holds document text
+            // Paint distinct editor indicator reflecting current document text length & tail
             QPainter p(&img);
-            p.fillRect(QRect(40, 160, 400, 60), QColor(20, 50, 120));
+            const int barW = std::min(400, 40 + static_cast<int>(m_editorText.size()) * 6);
+            p.fillRect(QRect(40, 160, 400, 60), QColor(245, 248, 255));
+            p.fillRect(QRect(44, 206, barW, 10), QColor(20, 50, 120));
+            p.setPen(QColor(20, 40, 90));
+            p.drawText(QRect(46, 166, 388, 34), Qt::AlignVCenter | Qt::AlignLeft, m_editorText.right(36));
+        }
+        if (m_clickCount > 0) {
+            QPainter p(&img);
+            const int clickBarW = std::min(320, 30 + m_clickCount * 24);
+            p.fillRect(QRect(30, 250, clickBarW, 24), QColor(30, 140, 90));
         }
         if (m_menuOpen) {
             QPainter p(&img);
@@ -245,10 +258,11 @@ public:
         if (rejectFirstExploreClickThenBlank && m_exploreStageActive) {
             m_exploreClickIdx += 1;
             if (m_exploreClickIdx == 1) {
-                return false; // First exploration click rejected -> SKIP
+                return false; // First exploration click rejected -> BLOCKED
             }
             m_blank = true; // Second exploration click triggers blank screen -> FAIL
         }
+        m_clickCount += 1;
         if (spy) spy->clicksSent += 1;
         return true;
     }
@@ -350,6 +364,7 @@ private:
     QString m_editorText;
     QString m_savedDiskText;
     QString m_clipboard;
+    int m_clickCount = 0;
     QList<quint32> m_heldKeys;
 };
 
@@ -358,13 +373,18 @@ public:
     bool available = true;
     R4MockDisplay **displayHookRef = nullptr;
     int probeCalls = 0;
+    bool sawStressProbe = false;
     QString probeName() const override { return QStringLiteral("mock_r4_probe"); }
     bool isAvailable() const override { return available; }
-    wv::ControlTreeSnapshot probe(const wv::RunSession &, int) override {
+    wv::ControlTreeSnapshot probe(const wv::RunSession &session, int) override {
         probeCalls += 1;
         if (displayHookRef && *displayHookRef) {
-            if (probeCalls == 1) (*displayHookRef)->setStressActive(true);
-            if (probeCalls >= 2) {
+            // Distinguish Stage-2d CapabilityProbe (BASE-02) from TC-UTL-004 stress and post-stress explore
+            if (session.lastExecutedCaseId == QLatin1String("TC-UTL-004")) {
+                sawStressProbe = true;
+                (*displayHookRef)->setStressActive(true);
+                (*displayHookRef)->setExploreStageActive(false);
+            } else if (sawStressProbe) {
                 (*displayHookRef)->setStressActive(false);
                 (*displayHookRef)->setExploreStageActive(true);
             }
@@ -413,11 +433,16 @@ public:
     }
     wv::AiRawResponse chatCompletion(const wv::AiConfig &, const QString &,
                                      const QString &sys, const QString &,
-                                     const QByteArray &, const std::atomic<bool> *) override {
+                                     const QByteArray &pngBytes, const std::atomic<bool> *) override {
         wv::AiRawResponse r;
         r.ok = true;
         r.httpStatus = 200;
-        if (sys.contains(QLatin1String("IP-1"))) {
+        if (sys.contains(QLatin1String("vision capability probe")) && !pngBytes.isEmpty()) {
+            QImage probeImg;
+            probeImg.loadFromData(pngBytes, "PNG");
+            const QString code = probeImg.text(QStringLiteral("wv_probe_code"));
+            r.content = QStringLiteral("{\"digits\":\"%1\"}").arg(code);
+        } else if (sys.contains(QLatin1String("IP-1"))) {
             r.content = QStringLiteral("{\"suggested_profile_id\":\"PROFILE_UTILITY_TOOL\",\"suggested_login_gate\":\"NONE\",\"candidate_cases\":[]}");
         } else if (sys.contains(QLatin1String("IP-2"))) {
             if (ip2Idx < ip2Replies.size()) {
@@ -498,7 +523,7 @@ void TestRound4Fixes::testF1_ZeroLoadStressNeverPasses() {
     QVERIFY2(cm[QStringLiteral("TC-UTL-004")].status != wv::CaseStatus::Pass,
              qPrintable(QStringLiteral("Zero-load stress falsely passed: %1")
                             .arg(cm[QStringLiteral("TC-UTL-004")].detail)));
-    QCOMPARE(wv::toString(cm[QStringLiteral("TC-UTL-004")].status), QStringLiteral("SKIP")); // optional case -> SKIP
+    QCOMPARE(wv::toString(cm[QStringLiteral("TC-UTL-004")].status), QStringLiteral("BLOCKED")); // F1: runtime block is BLOCKED (not SKIP)
     QVERIFY(cm[QStringLiteral("TC-UTL-004")].reasonCode == QLatin1String("STRESS_ZERO_LOAD")
             || cm[QStringLiteral("TC-UTL-004")].reasonCode == QLatin1String("STRESS_LOAD_INSUFFICIENT"));
 }
@@ -556,7 +581,7 @@ void TestRound4Fixes::testF2_DynamicExplorationUniqueIdsPreserveFailure() {
     QCOMPARE(dynIds.size(), 2);
     QVERIFY(dynCases[0].caseId.startsWith(QLatin1String("TC-AI-CLK-")));
     QCOMPARE(dynCases[1].caseId, dynCases[0].caseId + QStringLiteral("-2"));
-    QCOMPARE(wv::toString(dynCases[0].status), QStringLiteral("SKIP"));
+    QCOMPARE(wv::toString(dynCases[0].status), QStringLiteral("BLOCKED"));
     QCOMPARE(wv::toString(dynCases[1].status), QStringLiteral("FAIL"));
     QCOMPARE(wv::toString(out.result.summary.verdict), QStringLiteral("FAIL"));
 }

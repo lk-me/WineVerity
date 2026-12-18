@@ -744,7 +744,7 @@ void TestM1cG1G3::testG1_DriverRejectsKeysActivationFailOptionalSkipAndMissingPr
         QVERIFY(out.published);
         QHash<QString, wv::CaseResult> byId;
         for (const auto &c : out.result.cases) byId.insert(c.caseId, c);
-        QCOMPARE(wv::toString(byId[QStringLiteral("TC-OPT-KEY")].status), QStringLiteral("SKIP"));
+        QCOMPARE(wv::toString(byId[QStringLiteral("TC-OPT-KEY")].status), QStringLiteral("BLOCKED"));
         QCOMPARE(byId[QStringLiteral("TC-OPT-KEY")].reasonCode, QStringLiteral("KEY_SEND_FAILED"));
         QCOMPARE(wv::toString(byId[QStringLiteral("TC-REQ-NOPROBE")].status), QStringLiteral("BLOCKED"));
         QCOMPARE(byId[QStringLiteral("TC-REQ-NOPROBE")].reasonCode, QStringLiteral("WINDOW_PING_UNSUPPORTED"));

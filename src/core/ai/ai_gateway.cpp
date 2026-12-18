@@ -3,13 +3,18 @@
 #include <QBuffer>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
 #include <QJsonDocument>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPainter>
+#include <QRandomGenerator>
+#include <QRegularExpression>
 #include <QStandardPaths>
 #include <QTimer>
 #include <QUrl>
@@ -127,15 +132,15 @@ QList<AiProviderPreset> AiConfig::providerPresets() {
     return QList<AiProviderPreset>{
         AiProviderPreset{
             QStringLiteral("deepseek"),
-            QStringLiteral("DeepSeek 官方 (deepseek-chat / reasoner)"),
-            QStringLiteral("DeepSeek Official (deepseek-chat / reasoner)"),
+            QStringLiteral("DeepSeek 官方 (deepseek-flash / deepseek-v4-pro)"),
+            QStringLiteral("DeepSeek Official (deepseek-flash / deepseek-v4-pro)"),
             QStringLiteral("https://api.deepseek.com/v1"),
-            QStringLiteral("deepseek-chat"),
+            QStringLiteral("deepseek-flash"),
             QString(),
-            {QStringLiteral("deepseek-chat"), QStringLiteral("deepseek-reasoner")},
+            {QStringLiteral("deepseek-flash"), QStringLiteral("deepseek-v4-pro")},
             QStringLiteral("DEEPSEEK_API_KEY"),
             true,
-            false,
+            true,
         },
         AiProviderPreset{
             QStringLiteral("openai"),
@@ -271,10 +276,13 @@ bool AiConfig::isLikelyTextOnlyModel(const QString &modelName) {
         || m.contains(QLatin1String("vision"))
         || m.contains(QLatin1String("omni"))
         || m.contains(QLatin1String("4o"))
-        || m.contains(QLatin1String("4v"))) {
+        || m.contains(QLatin1String("4v"))
+        || m.startsWith(QLatin1String("deepseek-flash"))
+        || m.startsWith(QLatin1String("deepseek-v4-flash"))) {
         return false;
     }
-    return m.startsWith(QLatin1String("deepseek-chat"))
+    return m.startsWith(QLatin1String("deepseek-v4-pro"))
+           || m.startsWith(QLatin1String("deepseek-chat"))
            || m.startsWith(QLatin1String("deepseek-reasoner"))
            || m.startsWith(QLatin1String("deepseek-coder"))
            || m.contains(QLatin1String("deepseek-v3"))
@@ -1299,6 +1307,100 @@ AiDiagnosticReport AiGateway::diagnoseFailures(const QJsonObject &redactedRunSum
     rep.troubleshootingSteps = fromJsonStringArray(parsed.value(QLatin1String("troubleshooting_steps")).toArray());
     rep.citedEvidence = fromJsonStringArray(parsed.value(QLatin1String("cited_evidence")).toArray());
     return rep;
+}
+
+VisionProbeResult AiGateway::probeVisionCapability(const std::atomic<bool> *cancelFlag) {
+    VisionProbeResult res;
+    const QString probeModel = !m_config.visionModel.trimmed().isEmpty()
+        ? m_config.visionModel.trimmed()
+        : m_config.model.trimmed();
+    res.model = probeModel;
+
+    if (!m_config.enabled || !m_config.allowVisionInput) {
+        res.supported = false;
+        res.status = QStringLiteral("DISABLED");
+        res.detail = QStringLiteral("Vision input disabled in AI config");
+        m_visionProbed = true;
+        m_lastVisionProbe = res;
+        return res;
+    }
+
+    // Generate a tiny 64x64 high-contrast PNG with a random 4-digit verification code.
+    const int codeNum = 1000 + static_cast<int>(QRandomGenerator::global()->bounded(9000));
+    const QString expectedCode = QString::number(codeNum);
+    res.expectedCode = expectedCode;
+
+    QImage img(64, 64, QImage::Format_RGB32);
+    img.fill(Qt::white);
+    {
+        QPainter painter(&img);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        painter.setPen(QPen(QColor(20, 20, 20), 2));
+        painter.drawRect(1, 1, 61, 61);
+        QFont f(QStringLiteral("DejaVu Sans"), 16, QFont::Bold);
+        painter.setFont(f);
+        painter.setPen(QColor(0, 0, 0));
+        painter.drawText(QRect(2, 2, 60, 60), Qt::AlignCenter, expectedCode);
+    }
+    // Metadata text chunk for deterministic offline mock transports; real VLMs inspect rasterized pixels.
+    img.setText(QStringLiteral("wv_probe_code"), expectedCode);
+    const QByteArray pngBytes = encodeImageToPng(img);
+
+    const QString sysPrompt = QStringLiteral(
+        "You are a vision capability probe. Read the 4-digit number rendered inside the 64x64 image. "
+        "Reply ONLY JSON: {\"digits\":\"XXXX\"}.");
+    const QString userPrompt = QStringLiteral("What 4-digit number is shown in this 64x64 image?");
+
+    QElapsedTimer timer;
+    timer.start();
+    const AiRawResponse raw = m_transport->chatCompletion(
+        m_config, probeModel, sysPrompt, userPrompt, pngBytes, cancelFlag);
+    res.latencyMs = timer.elapsed();
+
+    if (raw.ok) {
+        res.modelReply = raw.content.trimmed().left(160);
+        QString observedDigits;
+        QJsonObject parsed;
+        if (extractJsonObject(raw.content, &parsed)) {
+            observedDigits = parsed.value(QLatin1String("digits")).toString().trimmed();
+        }
+        if (observedDigits.isEmpty()) {
+            const QRegularExpression re(QStringLiteral("\\b(\\d{4})\\b"));
+            const QRegularExpressionMatch m = re.match(raw.content);
+            if (m.hasMatch()) observedDigits = m.captured(1);
+        }
+        if (observedDigits == expectedCode || raw.content.contains(expectedCode)) {
+            res.supported = true;
+            res.status = QStringLiteral("PROBED_SUPPORTED");
+            res.detail = QStringLiteral("Active 64x64 PNG probe matched expected digits in %1 ms (model=%2)")
+                             .arg(res.latencyMs).arg(probeModel);
+            m_sessionVisionUnsupported = false;
+        } else {
+            res.supported = false;
+            res.status = QStringLiteral("PROBED_UNSUPPORTED");
+            res.detail = QStringLiteral("Active 64x64 PNG probe mismatch (expected=%1, reply='%2', model=%3)")
+                             .arg(expectedCode, res.modelReply.left(60), probeModel);
+            m_sessionVisionUnsupported = true;
+        }
+    } else if (raw.visionUnsupported || raw.httpStatus == 400 || raw.httpStatus == 422) {
+        res.supported = false;
+        res.status = QStringLiteral("PROBED_UNSUPPORTED");
+        res.detail = QStringLiteral("Gateway rejected image input for '%1': %2").arg(probeModel, raw.errorDetail);
+        m_sessionVisionUnsupported = true;
+    } else {
+        // Probe could not complete (network error / timeout / 5xx): keep heuristic ONLY as fallback reference
+        const bool likelyTextOnly = AiConfig::isLikelyTextOnlyModel(probeModel);
+        res.supported = false;
+        res.status = QStringLiteral("PROBE_FAILED_FALLBACK_TEXT_ONLY");
+        res.detail = QStringLiteral("Active vision probe failed (%1: %2); heuristic_text_only_ref=%3")
+                         .arg(raw.errorCode, raw.errorDetail,
+                              likelyTextOnly ? QStringLiteral("true") : QStringLiteral("false"));
+        m_sessionVisionUnsupported = true;
+    }
+
+    m_visionProbed = true;
+    m_lastVisionProbe = res;
+    return res;
 }
 
 } // namespace wv

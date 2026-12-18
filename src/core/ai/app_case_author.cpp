@@ -1,6 +1,7 @@
 #include "ai/app_case_author.h"
 
 #include "ai/privacy_guard.h"
+#include "engine/failure_attributor.h"
 #include "util/qt_compat.h"
 
 #include <QCryptographicHash>
@@ -1060,6 +1061,7 @@ AiAuthoringResult AppCaseAuthor::authorCasesWithAiDialogue(AiGateway *gateway,
         });
         if (!result.recognition.isKnownMajorApp) {
             result.authoredCases = buildUniversalCasesForUnknownApp(entry, basePlan, registry, opts.intensity);
+            for (auto &c : result.authoredCases) c.caseOrigin = QStringLiteral("doc_derived");
             result.docDerivedCaseCount = result.authoredCases.size();
         } else {
             const int perMod = std::max(4, (targetMin + modules.size() - 1) / std::max(1, modules.size()));
@@ -1069,8 +1071,9 @@ AiAuthoringResult AppCaseAuthor::authorCasesWithAiDialogue(AiGateway *gateway,
                     result.error = QStringLiteral("CANCELLED");
                     return result;
                 }
-                const auto batch = synthesizeDocDerivedCasesForModule(
+                auto batch = synthesizeDocDerivedCasesForModule(
                     modules[i], result.recognition.canonicalName, perMod, opts.intensity, registry, usedIds, usedNames);
+                for (auto &c : batch) c.caseOrigin = QStringLiteral("doc_derived");
                 result.authoredCases.append(batch);
                 result.casesByModule[modules[i].moduleName] += batch.size();
                 result.docDerivedCaseCount += batch.size();
@@ -1269,6 +1272,15 @@ AiAuthoringResult AppCaseAuthor::authorCasesWithAiDialogue(AiGateway *gateway,
                                                   usedIds,
                                                   usedNames,
                                                   &spec)) {
+                            bool destructive = false;
+                            for (const auto &st : spec.steps) {
+                                if (FailureAttributor::isSessionDestructiveAction(st.action, st.params)) {
+                                    destructive = true;
+                                    break;
+                                }
+                            }
+                            if (destructive) continue;
+                            spec.caseOrigin = QStringLiteral("ai_parsed");
                             result.authoredCases.append(spec);
                             result.aiParsedCaseCount += 1;
                             addedForThisMod += 1;
@@ -1291,8 +1303,9 @@ AiAuthoringResult AppCaseAuthor::authorCasesWithAiDialogue(AiGateway *gateway,
         // Compile remaining module specs from the retrieved Product Usage Document when AI response returned fewer items than quota
         if (opts.ensureMinimumCoverage && addedForThisMod < perModuleQuota) {
             const int gap = perModuleQuota - addedForThisMod;
-            const QList<TestCaseSpec> derived = synthesizeDocDerivedCasesForModule(
+            auto derived = synthesizeDocDerivedCasesForModule(
                 mod, result.recognition.canonicalName, gap, opts.intensity, registry, usedIds, usedNames);
+            for (auto &c : derived) c.caseOrigin = QStringLiteral("doc_derived");
             result.authoredCases.append(derived);
             result.docDerivedCaseCount += derived.size();
             addedForThisMod += derived.size();
@@ -1312,8 +1325,9 @@ AiAuthoringResult AppCaseAuthor::authorCasesWithAiDialogue(AiGateway *gateway,
         for (const auto &em : extraMods) {
             if (result.authoredCases.size() >= targetMin) break;
             const int need = targetMin - result.authoredCases.size();
-            const auto batch = synthesizeDocDerivedCasesForModule(
+            auto batch = synthesizeDocDerivedCasesForModule(
                 em, result.recognition.canonicalName, need, opts.intensity, registry, usedIds, usedNames);
+            for (auto &c : batch) c.caseOrigin = QStringLiteral("doc_derived");
             result.authoredCases.append(batch);
             result.docDerivedCaseCount += batch.size();
             result.casesByModule[em.moduleName] += batch.size();

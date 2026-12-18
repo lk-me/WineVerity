@@ -151,8 +151,18 @@ public:
         w.supportsDelete = true;
         return {w};
     }
-    QImage captureWindow(quint64) override { return frame; }
-    QImage captureScreen() override { return frame; }
+    QImage captureWindow(quint64) override {
+        if (typedBuffer.isEmpty()) return frame;
+        QImage out = frame.copy();
+        QPainter p(&out);
+        const int barW = std::min(420, 40 + static_cast<int>(typedBuffer.size()) * 6);
+        p.fillRect(QRect(24, 180, 440, 44), QColor(250, 252, 255));
+        p.fillRect(QRect(28, 214, barW, 6), QColor(28, 96, 198));
+        p.setPen(QColor(20, 40, 90));
+        p.drawText(QRect(30, 182, 428, 28), Qt::AlignVCenter | Qt::AlignLeft, typedBuffer.right(40));
+        return out;
+    }
+    QImage captureScreen() override { return captureWindow(0x5555); }
     bool pingWindow(quint64, int, int *elapsedMsOut) override {
         if (elapsedMsOut) *elapsedMsOut = 5;
         return running && !closed;
@@ -593,7 +603,7 @@ void TestM1bDomainActions::testP3VisualMatchPassFailAndMissingReference() {
         QHash<QString, wv::CaseResult> byId;
         for (const auto &c : out.result.cases) byId.insert(c.caseId, c);
         QCOMPARE(wv::toString(byId.value(QStringLiteral("TC-VIS-001")).status), QStringLiteral("PASS"));
-        QCOMPARE(wv::toString(byId.value(QStringLiteral("TC-VIS-002")).status), QStringLiteral("SKIP"));
+        QCOMPARE(wv::toString(byId.value(QStringLiteral("TC-VIS-002")).status), QStringLiteral("BLOCKED"));
         QCOMPARE(byId.value(QStringLiteral("TC-VIS-002")).reasonCode, QStringLiteral("REFERENCE_IMAGE_MISSING"));
         QStringList defMsgs;
         for (const auto &d : out.result.defects) defMsgs.append(d.caseIds.join(',') + ":" + d.impact + " | " + d.observed);
