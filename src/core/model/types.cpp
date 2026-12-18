@@ -58,13 +58,96 @@ QString severityLabelZh(Severity v) {
 
 QString toString(CaseStatus v) {
     switch (v) {
-    case CaseStatus::Pass:          return QStringLiteral("PASS");
-    case CaseStatus::Fail:          return QStringLiteral("FAIL");
-    case CaseStatus::Blocked:       return QStringLiteral("BLOCKED");
-    case CaseStatus::Skip:          return QStringLiteral("SKIP");
-    case CaseStatus::NotApplicable: return QStringLiteral("N/A");
+    case CaseStatus::Pass:                 return QStringLiteral("PASS");
+    case CaseStatus::Fail:                 return QStringLiteral("FAIL");
+    case CaseStatus::DispatchedUnverified: return QStringLiteral("DISPATCHED_UNVERIFIED");
+    case CaseStatus::Blocked:              return QStringLiteral("BLOCKED");
+    case CaseStatus::NotSupported:         return QStringLiteral("NOT_SUPPORTED");
+    case CaseStatus::EnvBlocked:           return QStringLiteral("ENV_BLOCKED");
+    case CaseStatus::Skip:                 return QStringLiteral("SKIP");
+    case CaseStatus::NotApplicable:        return QStringLiteral("N/A");
     }
     return QStringLiteral("BLOCKED");
+}
+
+bool parseCaseStatus(const QString &s, CaseStatus *out) {
+    if (!out) return false;
+    *out = CaseStatus::Blocked;
+    const QString u = s.trimmed().toUpper();
+    if (u == QLatin1String("PASS"))                  { *out = CaseStatus::Pass;                 return true; }
+    if (u == QLatin1String("FAIL"))                  { *out = CaseStatus::Fail;                 return true; }
+    if (u == QLatin1String("DISPATCHED_UNVERIFIED")) { *out = CaseStatus::DispatchedUnverified; return true; }
+    if (u == QLatin1String("BLOCKED"))               { *out = CaseStatus::Blocked;              return true; }
+    if (u == QLatin1String("NOT_SUPPORTED"))         { *out = CaseStatus::NotSupported;         return true; }
+    if (u == QLatin1String("ENV_BLOCKED"))           { *out = CaseStatus::EnvBlocked;           return true; }
+    if (u == QLatin1String("SKIP"))                  { *out = CaseStatus::Skip;                 return true; }
+    if (u == QLatin1String("N/A") || u == QLatin1String("NA")) { *out = CaseStatus::NotApplicable; return true; }
+    return false;
+}
+
+QString toString(DispatchStatus v) {
+    switch (v) {
+    case DispatchStatus::NotRun:          return QStringLiteral("NOT_RUN");
+    case DispatchStatus::Dispatched:      return QStringLiteral("DISPATCHED");
+    case DispatchStatus::DispatchFailed:  return QStringLiteral("DISPATCH_FAILED");
+    case DispatchStatus::BlockedPrecheck: return QStringLiteral("BLOCKED_PRECHECK");
+    }
+    return QStringLiteral("NOT_RUN");
+}
+
+bool parseDispatchStatus(const QString &s, DispatchStatus *out) {
+    if (!out) return false;
+    *out = DispatchStatus::NotRun;
+    const QString u = s.trimmed().toUpper();
+    if (u == QLatin1String("NOT_RUN"))          { *out = DispatchStatus::NotRun;          return true; }
+    if (u == QLatin1String("DISPATCHED"))       { *out = DispatchStatus::Dispatched;      return true; }
+    if (u == QLatin1String("DISPATCH_FAILED"))  { *out = DispatchStatus::DispatchFailed;  return true; }
+    if (u == QLatin1String("BLOCKED_PRECHECK")) { *out = DispatchStatus::BlockedPrecheck; return true; }
+    return false;
+}
+
+QString toString(VerificationStatus v) {
+    switch (v) {
+    case VerificationStatus::NotApplicable: return QStringLiteral("NOT_APPLICABLE");
+    case VerificationStatus::Verified:      return QStringLiteral("VERIFIED");
+    case VerificationStatus::Unverified:    return QStringLiteral("UNVERIFIED");
+    case VerificationStatus::Contradicted:  return QStringLiteral("CONTRADICTED");
+    }
+    return QStringLiteral("NOT_APPLICABLE");
+}
+
+bool parseVerificationStatus(const QString &s, VerificationStatus *out) {
+    if (!out) return false;
+    *out = VerificationStatus::NotApplicable;
+    const QString u = s.trimmed().toUpper();
+    if (u == QLatin1String("NOT_APPLICABLE")) { *out = VerificationStatus::NotApplicable; return true; }
+    if (u == QLatin1String("VERIFIED"))       { *out = VerificationStatus::Verified;      return true; }
+    if (u == QLatin1String("UNVERIFIED"))     { *out = VerificationStatus::Unverified;    return true; }
+    if (u == QLatin1String("CONTRADICTED"))   { *out = VerificationStatus::Contradicted;  return true; }
+    return false;
+}
+
+QString toString(FailureAttribution v) {
+    switch (v) {
+    case FailureAttribution::None:       return QStringLiteral("NONE");
+    case FailureAttribution::App:        return QStringLiteral("APP");
+    case FailureAttribution::Env:        return QStringLiteral("ENV");
+    case FailureAttribution::Framework:  return QStringLiteral("FRAMEWORK");
+    case FailureAttribution::TestDesign: return QStringLiteral("TEST_DESIGN");
+    }
+    return QStringLiteral("NONE");
+}
+
+bool parseFailureAttribution(const QString &s, FailureAttribution *out) {
+    if (!out) return false;
+    *out = FailureAttribution::None;
+    const QString u = s.trimmed().toUpper();
+    if (u == QLatin1String("NONE") || u.isEmpty()) { *out = FailureAttribution::None;       return true; }
+    if (u == QLatin1String("APP"))                 { *out = FailureAttribution::App;        return true; }
+    if (u == QLatin1String("ENV"))                 { *out = FailureAttribution::Env;        return true; }
+    if (u == QLatin1String("FRAMEWORK"))           { *out = FailureAttribution::Framework;  return true; }
+    if (u == QLatin1String("TEST_DESIGN"))         { *out = FailureAttribution::TestDesign; return true; }
+    return false;
 }
 
 QString toString(RunStatus v) {
@@ -77,6 +160,17 @@ QString toString(RunStatus v) {
     return QStringLiteral("ERROR");
 }
 
+bool parseRunStatus(const QString &s, RunStatus *out) {
+    if (!out) return false;
+    *out = RunStatus::Error;
+    const QString u = s.trimmed().toUpper();
+    if (u == QLatin1String("COMPLETED")) { *out = RunStatus::Completed; return true; }
+    if (u == QLatin1String("BLOCKED"))   { *out = RunStatus::Blocked;   return true; }
+    if (u == QLatin1String("CANCELLED")) { *out = RunStatus::Cancelled; return true; }
+    if (u == QLatin1String("ERROR"))     { *out = RunStatus::Error;     return true; }
+    return false;
+}
+
 QString toString(CleanupStatus v) {
     switch (v) {
     case CleanupStatus::Ok:        return QStringLiteral("OK");
@@ -87,14 +181,40 @@ QString toString(CleanupStatus v) {
     return QStringLiteral("FAILED");
 }
 
+bool parseCleanupStatus(const QString &s, CleanupStatus *out) {
+    if (!out) return false;
+    *out = CleanupStatus::Failed;
+    const QString u = s.trimmed().toUpper();
+    if (u == QLatin1String("OK"))         { *out = CleanupStatus::Ok;        return true; }
+    if (u == QLatin1String("RETAINED"))   { *out = CleanupStatus::Retained;  return true; }
+    if (u == QLatin1String("NOT_NEEDED")) { *out = CleanupStatus::NotNeeded; return true; }
+    if (u == QLatin1String("FAILED"))     { *out = CleanupStatus::Failed;    return true; }
+    return false;
+}
+
 QString toString(Verdict v) {
     switch (v) {
-    case Verdict::Pass:            return QStringLiteral("PASS");
-    case Verdict::ConditionalPass: return QStringLiteral("CONDITIONAL_PASS");
-    case Verdict::Incomplete:      return QStringLiteral("INCOMPLETE");
-    case Verdict::Fail:            return QStringLiteral("FAIL");
+    case Verdict::Pass:                  return QStringLiteral("PASS");
+    case Verdict::ConditionalPass:       return QStringLiteral("CONDITIONAL_PASS");
+    case Verdict::Incomplete:            return QStringLiteral("INCOMPLETE");
+    case Verdict::IncompleteLowCoverage: return QStringLiteral("INCOMPLETE_LOW_COVERAGE");
+    case Verdict::EnvBlocked:            return QStringLiteral("ENV_BLOCKED");
+    case Verdict::Fail:                  return QStringLiteral("FAIL");
     }
     return QStringLiteral("INCOMPLETE");
+}
+
+bool parseVerdict(const QString &s, Verdict *out) {
+    if (!out) return false;
+    *out = Verdict::Incomplete;
+    const QString u = s.trimmed().toUpper();
+    if (u == QLatin1String("PASS"))                    { *out = Verdict::Pass;                  return true; }
+    if (u == QLatin1String("CONDITIONAL_PASS"))        { *out = Verdict::ConditionalPass;       return true; }
+    if (u == QLatin1String("INCOMPLETE"))              { *out = Verdict::Incomplete;            return true; }
+    if (u == QLatin1String("INCOMPLETE_LOW_COVERAGE")) { *out = Verdict::IncompleteLowCoverage; return true; }
+    if (u == QLatin1String("ENV_BLOCKED"))             { *out = Verdict::EnvBlocked;            return true; }
+    if (u == QLatin1String("FAIL"))                    { *out = Verdict::Fail;                  return true; }
+    return false;
 }
 
 QString toString(LifecycleType v) {

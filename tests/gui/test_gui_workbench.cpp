@@ -32,6 +32,7 @@ private slots:
     void testAsyncAnalyzeProgressBarAndNonBlockingCancel();
     void testHtmlAndMarkdownToPdfExport();
     void testAiCaseStudioAnd3000PlusTreeScale();
+    void testReview7Batch0SevenStatesAndPrimaryMetrics();
 };
 
 void TestGuiWorkbench::testBilingualHotSwitching() {
@@ -745,6 +746,94 @@ void TestGuiWorkbench::testAiCaseStudioAnd3000PlusTreeScale() {
     }
     QCOMPARE(matchedRows, 80); // 3200 / 40 = 80
     win.filterProxy()->setSearchText(QString());
+
+    qunsetenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG");
+}
+
+void TestGuiWorkbench::testReview7Batch0SevenStatesAndPrimaryMetrics() {
+    qputenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG", "1");
+    wv::I18n::instance().setLanguage(wv::UiLanguage::ZhCN);
+    const QString profilesDir = QStringLiteral(WV_SOURCE_DIR) + QStringLiteral("/profiles");
+    wv::MainWindow win(profilesDir);
+
+    // 1. Status filter dropdown MUST expose all 7 statuses + N/A
+    QComboBox *statusCombo = win.statusFilterCombo();
+    QVERIFY(statusCombo != nullptr);
+    QSet<int> filterValues;
+    for (int i = 0; i < statusCombo->count(); ++i) {
+        filterValues.insert(statusCombo->itemData(i).toInt());
+    }
+    QVERIFY(filterValues.contains(static_cast<int>(wv::CaseStatus::Pass)));
+    QVERIFY(filterValues.contains(static_cast<int>(wv::CaseStatus::Fail)));
+    QVERIFY(filterValues.contains(static_cast<int>(wv::CaseStatus::DispatchedUnverified)));
+    QVERIFY(filterValues.contains(static_cast<int>(wv::CaseStatus::Blocked)));
+    QVERIFY(filterValues.contains(static_cast<int>(wv::CaseStatus::NotSupported)));
+    QVERIFY(filterValues.contains(static_cast<int>(wv::CaseStatus::EnvBlocked)));
+    QVERIFY(filterValues.contains(static_cast<int>(wv::CaseStatus::Skip)));
+    QVERIFY(filterValues.contains(static_cast<int>(wv::CaseStatus::NotApplicable)));
+
+    // 2. Apply a Schema 0.3 RunOutcome containing all 7 statuses and verify CaseTreeModel filtering & line-1 primary metrics
+    wv::RunOutcome out;
+    out.published = true;
+    out.reportDir = QStringLiteral("/tmp/mock_r7_gui");
+    out.result.runId = QStringLiteral("gui_r7_7states");
+    out.result.runStatus = wv::RunStatus::Completed;
+    out.result.cleanupStatus = wv::CleanupStatus::Ok;
+
+    const QList<QPair<QString, wv::CaseStatus>> rows = {
+        {QStringLiteral("TC-1"), wv::CaseStatus::Pass},
+        {QStringLiteral("TC-2"), wv::CaseStatus::Fail},
+        {QStringLiteral("TC-3"), wv::CaseStatus::DispatchedUnverified},
+        {QStringLiteral("TC-4"), wv::CaseStatus::Blocked},
+        {QStringLiteral("TC-5"), wv::CaseStatus::NotSupported},
+        {QStringLiteral("TC-6"), wv::CaseStatus::EnvBlocked},
+        {QStringLiteral("TC-7"), wv::CaseStatus::Skip},
+    };
+    for (const auto &p : rows) {
+        wv::CaseResult cr;
+        cr.caseId = p.first;
+        cr.name = QStringLiteral("Case ") + p.first;
+        cr.category = wv::CategoryId::Interaction;
+        cr.severity = wv::Severity::P1;
+        cr.status = p.second;
+        if (p.second == wv::CaseStatus::Pass) {
+            cr.dispatchStatus = wv::DispatchStatus::Dispatched;
+            cr.verificationStatus = wv::VerificationStatus::Verified;
+            cr.assertionsPassed = 1;
+            cr.durationMs = 120;
+            cr.evidencePaths = QStringList{QStringLiteral("assets/ev.png")};
+        } else if (p.second == wv::CaseStatus::Fail) {
+            cr.assertionsFailed = 1;
+        } else {
+            cr.reasonCode = QStringLiteral("REASON_") + wv::toString(p.second);
+        }
+        out.result.cases.append(cr);
+    }
+    out.result.summary = wv::ResultAggregator::aggregate(out.result);
+    win.applyRunOutcome(out);
+
+    // Verify filtering for each new status returns exactly 1 matching row
+    for (wv::CaseStatus st : {wv::CaseStatus::DispatchedUnverified, wv::CaseStatus::NotSupported, wv::CaseStatus::EnvBlocked}) {
+        win.filterProxy()->setStatusFilter(static_cast<int>(st));
+        int visible = 0;
+        for (int r = 0; r < win.filterProxy()->rowCount(); ++r) {
+            visible += win.filterProxy()->rowCount(win.filterProxy()->index(r, 0));
+        }
+        QCOMPARE(visible, 1);
+    }
+    win.filterProxy()->setStatusFilter(-1);
+
+    // 3. Summary banner MUST prominently display primary metrics: 实际执行率 & 有效验证率
+    const QString bannerZh = win.summaryBannerText();
+    QVERIFY2(bannerZh.contains(QStringLiteral("实际执行")), qPrintable(bannerZh));
+    QVERIFY2(bannerZh.contains(QStringLiteral("有效验证")), qPrintable(bannerZh));
+    QVERIFY2(bannerZh.contains(QStringLiteral("2/7")), qPrintable(bannerZh));
+
+    wv::I18n::instance().setLanguage(wv::UiLanguage::EnUS);
+    const QString bannerEn = win.summaryBannerText();
+    QVERIFY2(bannerEn.contains(QStringLiteral("Actual Exec")), qPrintable(bannerEn));
+    QVERIFY2(bannerEn.contains(QStringLiteral("Verified")), qPrintable(bannerEn));
+    wv::I18n::instance().setLanguage(wv::UiLanguage::ZhCN);
 
     qunsetenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG");
 }

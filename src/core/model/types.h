@@ -27,9 +27,34 @@ enum class Severity {
 enum class CaseStatus {
     Pass,
     Fail,
+    DispatchedUnverified,
     Blocked,
+    NotSupported,
+    EnvBlocked,
     Skip,
     NotApplicable
+};
+
+enum class DispatchStatus {
+    NotRun,
+    Dispatched,
+    DispatchFailed,
+    BlockedPrecheck
+};
+
+enum class VerificationStatus {
+    NotApplicable,
+    Verified,
+    Unverified,
+    Contradicted
+};
+
+enum class FailureAttribution {
+    None,
+    App,
+    Env,
+    Framework,
+    TestDesign
 };
 
 enum class RunStatus {
@@ -50,6 +75,8 @@ enum class Verdict {
     Pass,
     ConditionalPass,
     Incomplete,
+    IncompleteLowCoverage,
+    EnvBlocked,
     Fail
 };
 
@@ -80,9 +107,19 @@ bool parseSeverity(const QString &s, Severity *out);
 QString severityLabelZh(Severity v);
 
 QString toString(CaseStatus v);
+bool parseCaseStatus(const QString &s, CaseStatus *out);
+QString toString(DispatchStatus v);
+bool parseDispatchStatus(const QString &s, DispatchStatus *out);
+QString toString(VerificationStatus v);
+bool parseVerificationStatus(const QString &s, VerificationStatus *out);
+QString toString(FailureAttribution v);
+bool parseFailureAttribution(const QString &s, FailureAttribution *out);
 QString toString(RunStatus v);
+bool parseRunStatus(const QString &s, RunStatus *out);
 QString toString(CleanupStatus v);
+bool parseCleanupStatus(const QString &s, CleanupStatus *out);
 QString toString(Verdict v);
+bool parseVerdict(const QString &s, Verdict *out);
 
 QString toString(LifecycleType v);
 bool parseLifecycleType(const QString &s, LifecycleType *out);

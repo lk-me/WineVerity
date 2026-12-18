@@ -1,5 +1,7 @@
 #pragma once
 
+#include "model/types.h"
+
 #include <QJsonObject>
 #include <QString>
 #include <QStringList>
@@ -30,7 +32,12 @@ struct StepResult {
     QString stepId;
     QString action;
     StepOutcome outcome = StepOutcome::Blocked;
+    DispatchStatus dispatchStatus = DispatchStatus::NotRun;
+    VerificationStatus verificationStatus = VerificationStatus::NotApplicable;
+    FailureAttribution attribution = FailureAttribution::None;
     QString reasonCode;
+    QString rootCauseCase;
+    QString rootCauseStep;
     QString expected;
     QString observed;
     qint64 durationMs = 0;
@@ -38,6 +45,10 @@ struct StepResult {
     qint64 endMonoMs = -1;   // CLOCK_MONOTONIC ms at step end
     bool isAssertion = false;
     bool assertionExecuted = false;
+    QString beforeFrameThumb;
+    QString afterFrameThumb;
+    QString locatorUsed;
+    double locatorConfidence = 0.0;
     QStringList evidencePaths;
     QJsonObject extra;
 };

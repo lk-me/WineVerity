@@ -725,7 +725,10 @@ void MainWindow::retranslateUi() {
         {trBi("待执行", "Pending"), -2},
         {I18n::instance().statusName(CaseStatus::Pass), static_cast<int>(CaseStatus::Pass)},
         {I18n::instance().statusName(CaseStatus::Fail), static_cast<int>(CaseStatus::Fail)},
+        {I18n::instance().statusName(CaseStatus::DispatchedUnverified), static_cast<int>(CaseStatus::DispatchedUnverified)},
         {I18n::instance().statusName(CaseStatus::Blocked), static_cast<int>(CaseStatus::Blocked)},
+        {I18n::instance().statusName(CaseStatus::NotSupported), static_cast<int>(CaseStatus::NotSupported)},
+        {I18n::instance().statusName(CaseStatus::EnvBlocked), static_cast<int>(CaseStatus::EnvBlocked)},
         {I18n::instance().statusName(CaseStatus::Skip), static_cast<int>(CaseStatus::Skip)},
         {I18n::instance().statusName(CaseStatus::NotApplicable), static_cast<int>(CaseStatus::NotApplicable)},
     });
@@ -1209,23 +1212,34 @@ void MainWindow::updateSummaryBanner() {
         const QString authoredTag = authoredUiCnt > 0
             ? trBi(" | 登录后自动编排: %1 条", " | Post-Login Authored: %1").arg(authoredUiCnt)
             : QString();
+        QString topBlockTag;
+        if (!sum.topBlockReasons.isEmpty()) {
+            QStringList parts;
+            for (const auto &br : sum.topBlockReasons) {
+                parts.append(QStringLiteral("%1×%2").arg(br.reasonCode).arg(br.count));
+            }
+            topBlockTag = trBi(" | 阻塞 Top3: %1", " | Top Blockers: %1").arg(parts.join(QStringLiteral(", ")));
+        }
         const QString publishTag = m_lastOutcome.published
             ? QString()
             : trBi(" | [报告发布失败]", " | [REPORT UNPUBLISHED]");
+        const QString actualExecTxt = sum.actualExecutionRateText.isEmpty() ? sum.fixedCoverageRateText : sum.actualExecutionRateText;
+        const QString effVerTxt = sum.effectiveVerificationRateText.isEmpty() ? QStringLiteral("N/A") : sum.effectiveVerificationRateText;
         m_summaryLabel->setText(
-            trBi("结论: %1 | 运行: %2 | 清理: %3 | 固定计划通过率: %4 | 覆盖率: %5 | 去重缺陷: %6 (P0:%7 P1:%8 P2:%9 P3:%10)%11%12",
-                 "Verdict: %1 | Run: %2 | Cleanup: %3 | Fixed Pass Rate: %4 | Coverage: %5 | Unique Defects: %6 (P0:%7 P1:%8 P2:%9 P3:%10)%11%12")
-                .arg(I18n::instance().verdictName(sum.verdict),
+            trBi("实际执行: %1 | 有效验证: %2 | 结论: %3 | 运行: %4 | 清理: %5 | 固定通过率(次级): %6 | 去重缺陷: %7 (P0:%8 P1:%9 P2:%10 P3:%11)%12%13%14",
+                 "Actual Exec: %1 | Verified: %2 | Verdict: %3 | Run: %4 | Cleanup: %5 | Fixed Pass (secondary): %6 | Unique Defects: %7 (P0:%8 P1:%9 P2:%10 P3:%11)%12%13%14")
+                .arg(actualExecTxt,
+                     effVerTxt,
+                     I18n::instance().verdictName(sum.verdict),
                      toString(m_lastOutcome.result.runStatus),
                      toString(m_lastOutcome.result.cleanupStatus),
-                     sum.fixedExecPassRateText,
-                     sum.fixedCoverageRateText)
+                     sum.fixedExecPassRateText)
                 .arg(sum.totalUniqueDefects)
                 .arg(sum.defectsBySeverity.value(Severity::P0, 0))
                 .arg(sum.defectsBySeverity.value(Severity::P1, 0))
                 .arg(sum.defectsBySeverity.value(Severity::P2, 0))
                 .arg(sum.defectsBySeverity.value(Severity::P3, 0))
-                .arg(authoredTag, publishTag));
+                .arg(topBlockTag, authoredTag, publishTag));
     } else if (!m_previewPlan.cases.isEmpty()) {
         m_summaryLabel->setText(
             trBi("已冻结固定计划预览 · 分类: %1 | 生命周期: %2 | 共 %3 项适用用例（筛选视图不改变统计分母）",

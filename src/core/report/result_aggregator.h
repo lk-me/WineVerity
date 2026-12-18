@@ -15,7 +15,15 @@ struct CaseResult {
     bool required = true;
     CaseSource source = CaseSource::Fixed;
     CaseStatus status = CaseStatus::Blocked;
+    DispatchStatus dispatchStatus = DispatchStatus::NotRun;
+    VerificationStatus verificationStatus = VerificationStatus::NotApplicable;
+    FailureAttribution attribution = FailureAttribution::None;
+    bool userExcluded = false;
     QString reasonCode;
+    QString rootCauseCase;
+    QString rootCauseStep;
+    QString locatorUsed;
+    double locatorConfidence = 0.0;
     QString detail;
     qint64 durationMs = 0;
     int assertionsPassed = 0;
@@ -28,6 +36,8 @@ struct CaseResult {
 struct DefectRecord {
     QString defectId;
     Severity defectSeverity = Severity::P1;
+    FailureAttribution attribution = FailureAttribution::App;
+    QString reasonCode;
     QStringList caseIds;
     QString stepId;
     QString impact;
@@ -39,28 +49,68 @@ struct DefectRecord {
     QJsonObject toJson() const;
 };
 
+struct BlockReasonRank {
+    QString reasonCode;
+    FailureAttribution attribution = FailureAttribution::None;
+    QString rootCauseCase;
+    int count = 0;
+
+    QJsonObject toJson() const;
+};
+
 struct BucketCounts {
-    int applicable = 0; // pass + fail + blocked + skip (excludes N/A)
+    int planned = 0;
+    int applicable = 0; // planned - na
+    int selected = 0;   // applicable - userExcluded (CANCELLED remains in selected)
+    int userExcluded = 0;
+    int executed = 0;   // pass + fail
     int pass = 0;
+    int verifiedPass = 0;
     int fail = 0;
+    int dispatchedUnverified = 0;
     int blocked = 0;
+    int notSupported = 0;
+    int envBlocked = 0;
     int skip = 0;
     int na = 0;
 
     QString execPassRateText() const;
+    QString actualExecutionRateText() const;
+    QString effectiveVerificationRateText() const;
     QJsonObject toJson() const;
 };
 
 struct AggregatedSummary {
-    BucketCounts fixedTotal;
-    BucketCounts dynamicTotal;
+    BucketCounts overallTotal;
+    BucketCounts fixedTotal;       // Frozen plan aggregate (kept for backward compatibility)
+    BucketCounts fixedSourceTotal; // Pure FIXED + MANUAL source bucket (F12 by_source.FIXED)
+    BucketCounts aiPlannedTotal;   // Pure AI_PLANNED source bucket (F12 by_source.AI_PLANNED)
+    BucketCounts dynamicTotal;     // Pure AI_RUNTIME_EXPANDED source bucket (F12 by_source.DYNAMIC)
     QMap<CategoryId, BucketCounts> fixedByCategory;
     QMap<Severity, BucketCounts> fixedBySeverity;
     QMap<CategoryId, BucketCounts> dynamicByCategory;
     QMap<Severity, BucketCounts> dynamicBySeverity;
 
     QMap<Severity, int> defectsBySeverity;
+    QMap<FailureAttribution, int> defectsByAttribution;
     int totalUniqueDefects = 0;
+
+    double lowCoverageVerdictThreshold = 0.50;
+    int plannedCount = 0;
+    int applicableCount = 0;
+    int selectedCount = 0;
+    int userExcludedCount = 0;
+    int actualExecutionCount = 0;
+    bool hasActualExecutionRate = false;
+    double actualExecutionRate = 0.0;
+    QString actualExecutionRateText;
+
+    int effectiveVerificationCount = 0;
+    bool hasEffectiveVerificationRate = false;
+    double effectiveVerificationRate = 0.0;
+    QString effectiveVerificationRateText;
+
+    QList<BlockReasonRank> topBlockReasons;
 
     bool hasFixedExecPassRate = false;
     double fixedExecPassRate = 0.0;
@@ -114,7 +164,7 @@ struct TelemetrySummary {
 };
 
 struct RunResult {
-    QString schemaVersion = QStringLiteral("0.2");
+    QString schemaVersion = QStringLiteral("0.3");
     QString runId;
     QString entryId;
     QString appName;
@@ -168,6 +218,17 @@ struct RunResult {
     QByteArray wineCallsJsonlBytes; // Phase 4: observed normalized wine_calls.jsonl (diagnostic runs)
     QJsonObject wineTestsDocument;  // Phase 4: replay_bundle/wine_tests.json
 
+    // Schema 0.3 / Review-7 A2 & A5 extensions
+    bool isLegacyReport = false;
+    QString legacySchemaVersion;
+    bool runAnomaly = false;
+    QString runAnomalyReason;
+    bool fatalEnvBlocked = false;
+    QString fatalEnvReason;
+    double lowCoverageVerdictThreshold = 0.50;
+    QJsonObject capabilityReport;
+    QJsonObject planPhases;
+
     AggregatedSummary summary;
 
     QJsonObject toJson() const;
@@ -189,6 +250,9 @@ public:
     // Aligns run->cases against the frozen run->plan.cases, deduplicating retries (preserving confirmed FAIL)
     // and backfilling any unexecuted planned cases with BLOCKED/SKIP/N/A according to run status & requiredness.
     static void reconcileWithFrozenPlan(RunResult *run);
+
+    // Schema 0.3 anti-fake-PASS guard: demotes runtime <50ms evidence-less or unverified PASS.
+    static bool applyFastPassNoEvidenceGuard(CaseResult *cr, bool requireEvidenceForFastRuntime = true);
 
     static AggregatedSummary aggregate(const RunResult &run);
 };

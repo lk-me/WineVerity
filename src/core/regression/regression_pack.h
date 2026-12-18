@@ -60,6 +60,9 @@ struct StressRecipe {
     QString appBuild;
     QString appProfile;
     QString sourceRunId;
+    QString staticPlanSha256;
+    QString dynamicPlanSha256;
+    QStringList approvedScopeCaseIds;
     QString auditStatus = QStringLiteral("candidate_stress_recipe"); // "candidate_stress_recipe" | "approved_fixed_recipe" | "audited_fixed_recipe"
     QString recipeSha256;
     bool allowOfflineReplay = true;
@@ -97,8 +100,15 @@ struct StressReplayAuditOptions {
     QString targetEntryId;
     QString targetAppBuild;
     QString expectedRecipeSha256;
+    QString expectedSourceRunId;
+    QString expectedStaticPlanSha256;
+    QString expectedDynamicPlanSha256;
     bool allowCandidateRecipe = false;
     bool allowTargetOverride = false;
+};
+
+struct BaselineApprovalOptions {
+    bool acceptPartialScope = false; // Review-7 #7: explicit opt-in for NOT_SUPPORTED partial-scope baselines
 };
 
 class RegressionPack {
@@ -155,7 +165,8 @@ public:
     static bool approveBaseline(const QString &repoRoot,
                                 const QString &archivedRunDir,
                                 const QString &approverNote,
-                                QString *errorOut);
+                                QString *errorOut,
+                                const BaselineApprovalOptions &approvalOpts = BaselineApprovalOptions{});
 };
 
 } // namespace wv

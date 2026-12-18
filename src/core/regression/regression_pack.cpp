@@ -327,6 +327,15 @@ QJsonObject StressRecipe::toJson(bool includeDigest) const {
         {"cleanup_policy", cleanupPolicy},
         {"steps", stepArr},
     };
+    if (!staticPlanSha256.isEmpty()) {
+        obj.insert(QStringLiteral("static_plan_sha256"), staticPlanSha256);
+    }
+    if (!dynamicPlanSha256.isEmpty()) {
+        obj.insert(QStringLiteral("dynamic_plan_sha256"), dynamicPlanSha256);
+    }
+    if (!approvedScopeCaseIds.isEmpty()) {
+        obj.insert(QStringLiteral("approved_scope_case_ids"), toJsonArr(approvedScopeCaseIds));
+    }
     if (includeDigest && !recipeSha256.isEmpty()) {
         obj.insert(QStringLiteral("recipe_sha256"), recipeSha256);
     }
@@ -350,6 +359,9 @@ bool StressRecipe::fromJson(const QJsonObject &obj, StressRecipe *out, QString *
     r.appBuild = obj.value(QLatin1String("app_build")).toString().trimmed();
     r.appProfile = obj.value(QLatin1String("app_profile")).toString().trimmed();
     r.sourceRunId = obj.value(QLatin1String("source_run_id")).toString().trimmed();
+    r.staticPlanSha256 = obj.value(QLatin1String("static_plan_sha256")).toString().trimmed();
+    r.dynamicPlanSha256 = obj.value(QLatin1String("dynamic_plan_sha256")).toString().trimmed();
+    r.approvedScopeCaseIds = readStrArr(obj, QStringLiteral("approved_scope_case_ids"));
     r.auditStatus = obj.value(QLatin1String("audit_status")).toString().trimmed();
     r.recipeSha256 = obj.value(QLatin1String("recipe_sha256")).toString().trimmed();
     r.allowOfflineReplay = obj.value(QLatin1String("allow_offline_replay")).toBool(false);
@@ -427,8 +439,8 @@ QJsonObject RegressionPack::buildRegressionManifest(const RunResult &run, const 
     const QString ruleContractSha = sha256Hex(planBytes);
     const QString reqSpecSha = run.plan.requirementsCoverage.value(QLatin1String("spec_sha256")).toString();
 
-    return QJsonObject{
-        {"schema_version", QStringLiteral("0.2")},
+    QJsonObject m{
+        {"schema_version", run.schemaVersion.isEmpty() ? QStringLiteral("0.3") : run.schemaVersion},
         {"artifact_type", QStringLiteral("regression_manifest")},
         {"app_id", sanitizeSegment(appId, QStringLiteral("app"))},
         {"entry_id", sanitizeSegment(run.entryId, QStringLiteral("default"))},
@@ -478,6 +490,13 @@ QJsonObject RegressionPack::buildRegressionManifest(const RunResult &run, const 
         {"verdict", toString(run.summary.verdict)},
         {"baseline_status", baselineStatus},
     };
+    if (!run.planPhases.isEmpty()) {
+        const QString sSha = run.planPhases.value(QLatin1String("static_plan_sha256")).toString().trimmed();
+        const QString dSha = run.planPhases.value(QLatin1String("dynamic_plan_sha256")).toString().trimmed();
+        if (!sSha.isEmpty()) m.insert(QStringLiteral("static_plan_sha256"), sSha);
+        if (!dSha.isEmpty()) m.insert(QStringLiteral("dynamic_plan_sha256"), dSha);
+    }
+    return m;
 }
 
 bool RegressionPack::buildStressRecipe(const RunResult &run, StressRecipe *out) {
@@ -507,6 +526,10 @@ bool RegressionPack::buildStressRecipe(const RunResult &run, StressRecipe *out) 
     recipe.appBuild = appBuild;
     recipe.appProfile = run.plan.appProfile;
     recipe.sourceRunId = run.runId;
+    if (!run.planPhases.isEmpty()) {
+        recipe.staticPlanSha256 = run.planPhases.value(QLatin1String("static_plan_sha256")).toString().trimmed();
+        recipe.dynamicPlanSha256 = run.planPhases.value(QLatin1String("dynamic_plan_sha256")).toString().trimmed();
+    }
     // R5: Generated recipes start as candidate_stress_recipe; approveBaseline promotes to approved_fixed_recipe!
     recipe.auditStatus = QStringLiteral("candidate_stress_recipe");
     recipe.allowOfflineReplay = true;
@@ -750,6 +773,35 @@ bool RegressionPack::loadAndAuditStressRecipe(const QString &recipePath,
         if (errorOut) {
             *errorOut = QStringLiteral("Stress recipe '%1' does not match expected approved digest (%2 != %3)")
                             .arg(r.recipeId, computedSha.left(16), auditOpts.expectedRecipeSha256.left(16));
+        }
+        return false;
+    }
+
+    // Review-7 #9: Verify source_run_id & dual-plan SHA-256 (static_plan_sha256 + dynamic_plan_sha256) when expected!
+    if (!auditOpts.expectedSourceRunId.trimmed().isEmpty()
+        && r.sourceRunId != auditOpts.expectedSourceRunId.trimmed()) {
+        if (reasonCodeOut) *reasonCodeOut = QStringLiteral("STRESS_RECIPE_SOURCE_RUN_MISMATCH");
+        if (errorOut) {
+            *errorOut = QStringLiteral("Stress recipe '%1' source_run_id (%2) does not match expected run (%3)")
+                            .arg(r.recipeId, r.sourceRunId, auditOpts.expectedSourceRunId.trimmed());
+        }
+        return false;
+    }
+    if (!auditOpts.expectedStaticPlanSha256.trimmed().isEmpty()
+        && r.staticPlanSha256.compare(auditOpts.expectedStaticPlanSha256.trimmed(), Qt::CaseInsensitive) != 0) {
+        if (reasonCodeOut) *reasonCodeOut = QStringLiteral("STRESS_RECIPE_PLAN_HASH_MISMATCH");
+        if (errorOut) {
+            *errorOut = QStringLiteral("Stress recipe '%1' static_plan_sha256 (%2) does not match expected (%3)")
+                            .arg(r.recipeId, r.staticPlanSha256.left(16), auditOpts.expectedStaticPlanSha256.left(16));
+        }
+        return false;
+    }
+    if (!auditOpts.expectedDynamicPlanSha256.trimmed().isEmpty()
+        && r.dynamicPlanSha256.compare(auditOpts.expectedDynamicPlanSha256.trimmed(), Qt::CaseInsensitive) != 0) {
+        if (reasonCodeOut) *reasonCodeOut = QStringLiteral("STRESS_RECIPE_PLAN_HASH_MISMATCH");
+        if (errorOut) {
+            *errorOut = QStringLiteral("Stress recipe '%1' dynamic_plan_sha256 (%2) does not match expected (%3)")
+                            .arg(r.recipeId, r.dynamicPlanSha256.left(16), auditOpts.expectedDynamicPlanSha256.left(16));
         }
         return false;
     }
@@ -1156,7 +1208,8 @@ bool RegressionPack::archiveRun(const QString &reportDir,
 bool RegressionPack::approveBaseline(const QString &repoRoot,
                                      const QString &archivedRunDir,
                                      const QString &approverNote,
-                                     QString *errorOut) {
+                                     QString *errorOut,
+                                     const BaselineApprovalOptions &approvalOpts) {
     if (errorOut) errorOut->clear();
 
     // R1: 1. Archive must be complete and readable BEFORE touching any baseline pointer/index!
@@ -1179,13 +1232,15 @@ bool RegressionPack::approveBaseline(const QString &repoRoot,
         return false;
     }
 
-    // R1: 2. STRICTLY accept ONLY non-diagnostic COMPLETED / PASS runs (reject FAIL, INCOMPLETE, CONDITIONAL_PASS!)
-    const QString runStatus = resObj.value(QLatin1String("run_status")).toString();
-    const QString verdict = resObj.value(QLatin1String("verdict")).toString();
-    if (runStatus != QLatin1String("COMPLETED") || verdict != QLatin1String("PASS")) {
+    // R1 + Review-7 #7:
+    // - ALWAYS reject run_anomaly=true, trace_enabled=true, FAIL, INCOMPLETE, INCOMPLETE_LOW_COVERAGE, ENV_BLOCKED,
+    //   and any case with FAIL / BLOCKED / DISPATCHED_UNVERIFIED / ENV_BLOCKED!
+    // - Allow NOT_SUPPORTED partial-scope baseline ONLY when approvalOpts.acceptPartialScope == true
+    //   and all other selected cases are PASS.
+    if (resObj.value(QLatin1String("run_anomaly")).toBool(false)) {
         if (errorOut) {
-            *errorOut = QStringLiteral("Only COMPLETED/PASS runs can become approved baselines (got run_status=%1, verdict=%2)")
-                            .arg(runStatus, verdict);
+            *errorOut = QStringLiteral("Cannot approve baseline with run_anomaly=true (%1)")
+                            .arg(resObj.value(QLatin1String("run_anomaly_reason")).toString());
         }
         return false;
     }
@@ -1197,16 +1252,90 @@ bool RegressionPack::approveBaseline(const QString &repoRoot,
         return false;
     }
 
-    // Index case results & reject if any case failed or blocked
+    const QString runStatus = resObj.value(QLatin1String("run_status")).toString();
+    const QString verdict = resObj.value(QLatin1String("verdict")).toString();
+    if (runStatus != QLatin1String("COMPLETED")) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("Only COMPLETED runs can become approved baselines (got run_status=%1, verdict=%2)")
+                            .arg(runStatus, verdict);
+        }
+        return false;
+    }
+    if (verdict == QLatin1String("FAIL")
+        || verdict == QLatin1String("ENV_BLOCKED")
+        || verdict == QLatin1String("INCOMPLETE")
+        || verdict == QLatin1String("INCOMPLETE_LOW_COVERAGE")) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("Only COMPLETED/PASS runs (or explicit --accept-partial-scope runs with only NOT_SUPPORTED exclusions) can become approved baselines (got verdict=%1)")
+                            .arg(verdict);
+        }
+        return false;
+    }
+
+    // Index case results & strictly validate every case status
     QHash<QString, QString> caseStatusById;
+    QStringList approvedScopeCaseIds;
+    QJsonArray excludedNotSupportedCases;
+    int nonSupportedSkipCount = 0;
     for (const QJsonValue &cv : resObj.value(QLatin1String("cases")).toArray()) {
         const QJsonObject co = cv.toObject();
         const QString cid = co.value(QLatin1String("case_id")).toString();
         const QString st = co.value(QLatin1String("status")).toString();
+        const QString rc = co.value(QLatin1String("reason_code")).toString();
         caseStatusById.insert(cid, st);
-        if (st == QLatin1String("FAIL") || st == QLatin1String("BLOCKED")) {
+        if (st == QLatin1String("FAIL")
+            || st == QLatin1String("BLOCKED")
+            || st == QLatin1String("DISPATCHED_UNVERIFIED")
+            || st == QLatin1String("ENV_BLOCKED")) {
             if (errorOut) {
-                *errorOut = QStringLiteral("Cannot approve run with failing/blocked case %1 (%2)").arg(cid, st);
+                *errorOut = QStringLiteral("Cannot approve run with disallowed case status %1 (%2)").arg(cid, st);
+            }
+            return false;
+        }
+        if (st == QLatin1String("NOT_SUPPORTED")) {
+            excludedNotSupportedCases.append(QJsonObject{
+                {"case_id", cid},
+                {"reason_code", rc.isEmpty() ? QStringLiteral("CAPABILITY_MISSING") : rc},
+            });
+        } else if (st == QLatin1String("PASS")) {
+            approvedScopeCaseIds.append(cid);
+        } else if (st == QLatin1String("SKIP")) {
+            const bool userExcl = co.value(QLatin1String("user_excluded")).toBool(false)
+                || rc == QLatin1String("USER_FILTERED")
+                || rc == QLatin1String("USER_EXCLUDED");
+            if (!userExcl) {
+                ++nonSupportedSkipCount;
+            }
+        }
+    }
+
+    const bool hasNotSupported = !excludedNotSupportedCases.isEmpty();
+    const bool isPartialScope = hasNotSupported && approvalOpts.acceptPartialScope;
+    if (hasNotSupported && !approvalOpts.acceptPartialScope) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("Run has %1 NOT_SUPPORTED case(s); pass --accept-partial-scope to approve a partial-scope baseline")
+                            .arg(excludedNotSupportedCases.size());
+        }
+        return false;
+    }
+    if (!isPartialScope && verdict != QLatin1String("PASS")) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("Only COMPLETED/PASS runs can become approved baselines (got run_status=%1, verdict=%2)")
+                            .arg(runStatus, verdict);
+        }
+        return false;
+    }
+    if (isPartialScope) {
+        if (verdict != QLatin1String("PASS") && verdict != QLatin1String("CONDITIONAL_PASS")) {
+            if (errorOut) {
+                *errorOut = QStringLiteral("Partial-scope baseline requires PASS or CONDITIONAL_PASS verdict (got %1)").arg(verdict);
+            }
+            return false;
+        }
+        if (nonSupportedSkipCount > 0 || approvedScopeCaseIds.isEmpty()) {
+            if (errorOut) {
+                *errorOut = QStringLiteral("Partial-scope baseline requires >=1 PASS case and zero non-user SKIP cases (passed=%1, skip=%2)")
+                                .arg(approvedScopeCaseIds.size()).arg(nonSupportedSkipCount);
             }
             return false;
         }
@@ -1223,6 +1352,29 @@ bool RegressionPack::approveBaseline(const QString &repoRoot,
     }
     if (resRunId.isEmpty() || runId != resRunId) {
         if (errorOut) *errorOut = QStringLiteral("regression_manifest.json run_id (%1) does not match result.json run_id (%2)").arg(runId, resRunId);
+        return false;
+    }
+
+    // Review-7 #9: Cross-verify two-stage plan_phases SHA-256 across result.json and regression_manifest.json
+    const QJsonObject planPhasesObj = resObj.value(QLatin1String("plan_phases")).toObject();
+    const QString resStaticSha = planPhasesObj.value(QLatin1String("static_plan_sha256")).toString().trimmed();
+    const QString resDynamicSha = planPhasesObj.value(QLatin1String("dynamic_plan_sha256")).toString().trimmed();
+    const QString manStaticSha = manifest.value(QLatin1String("static_plan_sha256")).toString().trimmed();
+    const QString manDynamicSha = manifest.value(QLatin1String("dynamic_plan_sha256")).toString().trimmed();
+    if (!resStaticSha.isEmpty() && !manStaticSha.isEmpty()
+        && resStaticSha.compare(manStaticSha, Qt::CaseInsensitive) != 0) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("static_plan_sha256 mismatch between result.json (%1) and regression_manifest.json (%2)")
+                            .arg(resStaticSha.left(16), manStaticSha.left(16));
+        }
+        return false;
+    }
+    if (!resDynamicSha.isEmpty() && !manDynamicSha.isEmpty()
+        && resDynamicSha.compare(manDynamicSha, Qt::CaseInsensitive) != 0) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("dynamic_plan_sha256 mismatch between result.json (%1) and regression_manifest.json (%2)")
+                            .arg(resDynamicSha.left(16), manDynamicSha.left(16));
+        }
         return false;
     }
 
@@ -1294,11 +1446,27 @@ bool RegressionPack::approveBaseline(const QString &repoRoot,
             if (errorOut) *errorOut = QStringLiteral("Invalid or empty stress_recipe.json: %1").arg(recParseErr);
             return false;
         }
-        // R1: Cross-verify recipe identity, source_run_id, offline flags, and canonical SHA-256 digest!
+        // R1 + Review-7 #9: Cross-verify recipe source_run_id AND static_plan_sha256 / dynamic_plan_sha256!
         if (promotedRecipe.sourceRunId != runId) {
             if (errorOut) {
                 *errorOut = QStringLiteral("stress_recipe.json source_run_id (%1) does not match archived run_id (%2)")
                                 .arg(promotedRecipe.sourceRunId, runId);
+            }
+            return false;
+        }
+        if (!resStaticSha.isEmpty()
+            && promotedRecipe.staticPlanSha256.compare(resStaticSha, Qt::CaseInsensitive) != 0) {
+            if (errorOut) {
+                *errorOut = QStringLiteral("stress_recipe.json static_plan_sha256 (%1) does not match result.json plan_phases (%2)")
+                                .arg(promotedRecipe.staticPlanSha256.left(16), resStaticSha.left(16));
+            }
+            return false;
+        }
+        if (!resDynamicSha.isEmpty()
+            && promotedRecipe.dynamicPlanSha256.compare(resDynamicSha, Qt::CaseInsensitive) != 0) {
+            if (errorOut) {
+                *errorOut = QStringLiteral("stress_recipe.json dynamic_plan_sha256 (%1) does not match result.json plan_phases (%2)")
+                                .arg(promotedRecipe.dynamicPlanSha256.left(16), resDynamicSha.left(16));
             }
             return false;
         }
@@ -1499,10 +1667,16 @@ bool RegressionPack::approveBaseline(const QString &repoRoot,
 
     // R1: 4. All validation checks succeeded — prepare updated payloads and commit with rollback on failure!
     const QString approvedAtIso = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+    const QString baselineScope = isPartialScope ? QStringLiteral("partial_scope") : QStringLiteral("full_scope");
     if (hasPromotedRecipe) {
         manifest.insert(QStringLiteral("approved_recipe_sha256"), promotedRecipe.recipeSha256);
     }
     manifest.insert(QStringLiteral("baseline_status"), QStringLiteral("approved"));
+    manifest.insert(QStringLiteral("baseline_scope"), baselineScope);
+    manifest.insert(QStringLiteral("approved_scope_case_ids"), toJsonArr(approvedScopeCaseIds));
+    if (!excludedNotSupportedCases.isEmpty()) {
+        manifest.insert(QStringLiteral("excluded_not_supported_cases"), excludedNotSupportedCases);
+    }
     manifest.insert(QStringLiteral("approved_at_iso"), approvedAtIso);
     manifest.insert(QStringLiteral("approver_note"), approverNote);
 
@@ -1510,16 +1684,21 @@ bool RegressionPack::approveBaseline(const QString &repoRoot,
         + QLatin1Char('/') + appId + QLatin1Char('/') + entryId + QLatin1Char('/') + appBuild
         + QStringLiteral("/approved_baseline.json");
     QJsonObject ptrObj{
-        {"schema_version", QStringLiteral("0.2")},
+        {"schema_version", QStringLiteral("0.3")},
         {"app_id", appId},
         {"entry_id", entryId},
         {"app_build", appBuild},
         {"run_id", runId},
         {"archived_run_dir", QFileInfo(archivedRunDir).absoluteFilePath()},
         {"verdict", verdict},
+        {"baseline_scope", baselineScope},
+        {"approved_scope_case_ids", toJsonArr(approvedScopeCaseIds)},
+        {"excluded_not_supported_cases", excludedNotSupportedCases},
         {"approved_at_iso", approvedAtIso},
         {"approver_note", approverNote},
     };
+    if (!resStaticSha.isEmpty()) ptrObj.insert(QStringLiteral("static_plan_sha256"), resStaticSha);
+    if (!resDynamicSha.isEmpty()) ptrObj.insert(QStringLiteral("dynamic_plan_sha256"), resDynamicSha);
     if (hasPromotedRecipe) {
         ptrObj.insert(QStringLiteral("approved_recipe_path"), QFileInfo(stressRecipePath).absoluteFilePath());
         ptrObj.insert(QStringLiteral("approved_recipe_sha256"), promotedRecipe.recipeSha256);

@@ -28,11 +28,14 @@ QColor statusColor(bool executed, CaseStatus st) {
     const bool dark = AppleTheme::instance().isDark();
     if (!executed) return dark ? QColor(152, 152, 157) : QColor(110, 110, 115);
     switch (st) {
-    case CaseStatus::Pass:          return dark ? QColor(48, 209, 88)  : QColor(36, 138, 61);
-    case CaseStatus::Fail:          return dark ? QColor(255, 69, 58)  : QColor(215, 0, 21);
-    case CaseStatus::Blocked:       return dark ? QColor(255, 159, 10) : QColor(201, 100, 0);
-    case CaseStatus::Skip:          return dark ? QColor(142, 142, 147) : QColor(99, 99, 102);
-    case CaseStatus::NotApplicable: return dark ? QColor(120, 120, 126) : QColor(142, 142, 147);
+    case CaseStatus::Pass:                 return dark ? QColor(48, 209, 88)  : QColor(36, 138, 61);
+    case CaseStatus::Fail:                 return dark ? QColor(255, 69, 58)  : QColor(215, 0, 21);
+    case CaseStatus::DispatchedUnverified: return dark ? QColor(255, 214, 10) : QColor(178, 122, 0);
+    case CaseStatus::Blocked:              return dark ? QColor(255, 159, 10) : QColor(201, 100, 0);
+    case CaseStatus::NotSupported:         return dark ? QColor(100, 210, 255): QColor(0, 113, 164);
+    case CaseStatus::EnvBlocked:           return dark ? QColor(191, 90, 242) : QColor(137, 68, 171);
+    case CaseStatus::Skip:                 return dark ? QColor(142, 142, 147): QColor(99, 99, 102);
+    case CaseStatus::NotApplicable:        return dark ? QColor(120, 120, 126): QColor(142, 142, 147);
     }
     return dark ? QColor(174, 174, 178) : QColor(80, 80, 80);
 }

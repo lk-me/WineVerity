@@ -28,6 +28,8 @@ add_library(wineverity-core STATIC
     report/archive_validator.cpp
     report/result_aggregator.h
     report/result_aggregator.cpp
+    report/run_result_loader.h
+    report/run_result_loader.cpp
     report/report_writer.h
     report/report_writer.cpp
     monitor/telemetry_monitor.h
@@ -40,6 +42,12 @@ add_library(wineverity-core STATIC
     engine/mock_http_server.h
     engine/mock_http_server.cpp
     engine/step_result.h
+    engine/failure_attributor.h
+    engine/failure_attributor.cpp
+    engine/run_health_monitor.h
+    engine/run_health_monitor.cpp
+    engine/state_keeper.h
+    engine/state_keeper.cpp
     engine/run_session.h
     engine/run_session.cpp
     engine/run_recorder.h

@@ -200,6 +200,34 @@ QString ReportWriter::renderMarkdown(const RunResult &run) {
     md += QStringLiteral("# WineVerity 自动化测试报告 · %1 %2\n\n").arg(titleApp, run.appVersion);
 
     md += QStringLiteral("## 1. 测试总览\n");
+    if (run.isLegacyReport) {
+        md += QStringLiteral("> **[历史报告兼容提示]** 本报告原始格式为 Schema `%1`（未区分动作派发与业务验证），已按 Schema `0.3` 只读口径重算实际执行率与阻塞根因。\n\n")
+                  .arg(run.legacySchemaVersion.isEmpty() ? QStringLiteral("0.2") : run.legacySchemaVersion);
+    }
+    md += QStringLiteral("- **实际执行率**：**%1** · **有效验证率**：**%2** · 计划 %3 / 适用 %4 / 选中 %5（用户筛除 %6）\n")
+              .arg(run.summary.actualExecutionRateText.isEmpty() ? QStringLiteral("N/A") : run.summary.actualExecutionRateText,
+                   run.summary.effectiveVerificationRateText.isEmpty() ? QStringLiteral("N/A") : run.summary.effectiveVerificationRateText)
+              .arg(run.summary.plannedCount)
+              .arg(run.summary.applicableCount)
+              .arg(run.summary.selectedCount)
+              .arg(run.summary.userExcludedCount);
+    if (!run.summary.topBlockReasons.isEmpty()) {
+        QStringList topParts;
+        for (const auto &br : run.summary.topBlockReasons) {
+            QString item = QStringLiteral("`%1` × %2").arg(br.reasonCode).arg(br.count);
+            if (br.attribution != FailureAttribution::None) {
+                item += QStringLiteral(" [%1]").arg(toString(br.attribution));
+            }
+            if (!br.rootCauseCase.isEmpty()) {
+                item += QStringLiteral(" (根因=%1)").arg(br.rootCauseCase);
+            }
+            topParts.append(item);
+        }
+        md += QStringLiteral("- **阻塞根因 Top3**：%1\n").arg(topParts.join(QStringLiteral(" · ")));
+    }
+    if (run.runAnomaly) {
+        md += QStringLiteral("- **运行异常熔断 (`RUN_ANOMALY`)**：`%1`\n").arg(run.runAnomalyReason);
+    }
     md += QStringLiteral("- **任务**：`%1` · **入口**：`%2` · **时间**：%3 至 %4 · **耗时**：%5 ms\n")
               .arg(run.runId,
                    run.entryId.isEmpty() ? QStringLiteral("<未确定>") : run.entryId,
@@ -222,12 +250,27 @@ QString ReportWriter::renderMarkdown(const RunResult &run) {
                    toString(run.intensity),
                    run.aiEnabled ? QStringLiteral("启用 (%1)").arg(run.aiModel) : QStringLiteral("关闭"),
                    run.loginStrategy);
-    md += QStringLiteral("- **固定计划**：适用 %1 项 · **执行通过率**：%2 · **计划覆盖率**：%3\n")
+    md += QStringLiteral("- **固定计划（次级参考）**：适用 %1 项 · **执行通过率**：%2 · **计划覆盖率**：%3\n")
               .arg(run.summary.fixedTotal.applicable)
               .arg(run.summary.fixedExecPassRateText, run.summary.fixedCoverageRateText);
     md += QStringLiteral("- **动态新增**：适用 %1 项 · **执行通过率**：%2\n\n")
               .arg(run.summary.dynamicTotal.applicable)
               .arg(run.summary.dynamicExecPassRateText);
+
+    // F12: Three-source breakdown table (FIXED / AI_PLANNED / DYNAMIC)
+    md += QStringLiteral("| 用例来源 | 计划 | 适用 | 选中 | 筛除 | 实执 | 通过 | 失败 | 未验证 | 受阻 | 不支持 | 环境受阻 | 跳过 |\n");
+    md += QStringLiteral("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+    auto appendSrcRow = [&](const QString &label, const BucketCounts &b) {
+        md += QStringLiteral("| %1 | %2 | %3 | %4 | %5 | %6 | %7 | %8 | %9 | %10 | %11 | %12 | %13 |\n")
+                  .arg(label)
+                  .arg(b.planned).arg(b.applicable).arg(b.selected).arg(b.userExcluded)
+                  .arg(b.executed).arg(b.pass).arg(b.fail).arg(b.dispatchedUnverified)
+                  .arg(b.blocked).arg(b.notSupported).arg(b.envBlocked).arg(b.skip);
+    };
+    appendSrcRow(QStringLiteral("固定模板 (`FIXED`)"), run.summary.fixedSourceTotal);
+    appendSrcRow(QStringLiteral("AI 规划 (`AI_PLANNED`)"), run.summary.aiPlannedTotal);
+    appendSrcRow(QStringLiteral("动态扩展 (`DYNAMIC`)"), run.summary.dynamicTotal);
+    md += QLatin1Char('\n');
 
     md += QStringLiteral("## 2. 环境与软件指纹\n");
     md += QStringLiteral("| 维度 | 实际值 |\n| --- | --- |\n");

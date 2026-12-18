@@ -88,21 +88,26 @@ QString I18n::severityName(Severity s) const {
 
 QString I18n::statusName(CaseStatus s) const {
     switch (s) {
-    case CaseStatus::Pass:          return bi("通过 (PASS)", "PASS");
-    case CaseStatus::Fail:          return bi("失败 (FAIL)", "FAIL");
-    case CaseStatus::Blocked:       return bi("受阻 (BLOCKED)", "BLOCKED");
-    case CaseStatus::Skip:          return bi("跳过 (SKIP)", "SKIP");
-    case CaseStatus::NotApplicable: return bi("不适用 (N/A)", "N/A");
+    case CaseStatus::Pass:                 return bi("通过 (PASS)", "PASS");
+    case CaseStatus::Fail:                 return bi("失败 (FAIL)", "FAIL");
+    case CaseStatus::DispatchedUnverified: return bi("已派发未验证 (DISPATCHED_UNVERIFIED)", "DISPATCHED_UNVERIFIED");
+    case CaseStatus::Blocked:              return bi("受阻 (BLOCKED)", "BLOCKED");
+    case CaseStatus::NotSupported:         return bi("不支持 (NOT_SUPPORTED)", "NOT_SUPPORTED");
+    case CaseStatus::EnvBlocked:           return bi("环境受阻 (ENV_BLOCKED)", "ENV_BLOCKED");
+    case CaseStatus::Skip:                 return bi("跳过 (SKIP)", "SKIP");
+    case CaseStatus::NotApplicable:        return bi("不适用 (N/A)", "N/A");
     }
     return toString(s);
 }
 
 QString I18n::verdictName(Verdict v) const {
     switch (v) {
-    case Verdict::Pass:            return bi("通过 (PASS)", "PASS");
-    case Verdict::ConditionalPass: return bi("有条件通过 (CONDITIONAL_PASS)", "CONDITIONAL_PASS");
-    case Verdict::Incomplete:      return bi("未完成 (INCOMPLETE)", "INCOMPLETE");
-    case Verdict::Fail:            return bi("失败 (FAIL)", "FAIL");
+    case Verdict::Pass:                  return bi("通过 (PASS)", "PASS");
+    case Verdict::ConditionalPass:       return bi("有条件通过 (CONDITIONAL_PASS)", "CONDITIONAL_PASS");
+    case Verdict::Incomplete:            return bi("未完成 (INCOMPLETE)", "INCOMPLETE");
+    case Verdict::IncompleteLowCoverage: return bi("低覆盖未完成 (INCOMPLETE_LOW_COVERAGE)", "INCOMPLETE_LOW_COVERAGE");
+    case Verdict::EnvBlocked:            return bi("环境受阻 (ENV_BLOCKED)", "ENV_BLOCKED");
+    case Verdict::Fail:                  return bi("失败 (FAIL)", "FAIL");
     }
     return toString(v);
 }

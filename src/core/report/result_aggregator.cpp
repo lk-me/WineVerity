@@ -3,6 +3,8 @@
 #include <QHash>
 #include <QSet>
 
+#include <algorithm>
+
 namespace wv {
 
 namespace {
@@ -17,27 +19,55 @@ bool isDynamicSource(CaseSource s) {
     return s == CaseSource::AiRuntimeExpanded;
 }
 
-void tallyBucket(BucketCounts *b, CaseStatus st) {
+bool isUserExcludedSkip(const CaseResult &cr) {
+    if (cr.status != CaseStatus::Skip) return false;
+    return cr.userExcluded
+        || cr.reasonCode == QLatin1String("USER_FILTERED")
+        || cr.reasonCode == QLatin1String("USER_EXCLUDED");
+}
+
+void tallyBucket(BucketCounts *b, const CaseResult &cr) {
     if (!b) return;
-    switch (st) {
+    b->planned += 1;
+    if (cr.status == CaseStatus::NotApplicable) {
+        b->na += 1;
+        return;
+    }
+    b->applicable += 1;
+    if (isUserExcludedSkip(cr)) {
+        b->userExcluded += 1;
+        b->skip += 1;
+        return;
+    }
+    b->selected += 1;
+    switch (cr.status) {
     case CaseStatus::Pass:
         b->pass += 1;
-        b->applicable += 1;
+        b->executed += 1;
+        if (cr.verificationStatus != VerificationStatus::Unverified) {
+            b->verifiedPass += 1;
+        }
         break;
     case CaseStatus::Fail:
         b->fail += 1;
-        b->applicable += 1;
+        b->executed += 1;
+        break;
+    case CaseStatus::DispatchedUnverified:
+        b->dispatchedUnverified += 1;
         break;
     case CaseStatus::Blocked:
         b->blocked += 1;
-        b->applicable += 1;
+        break;
+    case CaseStatus::NotSupported:
+        b->notSupported += 1;
+        break;
+    case CaseStatus::EnvBlocked:
+        b->envBlocked += 1;
         break;
     case CaseStatus::Skip:
         b->skip += 1;
-        b->applicable += 1;
         break;
     case CaseStatus::NotApplicable:
-        b->na += 1;
         break;
     }
 }
@@ -83,8 +113,6 @@ QList<CaseResult> buildAlignedCaseResults(const RunResult &run) {
 
     QList<CaseResult> aligned;
     if (run.plan.cases.isEmpty()) {
-        // When plan compilation failed before freezing (plan empty and cases empty), return empty (no fake coverage).
-        // When legacy/direct RunResult fixtures populate run.cases without run.plan.cases, preserve deduplicated cases.
         aligned.reserve(observedOrder.size());
         for (const QString &cid : observedOrder) {
             aligned.append(observedById.value(cid));
@@ -168,7 +196,7 @@ QList<CaseResult> buildAlignedCaseResults(const RunResult &run) {
 } // namespace
 
 QJsonObject CaseResult::toJson() const {
-    return QJsonObject{
+    QJsonObject obj{
         {"case_id", caseId},
         {"name", name},
         {"category_id", toString(category)},
@@ -176,6 +204,10 @@ QJsonObject CaseResult::toJson() const {
         {"required", required},
         {"source", toString(source)},
         {"status", toString(status)},
+        {"dispatch_status", toString(dispatchStatus)},
+        {"verification_status", toString(verificationStatus)},
+        {"attribution", toString(attribution)},
+        {"user_excluded", userExcluded},
         {"reason_code", reasonCode},
         {"detail", detail},
         {"duration_ms", durationMs},
@@ -183,12 +215,20 @@ QJsonObject CaseResult::toJson() const {
         {"assertions_failed", assertionsFailed},
         {"evidence_paths", toJsonArr(evidencePaths)},
     };
+    if (!rootCauseCase.isEmpty()) obj.insert(QStringLiteral("root_cause_case"), rootCauseCase);
+    if (!rootCauseStep.isEmpty()) obj.insert(QStringLiteral("root_cause_step"), rootCauseStep);
+    if (!locatorUsed.isEmpty()) {
+        obj.insert(QStringLiteral("locator_used"), locatorUsed);
+        obj.insert(QStringLiteral("locator_confidence"), locatorConfidence);
+    }
+    return obj;
 }
 
 QJsonObject DefectRecord::toJson() const {
-    return QJsonObject{
+    QJsonObject obj{
         {"defect_id", defectId},
         {"defect_severity", toString(defectSeverity)},
+        {"attribution", toString(attribution)},
         {"case_ids", toJsonArr(caseIds)},
         {"step_id", stepId},
         {"impact", impact},
@@ -197,20 +237,49 @@ QJsonObject DefectRecord::toJson() const {
         {"observed", observed},
         {"evidence_paths", toJsonArr(evidencePaths)},
     };
+    if (!reasonCode.isEmpty()) obj.insert(QStringLiteral("reason_code"), reasonCode);
+    return obj;
+}
+
+QJsonObject BlockReasonRank::toJson() const {
+    return QJsonObject{
+        {"reason_code", reasonCode},
+        {"attribution", toString(attribution)},
+        {"root_cause_case", rootCauseCase},
+        {"count", count},
+    };
 }
 
 QString BucketCounts::execPassRateText() const {
     return formatRatio(pass, pass + fail);
 }
 
+QString BucketCounts::actualExecutionRateText() const {
+    return formatRatio(executed, selected);
+}
+
+QString BucketCounts::effectiveVerificationRateText() const {
+    return formatRatio(verifiedPass, selected);
+}
+
 QJsonObject BucketCounts::toJson() const {
     return QJsonObject{
+        {"planned", planned},
         {"applicable", applicable},
+        {"selected", selected},
+        {"user_excluded", userExcluded},
+        {"executed", executed},
         {"pass", pass},
+        {"verified_pass", verifiedPass},
         {"fail", fail},
+        {"dispatched_unverified", dispatchedUnverified},
         {"blocked", blocked},
+        {"not_supported", notSupported},
+        {"env_blocked", envBlocked},
         {"skip", skip},
         {"na", na},
+        {"actual_execution_rate", actualExecutionRateText()},
+        {"effective_verification_rate", effectiveVerificationRateText()},
         {"exec_pass_rate", execPassRateText()},
     };
 }
@@ -234,11 +303,41 @@ QJsonObject AggregatedSummary::toJson() const {
     for (auto it = defectsBySeverity.constBegin(); it != defectsBySeverity.constEnd(); ++it) {
         defSev.insert(toString(it.key()), it.value());
     }
+    QJsonObject defAttr;
+    for (FailureAttribution fa : {FailureAttribution::App, FailureAttribution::Env,
+                                  FailureAttribution::Framework, FailureAttribution::TestDesign}) {
+        defAttr.insert(toString(fa), defectsByAttribution.value(fa, 0));
+    }
+    QJsonArray topBlocksArr;
+    for (const auto &br : topBlockReasons) {
+        topBlocksArr.append(br.toJson());
+    }
+
+    QJsonObject bySource{
+        {"FIXED", fixedSourceTotal.toJson()},
+        {"AI_PLANNED", aiPlannedTotal.toJson()},
+        {"DYNAMIC", dynamicTotal.toJson()},
+    };
 
     return QJsonObject{
         {"verdict", toString(verdict)},
         {"verdict_reason", verdictReason},
+        {"low_coverage_verdict_threshold", lowCoverageVerdictThreshold},
+        {"planned_count", plannedCount},
+        {"applicable_count", applicableCount},
+        {"selected_count", selectedCount},
+        {"user_excluded_count", userExcludedCount},
+        {"actual_execution_count", actualExecutionCount},
+        {"actual_execution_rate", hasActualExecutionRate ? QJsonValue(actualExecutionRate) : QJsonValue(QJsonValue::Null)},
+        {"actual_execution_rate_text", actualExecutionRateText},
+        {"effective_verification_count", effectiveVerificationCount},
+        {"effective_verification_rate", hasEffectiveVerificationRate ? QJsonValue(effectiveVerificationRate) : QJsonValue(QJsonValue::Null)},
+        {"effective_verification_rate_text", effectiveVerificationRateText},
+        {"top_block_reasons", topBlocksArr},
+        {"by_source", bySource},
+        {"overall_total", overallTotal.toJson()},
         {"fixed_total", fixedTotal.toJson()},
+        {"ai_planned_total", aiPlannedTotal.toJson()},
         {"dynamic_total", dynamicTotal.toJson()},
         {"fixed_by_category", catMapToJson(fixedByCategory)},
         {"fixed_by_severity", sevMapToJson(fixedBySeverity)},
@@ -249,6 +348,7 @@ QJsonObject AggregatedSummary::toJson() const {
         {"dynamic_exec_pass_rate", dynamicExecPassRateText},
         {"total_unique_defects", totalUniqueDefects},
         {"defects_by_severity", defSev},
+        {"defects_by_attribution", defAttr},
         {"required_incomplete_count", requiredIncompleteCount},
         {"optional_incomplete_count", optionalIncompleteCount},
     };
@@ -302,6 +402,10 @@ QJsonObject RunResult::toJson() const {
         {"cleanup_status", toString(cleanupStatus)},
         {"cleanup_detail", cleanupDetail},
         {"verdict", toString(summary.verdict)},
+        {"run_anomaly", runAnomaly},
+        {"run_anomaly_reason", runAnomalyReason},
+        {"fatal_env_blocked", fatalEnvBlocked},
+        {"fatal_env_reason", fatalEnvReason},
         {"host_env", hostEnv.toJson()},
         {"manifest", manifest.toJson()},
         {"plan", plan.toJson()},
@@ -312,6 +416,16 @@ QJsonObject RunResult::toJson() const {
         {"evidence_index", evidenceIndex},
         {"summary", summary.toJson()},
     };
+    if (isLegacyReport) {
+        obj.insert(QStringLiteral("is_legacy_report"), true);
+        obj.insert(QStringLiteral("legacy_schema_version"), legacySchemaVersion);
+    }
+    if (!capabilityReport.isEmpty()) {
+        obj.insert(QStringLiteral("capability_report"), capabilityReport);
+    }
+    if (!planPhases.isEmpty()) {
+        obj.insert(QStringLiteral("plan_phases"), planPhases);
+    }
     if (!aiDocAuthoring.isEmpty()) {
         obj.insert(QStringLiteral("ai_doc_authoring"), aiDocAuthoring);
     }
@@ -375,8 +489,42 @@ void ResultAggregator::reconcileWithFrozenPlan(RunResult *run) {
     run->cases = buildAlignedCaseResults(*run);
 }
 
+bool ResultAggregator::applyFastPassNoEvidenceGuard(CaseResult *cr, bool requireEvidenceForFastRuntime) {
+    if (!cr || cr->status != CaseStatus::Pass) {
+        return false;
+    }
+    // 1. Explicitly unverified assertion can NEVER be PASS in Schema 0.3
+    if (cr->verificationStatus == VerificationStatus::Unverified) {
+        cr->status = CaseStatus::DispatchedUnverified;
+        if (cr->durationMs < 50 && cr->evidencePaths.isEmpty()) {
+            cr->reasonCode = QStringLiteral("FAST_PASS_NO_EVIDENCE_GUARD");
+            cr->attribution = FailureAttribution::Framework;
+        } else {
+            if (cr->reasonCode.isEmpty()) cr->reasonCode = QStringLiteral("NO_BUSINESS_ASSERTION");
+            if (cr->attribution == FailureAttribution::None) cr->attribution = FailureAttribution::TestDesign;
+        }
+        return true;
+    }
+    // 2. Runtime dispatched action finishing in <50ms with ZERO evidence and without VERIFIED business assertion
+    if (requireEvidenceForFastRuntime
+        && cr->dispatchStatus == DispatchStatus::Dispatched
+        && cr->durationMs < 50
+        && cr->evidencePaths.isEmpty()
+        && cr->verificationStatus != VerificationStatus::Verified) {
+        cr->status = CaseStatus::DispatchedUnverified;
+        cr->verificationStatus = VerificationStatus::Unverified;
+        cr->reasonCode = QStringLiteral("FAST_PASS_NO_EVIDENCE_GUARD");
+        cr->attribution = FailureAttribution::Framework;
+        return true;
+    }
+    return false;
+}
+
 AggregatedSummary ResultAggregator::aggregate(const RunResult &run) {
     AggregatedSummary out;
+    out.lowCoverageVerdictThreshold = (run.lowCoverageVerdictThreshold > 0.0 && run.lowCoverageVerdictThreshold <= 1.0)
+        ? run.lowCoverageVerdictThreshold
+        : 0.50;
 
     static const QList<CategoryId> kAllCats = {
         CategoryId::Lifecycle, CategoryId::Interaction, CategoryId::Network,
@@ -395,36 +543,106 @@ AggregatedSummary ResultAggregator::aggregate(const RunResult &run) {
         out.defectsBySeverity.insert(s, 0);
     }
 
+    QHash<QString, BlockReasonRank> blockRankMap;
     const QList<CaseResult> alignedCases = buildAlignedCaseResults(run);
-    for (const auto &cr : alignedCases) {
+    for (CaseResult cr : alignedCases) {
+        // Apply 50ms no-evidence & unverified anti-fake-PASS guard unconditionally
+        (void)applyFastPassNoEvidenceGuard(&cr, true);
+
+        tallyBucket(&out.overallTotal, cr);
+
         if (isDynamicSource(cr.source)) {
-            tallyBucket(&out.dynamicTotal, cr.status);
-            tallyBucket(&out.dynamicByCategory[cr.category], cr.status);
-            tallyBucket(&out.dynamicBySeverity[cr.severity], cr.status);
+            tallyBucket(&out.dynamicTotal, cr);
+            tallyBucket(&out.dynamicByCategory[cr.category], cr);
+            tallyBucket(&out.dynamicBySeverity[cr.severity], cr);
         } else {
-            tallyBucket(&out.fixedTotal, cr.status);
-            tallyBucket(&out.fixedByCategory[cr.category], cr.status);
-            tallyBucket(&out.fixedBySeverity[cr.severity], cr.status);
+            tallyBucket(&out.fixedTotal, cr);
+            tallyBucket(&out.fixedByCategory[cr.category], cr);
+            tallyBucket(&out.fixedBySeverity[cr.severity], cr);
+            if (cr.source == CaseSource::AiPlanned) {
+                tallyBucket(&out.aiPlannedTotal, cr);
+            } else {
+                tallyBucket(&out.fixedSourceTotal, cr);
+            }
         }
 
-        if (cr.status == CaseStatus::Blocked || cr.status == CaseStatus::Skip) {
+        const bool userExcl = isUserExcludedSkip(cr);
+        const bool isIncompleteNonPass =
+            (cr.status == CaseStatus::Blocked
+             || cr.status == CaseStatus::DispatchedUnverified
+             || cr.status == CaseStatus::NotSupported
+             || cr.status == CaseStatus::EnvBlocked
+             || (cr.status == CaseStatus::Skip && !userExcl));
+        if (isIncompleteNonPass) {
             if (cr.required) out.requiredIncompleteCount += 1;
             else out.optionalIncompleteCount += 1;
+
+            // Aggregate block / non-pass root causes (excluding user-filtered skips)
+            const QString rc = cr.reasonCode.trimmed().isEmpty()
+                ? toString(cr.status)
+                : cr.reasonCode.trimmed();
+            const QString rankKey = QStringLiteral("%1|%2|%3")
+                                        .arg(rc, toString(cr.attribution), cr.rootCauseCase);
+            auto it = blockRankMap.find(rankKey);
+            if (it == blockRankMap.end()) {
+                BlockReasonRank br;
+                br.reasonCode = rc;
+                br.attribution = cr.attribution;
+                br.rootCauseCase = cr.rootCauseCase;
+                br.count = 1;
+                blockRankMap.insert(rankKey, br);
+            } else {
+                it.value().count += 1;
+            }
         }
         if (cr.status == CaseStatus::Pass || cr.status == CaseStatus::Fail) {
             out.totalExecutedCases += 1;
         }
     }
 
-    // Unique defect counting by defect_id
+    // Sort top 3 block reasons deterministically (count desc, reason_code asc)
+    QList<BlockReasonRank> allRanks = blockRankMap.values();
+    std::sort(allRanks.begin(), allRanks.end(), [](const BlockReasonRank &a, const BlockReasonRank &b) {
+        if (a.count != b.count) return a.count > b.count;
+        return a.reasonCode < b.reasonCode;
+    });
+    for (int i = 0; i < allRanks.size() && i < 3; ++i) {
+        out.topBlockReasons.append(allRanks[i]);
+    }
+
+    // Unique defect counting by defect_id — ONLY APP-attributed defects count as application defects!
     QSet<QString> seenDefects;
     for (const auto &d : run.defects) {
         if (d.defectId.isEmpty() || seenDefects.contains(d.defectId)) continue;
         seenDefects.insert(d.defectId);
-        out.totalUniqueDefects += 1;
-        out.defectsBySeverity[d.defectSeverity] += 1;
+        const FailureAttribution effAttr = (d.attribution == FailureAttribution::None)
+            ? FailureAttribution::App
+            : d.attribution;
+        out.defectsByAttribution[effAttr] += 1;
+        if (effAttr == FailureAttribution::App) {
+            out.totalUniqueDefects += 1;
+            out.defectsBySeverity[d.defectSeverity] += 1;
+        }
     }
 
+    // Three-tier denominator metrics (Review-7 #1 & #2): planned -> applicable -> selected
+    out.plannedCount = out.overallTotal.planned;
+    out.applicableCount = out.overallTotal.applicable;
+    out.userExcludedCount = out.overallTotal.userExcluded;
+    out.selectedCount = out.overallTotal.selected;
+    out.actualExecutionCount = out.overallTotal.executed; // PASS + FAIL
+    out.effectiveVerificationCount = out.overallTotal.verifiedPass;
+
+    if (out.selectedCount > 0) {
+        out.hasActualExecutionRate = true;
+        out.actualExecutionRate = static_cast<double>(out.actualExecutionCount) / static_cast<double>(out.selectedCount);
+        out.hasEffectiveVerificationRate = true;
+        out.effectiveVerificationRate = static_cast<double>(out.effectiveVerificationCount) / static_cast<double>(out.selectedCount);
+    }
+    out.actualExecutionRateText = formatRatio(out.actualExecutionCount, out.selectedCount);
+    out.effectiveVerificationRateText = formatRatio(out.effectiveVerificationCount, out.selectedCount);
+
+    // Secondary legacy rates preserved for backward compatibility
     const int fixedExecDen = out.fixedTotal.pass + out.fixedTotal.fail;
     if (fixedExecDen > 0) {
         out.hasFixedExecPassRate = true;
@@ -445,17 +663,54 @@ AggregatedSummary ResultAggregator::aggregate(const RunResult &run) {
     }
     out.dynamicExecPassRateText = formatRatio(out.dynamicTotal.pass, dynExecDen);
 
-    // Verdict priority strictly per v0.2 Section 7.2: FAIL > INCOMPLETE > CONDITIONAL_PASS > PASS
-    const int totalFail = out.fixedTotal.fail + out.dynamicTotal.fail;
+    // Verdict priority (Review-7 Schema 0.3 Section 11.2):
+    // FAIL > ENV_BLOCKED > INCOMPLETE_LOW_COVERAGE > INCOMPLETE > CONDITIONAL_PASS > PASS (all selected PASS)
+    const int totalFail = out.overallTotal.fail;
+    const bool isFatalEnv = run.fatalEnvBlocked
+        || (out.overallTotal.envBlocked > 0 && out.actualExecutionCount == 0);
+    const bool isLowCoverageCompleted =
+        (run.runStatus == RunStatus::Completed)
+        && (run.runAnomaly
+            || (out.selectedCount > 0
+                && out.actualExecutionCount > 0
+                && out.actualExecutionRate < out.lowCoverageVerdictThreshold)
+            || (out.selectedCount > 0
+                && out.actualExecutionCount == 0
+                && (out.overallTotal.dispatchedUnverified > 0 || out.overallTotal.notSupported > 0)));
+
     if (totalFail > 0 || run.appCrashed) {
         out.verdict = Verdict::Fail;
         out.verdictReason = QStringLiteral("Detected %1 failed case(s)%2")
             .arg(totalFail)
             .arg(run.appCrashed ? QStringLiteral(" and confirmed application crash") : QString());
+    } else if (isFatalEnv) {
+        out.verdict = Verdict::EnvBlocked;
+        out.verdictReason = run.fatalEnvReason.isEmpty()
+            ? QStringLiteral("Fatal environment/framework block (%1 env-blocked case(s))").arg(out.overallTotal.envBlocked)
+            : QStringLiteral("Fatal environment block: %1").arg(run.fatalEnvReason);
+    } else if (isLowCoverageCompleted) {
+        out.verdict = Verdict::IncompleteLowCoverage;
+        QStringList reasons;
+        if (run.runAnomaly) {
+            reasons.append(QStringLiteral("run_anomaly=%1").arg(
+                run.runAnomalyReason.isEmpty() ? QStringLiteral("CIRCUIT_OPEN") : run.runAnomalyReason));
+        }
+        reasons.append(QStringLiteral("actual_execution=%1 (<%2%)")
+                           .arg(out.actualExecutionRateText)
+                           .arg(out.lowCoverageVerdictThreshold * 100.0, 0, 'f', 0));
+        if (!out.topBlockReasons.isEmpty()) {
+            QStringList topStrs;
+            for (const auto &br : out.topBlockReasons) {
+                topStrs.append(QStringLiteral("%1(%2)").arg(br.reasonCode).arg(br.count));
+            }
+            reasons.append(QStringLiteral("top_blockers=[%1]").arg(topStrs.join(QStringLiteral(", "))));
+        }
+        out.verdictReason = reasons.join(QStringLiteral("; "));
     } else if (run.runStatus != RunStatus::Completed
                || run.cleanupStatus == CleanupStatus::Failed
                || out.requiredIncompleteCount > 0
                || run.missingRequiredEvidence
+               || out.selectedCount == 0
                || out.totalExecutedCases == 0) {
         out.verdict = Verdict::Incomplete;
         QStringList reasons;
@@ -465,16 +720,26 @@ AggregatedSummary ResultAggregator::aggregate(const RunResult &run) {
         if (run.missingRequiredEvidence) reasons.append(QStringLiteral("missing_required_evidence"));
         if (out.totalExecutedCases == 0) reasons.append(QStringLiteral("no_executed_assertions"));
         out.verdictReason = reasons.join(QStringLiteral("; "));
-    } else if (out.optionalIncompleteCount > 0 || run.explorationStoppedEarly || !run.warnings.isEmpty()) {
+    } else if (out.optionalIncompleteCount > 0
+               || out.overallTotal.dispatchedUnverified > 0
+               || out.overallTotal.notSupported > 0
+               || out.overallTotal.envBlocked > 0
+               || run.explorationStoppedEarly
+               || !run.warnings.isEmpty()) {
         out.verdict = Verdict::ConditionalPass;
         QStringList reasons;
         if (out.optionalIncompleteCount > 0) reasons.append(QStringLiteral("optional_unexecuted=%1").arg(out.optionalIncompleteCount));
+        if (out.overallTotal.dispatchedUnverified > 0) reasons.append(QStringLiteral("dispatched_unverified=%1").arg(out.overallTotal.dispatchedUnverified));
+        if (out.overallTotal.notSupported > 0) reasons.append(QStringLiteral("not_supported=%1").arg(out.overallTotal.notSupported));
+        if (out.overallTotal.envBlocked > 0) reasons.append(QStringLiteral("env_blocked=%1").arg(out.overallTotal.envBlocked));
         if (run.explorationStoppedEarly) reasons.append(QStringLiteral("exploration_stopped_early"));
         if (!run.warnings.isEmpty()) reasons.append(QStringLiteral("warnings=%1").arg(run.warnings.size()));
         out.verdictReason = reasons.join(QStringLiteral("; "));
     } else {
         out.verdict = Verdict::Pass;
-        out.verdictReason = QStringLiteral("All applicable cases passed with complete evidence and clean teardown");
+        out.verdictReason = out.userExcludedCount > 0
+            ? QStringLiteral("All %1 selected case(s) passed (%2 user-excluded)").arg(out.selectedCount).arg(out.userExcludedCount)
+            : QStringLiteral("All selected applicable cases passed with complete evidence and clean teardown");
     }
 
     return out;

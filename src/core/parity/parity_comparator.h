@@ -53,6 +53,9 @@ struct ComparisonReport {
     QStringList unselectedCaseIds;
     QStringList missingSelectedCaseIds;
     QStringList commonFailCaseIds; // R2: Explicit list of MATCH_FAIL cases (separate from newly diverged regressions)
+    QStringList approvedScopeCaseIds;      // Review-7 #7: Approved scope when Run A is a partial-scope baseline
+    QStringList outOfApprovedScopeCaseIds; // Review-7 #7: Target cases outside approved_scope_case_ids
+    QString schemaCompatibilityNotice;     // Non-empty when comparing legacy 0.2 vs 0.3 runs
     bool regressionGatePassed = false;
     QString regressionGateReason;
 

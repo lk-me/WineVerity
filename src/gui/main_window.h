@@ -61,6 +61,7 @@ public:
     CaseTreeModel *caseTreeModel() const { return m_treeModel; }
     CaseFilterProxyModel *filterProxy() const { return m_filterProxy; }
     QTreeView *caseTreeView() const { return m_treeView; }
+    QComboBox *statusFilterCombo() const { return m_comboFilterStatus; }
     ParityCompareWidget *parityWidget() const { return m_parityWidget; }
     RegressionSpecWidget *regressionSpecWidget() const { return m_regSpecWidget; }
     AiCaseStudioWidget *aiCaseStudioWidget() const { return m_aiStudioWidget; }

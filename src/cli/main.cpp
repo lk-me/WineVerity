@@ -52,7 +52,7 @@ void printUsage() {
         "  wineverity-cli spec-sync <requirements.json> [--doc <updated.md>] [--version <new_version>] [--out <updated.json>] [--json]\n"
         "  wineverity-cli spec-check <input> [--requirements <path>] [--profile <id>] [--profiles-dir <dir>] [--json]\n"
         "  wineverity-cli archive-regression <report_dir> --repo <regression_root> [--change <desc>] [--json]\n"
-        "  wineverity-cli approve-baseline <archived_run_dir> --repo <regression_root> [--note <text>] [--json]\n"
+        "  wineverity-cli approve-baseline <archived_run_dir> --repo <regression_root> [--note <text>] [--accept-partial-scope] [--json]\n"
         "  wineverity-cli replay-stress <stress_recipe.json> <input> [--profiles-dir <dir>] [--report-dir <dir>] [--display <xvfb|xephyr>] [--ready-timeout-ms <N>] [--exit-timeout-ms <N>] [--allow-target-override] [--allow-candidate-recipe] [--expected-recipe-sha256 <hex>] [--trace-wine-api] [--trace-modules <csv>] [--change <desc>] [--json]\n"
         "  wineverity-cli select-regression --repo <regression_root> [--changed-files f1,f2,...] [--wine-repo <dir> --git-diff <rev>] [--json]\n"
         "  wineverity-cli compare <report_dir_a> <report_dir_b> [--out <dir>] [--cases <csv>] [--allow-legacy-unmarked] [--json]\n"
@@ -624,10 +624,12 @@ int main(int argc, char **argv) {
         const QString archivedDir = args[2];
         QString repoRoot, note;
         bool jsonMode = false;
+        wv::BaselineApprovalOptions approvalOpts;
         for (int i = 3; i < args.size(); ++i) {
             const QString &a = args[i];
             if (a == QLatin1String("--repo") && i + 1 < args.size()) repoRoot = args[++i];
             else if (a == QLatin1String("--note") && i + 1 < args.size()) note = args[++i];
+            else if (a == QLatin1String("--accept-partial-scope")) approvalOpts.acceptPartialScope = true;
             else if (a == QLatin1String("--json")) jsonMode = true;
             else {
                 std::fprintf(stderr, "ERROR: unknown approve-baseline option '%s'\n", qPrintable(a));
@@ -639,12 +641,17 @@ int main(int argc, char **argv) {
             return 2;
         }
         QString err;
-        if (!wv::RegressionPack::approveBaseline(repoRoot, archivedDir, note, &err)) {
+        if (!wv::RegressionPack::approveBaseline(repoRoot, archivedDir, note, &err, approvalOpts)) {
             printJson(QJsonObject{{"ok", false}, {"error", err}});
             return 1;
         }
         if (jsonMode || true) {
-            printJson(QJsonObject{{"ok", true}, {"archived_run_dir", archivedDir}, {"baseline_status", QStringLiteral("approved")}});
+            printJson(QJsonObject{
+                {"ok", true},
+                {"archived_run_dir", archivedDir},
+                {"baseline_status", QStringLiteral("approved")},
+                {"accept_partial_scope", approvalOpts.acceptPartialScope},
+            });
         }
         return 0;
     }

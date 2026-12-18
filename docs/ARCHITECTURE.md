@@ -1041,6 +1041,9 @@ stateDiagram-v2
     "tesseract_available": true,
     "tesseract_chi_sim_available": true,
     "vision_model_available": false,
+    "vision_probe_status": "PROBED_UNSUPPORTED",
+    "vision_probe_model": "deepseek-v4-pro",
+    "vision_probe_latency_ms": 612,
     "som_available": false,
     "unicode_input_mode": "xtest_keysym_batched",
     "effective_wine_path": "/opt/exeharbor-apps/.../wine/bin/wine",
@@ -1053,6 +1056,8 @@ stateDiagram-v2
     "static_case_count": 11,
     "dynamic_plan_sha256": "...",
     "dynamic_added_count": 48,
+    "ai_parsed_case_count": 24,
+    "doc_derived_case_count": 144,
     "not_supported_filtered_count": 120
   },
   "summary": {
@@ -1113,18 +1118,21 @@ stateDiagram-v2
      - **控件树能力**：运行 `wv-win32-probe`，统计 `control_tree_controls_count` 与顶部 `ribbon_controls_count`（排除通用容器 `role=="control"`），对比可配阈值（默认 `min_controls = 8`、`min_ribbon_controls = 4`）得出 `control_tree_usable`。
      - **键盘路径能力**：检查模板是否配置 `keytips_map` / 标准菜单加速键 → `keytips_available`。
      - **离线 OCR 能力（可选依赖）**：`tesseract-ocr` 与 `tesseract-ocr-chi-sim` 在 `.deb` 中保留为 **`Recommends`**（不放 `Depends`，确保 Debian 10 打包门禁与最小安装不受阻塞）；运行期检查二者可用性并分别写入 `tesseract_available`、`tesseract_chi_sim_available` 与 `offline_ocr_available`，缺失时如实上报不报错。
-     - **视觉模型与 SoM 能力**：核对 `AiConfig` 中模型是否具备多模态视觉能力（如 `deepseek-chat`、`isLikelyTextOnlyModel()` 明确置 `vision_model_available = false`）→ `som_available`。
-     - **Unicode 输入能力**：记录实际生效输入模式 `unicode_input_mode`（`xtest_keysym` / `xclip_paste_verified` / `ascii_only`）。
+     - **视觉模型与 SoM 能力（主动探测，不再靠模型名猜测）**：
+       - 更新 `ai_gateway.cpp` 的 DeepSeek 官方预设：默认模型为 `deepseek-flash`（V4.1-Flash，原生支持视觉），可选 `deepseek-v4-pro`（纯文本），`base_url` 按 DeepSeek 官方 OpenAI 兼容文档配置为 `https://api.deepseek.com/v1`（移除已下线的 `deepseek-chat` / `deepseek-reasoner` 默认预设）。
+       - 在 `CapabilityReport` 阶段主动向已配置 AI 网关发送一张极小测试图（带随机数字验证码的 `64×64` PNG），**仅当模型准确回答出图中数字时才置 `vision_model_available = true`（`PROBED_SUPPORTED`）**，并记录探测结果 `vision_probe_status`、所用模型名 `vision_probe_model` 与实测耗时 `vision_probe_latency_ms`；模型名启发式规则仅作为网络探测失败时的降级参考。
+       - 启用视觉模式并向模型上传截图时，报告头部必须显式声明：`截图已经过 PrivacyGuard 脱敏，并上传给 <模型名>`。
+     - **Unicode 输入能力**：记录实际生效输入模式 `unicode_input_mode`（`xtest_keysym_batched` / `xclip_paste_verified` / `ascii_only`）。
      - **环境健康与真实 Wine 指纹**：记录 `xattr_health`（F9）与启动链实测 `effective_wine_path/version`（F11）。
 3. **第二段：动态编排、能力改写与预检过滤（发现阶段之后冻结）**：
-   - **AI 编排硬门禁（F7）**：向 AI 发送的上下文**必须包含真实发现的控件树摘要 / OCR 树或脱敏截图 + `CapabilityReport`**，禁止仅依据产品文档生成点击用例后直接入队。若 `deep_ui_crawl.ok == false` 且可用定位手段不足，禁止将 AI 语义点击用例合入可执行队列。
+   - **AI 编排硬门禁（F7）与来源拆分**：向 AI 发送的上下文**必须包含真实发现的控件树摘要 / OCR 树或脱敏截图 + `CapabilityReport`**，禁止仅依据产品文档生成点击用例后直接入队。同时在报告与 `plan_phases` 中**严格区分 AI 实际解析返回的用例数（`ai_parsed_case_count`）与框架按内置功能清单派生的用例数（`doc_derived_case_count`）**；按内置清单派生的点击用例同样必须进入能力裁决，定位不到者在编排期标为 `NOT_SUPPORTED`。
    - **能力适配决策（`PlanCompiler::resolveDynamicPlan`）**：
-     - 含语义 `click` 的用例按 `CapabilityReport` 逐条裁决：
+     - 含语义 `click` 的用例（无论来源于 AI 实际返回还是内置功能清单派生）均按 `CapabilityReport` 逐条裁决：
        1. `control_tree_usable == true` → 保持 `win32_control_tree` 定位；
-       2. 否则若模板存在对应菜单路径的 **KeyTips 序列映射**（如 Office `插入 > 表格` → `["Alt", "N", "T"]`）→ 显式改写为 `keytips_accelerator` 定位（保留原菜单路径元数据）；
+       2. 否则若模板存在对应菜单路径的 **KeyTips 序列映射**（如 Office `插入 > 表格` → `["Alt", "N", "T"]`，且版本/语言匹配）→ 显式改写为 `keytips_accelerator` 定位（保留原菜单路径元数据）；
        3. 否则若 `offline_ocr_available == true` 且目标标签在当前/已发现 OCR 树中可定位 → 绑定 `offline_ocr` 策略；
        4. 否则若 `vision_model_available && som_available` → 绑定 `vision_som` 策略；
-       5. **以上均不可用**（典型如 `deepseek-chat` + Office 空控件树且无 KeyTips/OCR 命中）→ **编排期直接标记为 `NOT_SUPPORTED / CAPABILITY_MISSING`**，在 `plan_phases.not_supported_filtered_count` 与报告头部汇总原因与条数，执行期跳过派发（0 ms 阻塞、不产生 168 条运行期报错）。
+       5. **以上均不可用**（典型如 `deepseek-v4-pro` 等探测不支持视觉的模型 + Office 空控件树且无 KeyTips/OCR 命中）→ **编排期直接标记为 `NOT_SUPPORTED / CAPABILITY_MISSING`**，在 `plan_phases.not_supported_filtered_count` 与报告头部汇总原因与条数，执行期跳过派发（0 ms 阻塞、不产生 168 条运行期报错）。
    - 裁决完成后冻结第二段动态计划并写入 `dynamic_plan_sha256`；两段计划摘要分别归档，确保回放与 `ParityComparator` 可完全追溯。
 
 ---
@@ -1263,7 +1271,7 @@ struct LocatorResult {
      - 报告头部展示实际执行率、有效验证率、来源三分表与阻塞根因 Top3（实际执行率首阶段门禁 ≥ 40%，逐轮提高）；
      - `run_anomaly == false`，零“耗时 < 50 ms 且无证据却 PASS”用例；
      - `BASE-02` 截图为主窗口而非闪屏；`TC-OFF-001` 完成中英混合 token 输入并回读一致；
-     - `deepseek-chat` 下不可定位的语义点击用例在编排期标为 `NOT_SUPPORTED` 并汇总；
+     - 无视觉模型（如 `deepseek-v4-pro` 主动探测 `vision_model_available=false`）下不可定位的语义点击用例（含 AI 实际返回与内置功能清单派生）在编排期标为 `NOT_SUPPORTED` 并分开汇总 `ai_parsed_case_count` / `doc_derived_case_count`；启用视觉（如 `deepseek-flash`）时报告头部声明 `"截图已经过 PrivacyGuard 脱敏，并上传给 <模型名>"`；
      - `exeharbor-bundle` 包可启动，或受阻时标为 `ENV_BLOCKED` 且应用 P0 缺陷数为 `0`；
      - 同步保留既有 19/19 CTest、第四/五/六轮验收脚本、`cli-noxcb` 及 Debian 10 打包门禁全绿。
 

@@ -249,7 +249,7 @@ QJsonObject CaseComparisonItem::toJson() const {
 QJsonObject ComparisonReport::toJson() const {
     QJsonArray arr;
     for (const auto &c : cases) arr.append(c.toJson());
-    return QJsonObject{
+    QJsonObject obj{
         {"schema_version", schemaVersion},
         {"run_id_a", runIdA},
         {"run_id_b", runIdB},
@@ -275,6 +275,16 @@ QJsonObject ComparisonReport::toJson() const {
         {"performance_comparison", performanceComparison},
         {"cases", arr},
     };
+    if (!approvedScopeCaseIds.isEmpty()) {
+        obj.insert(QStringLiteral("approved_scope_case_ids"), toJsonStringArray(approvedScopeCaseIds));
+    }
+    if (!outOfApprovedScopeCaseIds.isEmpty()) {
+        obj.insert(QStringLiteral("out_of_approved_scope_case_ids"), toJsonStringArray(outOfApprovedScopeCaseIds));
+    }
+    if (!schemaCompatibilityNotice.isEmpty()) {
+        obj.insert(QStringLiteral("schema_compatibility_notice"), schemaCompatibilityNotice);
+    }
+    return obj;
 }
 
 bool ParityComparator::compareRuns(const QString &reportDirA,
@@ -363,6 +373,32 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
     const bool traceA = resA.value(QLatin1String("trace_enabled")).toBool(false);
     const bool traceB = resB.value(QLatin1String("trace_enabled")).toBool(false);
 
+    // Schema 0.2 vs 0.3 cross-version notice (never falsely conflates legacy unverified PASS with 0.3 verified PASS)
+    const QString schemaA = resA.value(QLatin1String("schema_version")).toString(QStringLiteral("0.2"));
+    const QString schemaB = resB.value(QLatin1String("schema_version")).toString(QStringLiteral("0.2"));
+    if (schemaA != schemaB) {
+        rep.schemaCompatibilityNotice = QStringLiteral("SCHEMA_VERSION_MISMATCH_LEGACY_0_2 (%1 vs %2)").arg(schemaA, schemaB);
+    }
+
+    // Review-7 #7: Load partial-scope approved case IDs from baseline Run A's regression_manifest.json if present
+    QSet<QString> approvedScopeSet;
+    {
+        QFile mf(reportDirA + QStringLiteral("/replay_bundle/regression_manifest.json"));
+        if (mf.open(QIODevice::ReadOnly)) {
+            const QJsonObject mo = QJsonDocument::fromJson(mf.readAll()).object();
+            if (mo.value(QLatin1String("baseline_scope")).toString() == QLatin1String("partial_scope")) {
+                for (const QJsonValue &sv : mo.value(QLatin1String("approved_scope_case_ids")).toArray()) {
+                    const QString cid = sv.toString().trimmed();
+                    if (!cid.isEmpty() && !approvedScopeSet.contains(cid)) {
+                        approvedScopeSet.insert(cid);
+                        rep.approvedScopeCaseIds.append(cid);
+                    }
+                }
+            }
+        }
+    }
+    const bool hasPartialApprovedScope = !approvedScopeSet.isEmpty();
+
     const bool runLevelComparable = nonCompReasons.isEmpty();
     QHash<QString, QJsonObject> planCasesA = indexPlanCases(planA);
     QHash<QString, QJsonObject> planCasesB = indexPlanCases(planB);
@@ -446,6 +482,7 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
     int scopedDivergedCount = 0;
     int scopedCommonFailCount = 0;
     int scopedIncompleteCount = 0;
+    int scopedOutOfScopeCount = 0;
     int scopedMatchedPassCount = 0;
 
     for (const QString &cid : orderedIds) {
@@ -477,8 +514,18 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
                                           threshA, threshB, ovA, ovB, requireContract);
         item.ruleComparable = runLevelComparable && item.ruleDiffs.isEmpty();
 
+        const bool outsideApprovedScope = hasPartialApprovedScope && !approvedScopeSet.contains(cid);
         if (!runLevelComparable) {
             item.classification = QStringLiteral("NON_COMPARABLE");
+            if (outsideApprovedScope) {
+                rep.outOfApprovedScopeCaseIds.append(cid);
+            }
+        } else if (outsideApprovedScope) {
+            // Review-7 #7: Cases outside a partial-scope baseline's approved_scope_case_ids NEVER grant MATCH_PASS
+            // or pass the regression gate, and are listed separately even if not executed in the partial baseline!
+            item.classification = QStringLiteral("OUT_OF_APPROVED_SCOPE");
+            rep.outOfApprovedScopeCaseIds.append(cid);
+            if (inSelectedScope) scopedOutOfScopeCount += 1;
         } else if (!item.ruleComparable) {
             item.classification = QStringLiteral("NON_COMPARABLE");
             const QString rm = QStringLiteral("%1 [%2]").arg(cid, item.ruleDiffs.join(QStringLiteral(", ")));
@@ -584,6 +631,11 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
         rep.regressionGateReason = QStringLiteral("COMMON_FAIL_PRESENT (%1 case(s): %2)")
                                        .arg(scopedCommonFailCount)
                                        .arg(rep.commonFailCaseIds.join(QStringLiteral(", ")));
+    } else if (scopedOutOfScopeCount > 0) {
+        rep.regressionGatePassed = false;
+        rep.regressionGateReason = QStringLiteral("OUT_OF_APPROVED_SCOPE (%1 target case(s) outside partial baseline scope: %2)")
+                                       .arg(scopedOutOfScopeCount)
+                                       .arg(rep.outOfApprovedScopeCaseIds.join(QStringLiteral(", ")));
     } else if (scopedIncompleteCount > 0) {
         rep.regressionGatePassed = false;
         rep.regressionGateReason = QStringLiteral("INCOMPLETE_TARGET_CASES (%1 case(s) incomplete)").arg(scopedIncompleteCount);
