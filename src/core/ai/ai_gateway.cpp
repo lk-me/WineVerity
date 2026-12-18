@@ -7,12 +7,10 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
-#include <QFont>
 #include <QJsonDocument>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
-#include <QPainter>
 #include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QStandardPaths>
@@ -20,6 +18,7 @@
 #include <QUrl>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -1326,21 +1325,67 @@ VisionProbeResult AiGateway::probeVisionCapability(const std::atomic<bool> *canc
     }
 
     // Generate a tiny 64x64 high-contrast PNG with a random 4-digit verification code.
+    // Pure-pixel bitmap rendering (zero QFont/QPainter/QGuiApplication dependency for headless CLI safety!).
     const int codeNum = 1000 + static_cast<int>(QRandomGenerator::global()->bounded(9000));
     const QString expectedCode = QString::number(codeNum);
     res.expectedCode = expectedCode;
 
     QImage img(64, 64, QImage::Format_RGB32);
-    img.fill(Qt::white);
-    {
-        QPainter painter(&img);
-        painter.setRenderHint(QPainter::Antialiasing, true);
-        painter.setPen(QPen(QColor(20, 20, 20), 2));
-        painter.drawRect(1, 1, 61, 61);
-        QFont f(QStringLiteral("DejaVu Sans"), 16, QFont::Bold);
-        painter.setFont(f);
-        painter.setPen(QColor(0, 0, 0));
-        painter.drawText(QRect(2, 2, 60, 60), Qt::AlignCenter, expectedCode);
+    img.fill(qRgb(255, 255, 255));
+    const QRgb borderRgb = qRgb(20, 20, 20);
+    const QRgb digitRgb = qRgb(0, 0, 0);
+    for (int i = 0; i < 64; ++i) {
+        img.setPixel(i, 1, borderRgb);
+        img.setPixel(i, 2, borderRgb);
+        img.setPixel(i, 61, borderRgb);
+        img.setPixel(i, 62, borderRgb);
+        img.setPixel(1, i, borderRgb);
+        img.setPixel(2, i, borderRgb);
+        img.setPixel(61, i, borderRgb);
+        img.setPixel(62, i, borderRgb);
+    }
+    auto digitGlyph5x7 = [](QChar ch) -> std::array<unsigned char, 7> {
+        switch (ch.unicode()) {
+        case '0': return {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E};
+        case '1': return {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E};
+        case '2': return {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F};
+        case '3': return {0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E};
+        case '4': return {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02};
+        case '5': return {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E};
+        case '6': return {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E};
+        case '7': return {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08};
+        case '8': return {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E};
+        case '9': return {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C};
+        default:  return {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        }
+    };
+    const int scaleX = 2;
+    const int scaleY = 3;
+    const int glyphW = 5 * scaleX;
+    const int glyphH = 7 * scaleY;
+    const int spacing = 4;
+    const int totalW = expectedCode.size() * glyphW + (expectedCode.size() - 1) * spacing;
+    const int startX = (64 - totalW) / 2;
+    const int startY = (64 - glyphH) / 2;
+    for (int ci = 0; ci < expectedCode.size(); ++ci) {
+        const auto rows = digitGlyph5x7(expectedCode.at(ci));
+        const int gx = startX + ci * (glyphW + spacing);
+        for (int r = 0; r < 7; ++r) {
+            const unsigned char bits = rows[static_cast<size_t>(r)];
+            for (int c = 0; c < 5; ++c) {
+                if ((bits & (1u << (4 - c))) == 0) continue;
+                for (int sy = 0; sy < scaleY; ++sy) {
+                    const int py = startY + r * scaleY + sy;
+                    if (py < 3 || py >= 61) continue;
+                    for (int sx = 0; sx < scaleX; ++sx) {
+                        const int px = gx + c * scaleX + sx;
+                        if (px >= 3 && px < 61) {
+                            img.setPixel(px, py, digitRgb);
+                        }
+                    }
+                }
+            }
+        }
     }
     // Metadata text chunk for deterministic offline mock transports; real VLMs inspect rasterized pixels.
     img.setText(QStringLiteral("wv_probe_code"), expectedCode);
