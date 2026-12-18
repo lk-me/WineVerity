@@ -1,8 +1,10 @@
 #include "engine/gui_lifecycle.h"
 
+#include "ai/privacy_guard.h"
 #include "engine/lifecycle_strategy.h"
 
 #include <QElapsedTimer>
+#include <QFile>
 #include <QFileInfo>
 #include <QThread>
 
@@ -121,7 +123,23 @@ bool GuiLifecycle::isSplashWindow(const WindowInfo &w) {
         return true;
     }
     const QString t = w.title.trimmed().toLower();
-    return t == QLatin1String("splash") || t.contains(QLatin1String("splash screen"));
+    if (t == QLatin1String("splash") || t.contains(QLatin1String("splash screen"))) {
+        return true;
+    }
+    // Filter compact localized startup loading splashes (e.g. Office "正在打开 - Excel" 400x248)
+    // while never misclassifying normal small app dialogs/windows without loading titles.
+    const bool compactLoadingSize = (w.geometry.width() <= 560 && w.geometry.height() <= 380);
+    if (compactLoadingSize
+        && (t.contains(QStringLiteral("正在打开"))
+            || t.contains(QStringLiteral("正在启动"))
+            || t.contains(QStringLiteral("加载中"))
+            || t.contains(QStringLiteral("启动中"))
+            || t.startsWith(QLatin1String("opening "))
+            || t.startsWith(QLatin1String("starting "))
+            || t.startsWith(QLatin1String("loading ")))) {
+        return true;
+    }
+    return false;
 }
 
 bool GuiLifecycle::isLoginDialogWindow(const WindowInfo &w) {
@@ -443,10 +461,18 @@ StepResult GuiLifecycle::waitBusinessReady(const StepSpec &step,
 
     QElapsedTimer stepTimer;
     stepTimer.start();
-    const qint64 deadlineMs = session.elapsedMs() + timeoutMs;
+    qint64 deadlineMs = session.elapsedMs() + timeoutMs;
 
     const QString seededMarker = session.sandbox().resolveTaskPrefixPath(session.selectedEntry)
                                  + QStringLiteral("/.exeharbor-seeded");
+    const bool expectTemplateSeeding = (attempt == 1)
+                                       && (session.selectedEntry.layoutType == QLatin1String("exeharbor"))
+                                       && !session.selectedEntry.templatePath.isEmpty()
+                                       && (session.options().readyTimeoutMsOverride <= 0)
+                                       && !QFileInfo::exists(seededMarker)
+                                       && QFileInfo(session.sandbox().paths().rootfsDir + session.selectedEntry.templatePath).isDir();
+    constexpr qint64 kMaxTemplateSeedGraceMs = 180000;
+    bool waitingForTemplateSeed = expectTemplateSeeding;
     bool sawBusinessProc = false;
     QString failReason;
     QString failDetail;
@@ -472,6 +498,16 @@ StepResult GuiLifecycle::waitBusinessReady(const StepSpec &step,
 
         if (attempt == 1 && session.result().telemetry.templateSeedMs < 0 && QFileInfo::exists(seededMarker)) {
             session.result().telemetry.templateSeedMs = stepTimer.elapsed();
+            if (waitingForTemplateSeed) {
+                waitingForTemplateSeed = false;
+                // Grant the full business-readiness budget AFTER first-run template copy completes
+                deadlineMs = session.elapsedMs() + timeoutMs;
+            }
+        } else if (waitingForTemplateSeed && stepTimer.elapsed() < kMaxTemplateSeedGraceMs) {
+            // While ExeHarbor wrapper is still copying a multi-GB template on ext4, do not starve Wine startup
+            deadlineMs = session.elapsedMs() + timeoutMs;
+        } else if (waitingForTemplateSeed) {
+            waitingForTemplateSeed = false;
         }
 
         int bizAlive = 0;
@@ -599,6 +635,27 @@ StepResult GuiLifecycle::waitBusinessReady(const StepSpec &step,
             failReason = QStringLiteral("READY_TIMEOUT");
             failDetail = QStringLiteral("Timed out waiting %1 ms for candidate ready window (attempt=%2)").arg(timeoutMs).arg(attempt);
         }
+    } else if (failReason == QLatin1String("PROCESS_EXITED_BEFORE_READY")) {
+        // Surface actionable Wine stderr diagnostics (e.g. missing DLL / broken NTFS reparse point) directly in BASE-02 detail
+        QFile wf(session.sandbox().paths().wineLogPath);
+        if (wf.open(QIODevice::ReadOnly)) {
+            if (wf.size() > 32768) wf.seek(wf.size() - 32768);
+            const QStringList lines = QString::fromUtf8(wf.readAll()).split('\n');
+            QStringList keyErrs;
+            for (const QString &raw : lines) {
+                const QString l = raw.trimmed();
+                if (l.contains(QLatin1String("err:module:"))
+                    || l.contains(QLatin1String("err:file:resolve_reparse_point"))
+                    || l.contains(QLatin1String("status c0000135"))
+                    || l.contains(QLatin1String("err:seh:"))) {
+                    keyErrs.append(l);
+                }
+            }
+            if (!keyErrs.isEmpty()) {
+                const QString excerpt = PrivacyGuard::redactText(keyErrs.mid(std::max(0, keyErrs.size() - 3)).join(QStringLiteral(" | "))).left(360);
+                failDetail += QStringLiteral(" [wine_err: %1]").arg(excerpt);
+            }
+        }
     }
 
     if (attempt == 1) {
@@ -690,11 +747,15 @@ StepResult GuiLifecycle::assertWindowReady(const StepSpec &step,
                     session.loginDialogTitle.clear();
                 }
 
-                // Mark runtime preconditions based on verified window state (R2)
+                // Mark runtime preconditions based on verified window state (R2 / F5)
                 session.satisfiedPreconditions.insert(QStringLiteral("APP_BUSINESS_READY"));
                 if (!session.loginGateDetected) {
                     session.satisfiedPreconditions.insert(QStringLiteral("STANDARD_FILE_MENU"));
+                    session.satisfiedPreconditions.insert(QStringLiteral("OFFLINE_OR_LOGGED_IN"));
                 } else {
+                    session.satisfiedPreconditions.remove(QStringLiteral("STANDARD_FILE_MENU"));
+                    session.satisfiedPreconditions.remove(QStringLiteral("OFFLINE_OR_LOGGED_IN"));
+                    session.satisfiedPreconditions.remove(QStringLiteral("NEW_DOC_OPENED"));
                     session.satisfiedPreconditions.insert(QStringLiteral("PRELOGIN_VISIBLE"));
                 }
 

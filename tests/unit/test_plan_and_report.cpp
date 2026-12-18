@@ -17,6 +17,7 @@ private slots:
     void testAggregationExampleAndAllSkippedA07();
     void testCrossSeveritySingleDefect();
     void testArchivedReportAndSourceHashCheckA08();
+    void testMarkdownToHtmlAndReportArchiveHtml();
 };
 
 void TestPlanAndReport::testCompileProfilesAndHighWithoutAiGate() {
@@ -539,6 +540,87 @@ void TestPlanAndReport::testArchivedReportAndSourceHashCheckA08() {
     const auto checkMismatch = wv::ReportWriter::verifyArchivedReplay(reportDir, otherDeb);
     QVERIFY(!checkMismatch.ok);
     QCOMPARE(checkMismatch.reasonCode, QStringLiteral("SOURCE_PAYLOAD_HASH_MISMATCH"));
+}
+
+void TestPlanAndReport::testMarkdownToHtmlAndReportArchiveHtml() {
+    const QString md = QStringLiteral(
+        "# WineVerity 测试报告\n\n"
+        "> 注意：检测到 `<script>alert(1)</script>` 需安全转义\n\n"
+        "| 用例 | 状态 | 备注 |\n"
+        "|---|---|---|\n"
+        "| BASE-01 | PASS | **就绪** |\n"
+        "| BASE-02 | FAIL | [bad](javascript:alert(1)) & [ok](https://example.com) |\n\n"
+        "- 项目一\n"
+        "- 项目二\n\n"
+        "```bash\nwineverity-cli md2pdf report.md report.pdf\n```\n");
+
+    const QString html = wv::ReportWriter::markdownToHtml(md, QStringLiteral("自定义标题"));
+    QVERIFY(html.contains(QStringLiteral("<!DOCTYPE html>")));
+    QVERIFY(html.contains(QStringLiteral("<title>自定义标题</title>")));
+    QVERIFY(html.contains(QStringLiteral("<h1>WineVerity 测试报告</h1>")));
+    QVERIFY(html.contains(QStringLiteral("<table")));
+    QVERIFY(html.contains(QStringLiteral("#15803D"))); // PASS green badge
+    QVERIFY(html.contains(QStringLiteral("#B91C1C"))); // FAIL red badge
+    QVERIFY(html.contains(QStringLiteral("<blockquote>")));
+    QVERIFY(html.contains(QStringLiteral("<pre><code>")));
+    QVERIFY(html.contains(QStringLiteral("&lt;script&gt;alert(1)&lt;/script&gt;")));
+    QVERIFY(!html.contains(QStringLiteral("<script>alert(1)</script>")));
+    QVERIFY(!html.contains(QStringLiteral("href=\"javascript:")));
+    QVERIFY(html.contains(QStringLiteral("href=\"https://example.com\"")));
+
+    QTemporaryDir td;
+    QVERIFY(td.isValid());
+    const QString outHtml = td.filePath(QStringLiteral("exported/report.html"));
+    QString err;
+    QVERIFY2(wv::ReportWriter::exportHtml(md, outHtml, QStringLiteral("导出测试"), &err), qPrintable(err));
+    QVERIFY(QFileInfo(outHtml).size() > 500);
+
+    // Also verify ReportWriter::publish embeds startup error log & failed case detail into report.md, report.html, result.json
+    wv::RunResult run;
+    run.runId = QStringLiteral("html-pub-01");
+    run.appName = QStringLiteral("OfficeTest");
+    run.entryId = QStringLiteral("word");
+    wv::CaseResult failCase;
+    failCase.caseId = QStringLiteral("BASE-02");
+    failCase.name = QStringLiteral("启动就绪");
+    failCase.severity = wv::Severity::P0;
+    failCase.status = wv::CaseStatus::Fail;
+    failCase.reasonCode = QStringLiteral("PROCESS_EXITED_BEFORE_READY");
+    failCase.detail = QStringLiteral("Application exited before mapping a ready window (launcher exit=53)");
+    run.cases.append(failCase);
+    run.evidenceIndex.insert(QStringLiteral("wine_error_excerpt"), QStringLiteral("assets/wine_error_excerpt.log"));
+    run.startupErrorLogExcerpt = QStringLiteral(
+        "021c:err:file:resolve_reparse_point failed to read: 没有可用的数据\n"
+        "021c:err:module:import_dll Loading library AppVIsvSubsystems32.dll failed (error c0000001).\n"
+        "021c:err:module:loader_init Importing dlls for WINWORD.EXE failed, status c0000135");
+    run.appStdoutExcerpt = QStringLiteral("Wrapper launching WINWORD.EXE...");
+    run.summary = wv::ResultAggregator::aggregate(run);
+    const QString repDir = td.filePath(QStringLiteral("pub"));
+    QVERIFY2(wv::ReportWriter::publish(repDir, run, &err), qPrintable(err));
+    QVERIFY(QFileInfo(repDir + QStringLiteral("/report.md")).isFile());
+    QVERIFY(QFileInfo(repDir + QStringLiteral("/report.html")).isFile());
+
+    QFile mdF(repDir + QStringLiteral("/report.md"));
+    QVERIFY(mdF.open(QIODevice::ReadOnly));
+    const QString mdOut = QString::fromUtf8(mdF.readAll());
+    QVERIFY(mdOut.contains(QStringLiteral("启动与运行报错日志摘录")));
+    QVERIFY(mdOut.contains(QStringLiteral("resolve_reparse_point")));
+    QVERIFY(mdOut.contains(QStringLiteral("AppVIsvSubsystems32.dll")));
+    QVERIFY(mdOut.contains(QStringLiteral("status c0000135")));
+    QVERIFY(mdOut.contains(QStringLiteral("Wrapper launching WINWORD.EXE...")));
+    QVERIFY(mdOut.contains(QStringLiteral("launcher exit=53")));
+
+    QFile htmlF(repDir + QStringLiteral("/report.html"));
+    QVERIFY(htmlF.open(QIODevice::ReadOnly));
+    const QString htmlOut = QString::fromUtf8(htmlF.readAll());
+    QVERIFY(htmlOut.contains(QStringLiteral("AppVIsvSubsystems32.dll")));
+    QVERIFY(htmlOut.contains(QStringLiteral("<pre><code>")));
+
+    QFile jsonF(repDir + QStringLiteral("/result.json"));
+    QVERIFY(jsonF.open(QIODevice::ReadOnly));
+    const QJsonObject resObj = QJsonDocument::fromJson(jsonF.readAll()).object();
+    QVERIFY(resObj.value(QLatin1String("startup_error_log_excerpt")).toString().contains(QStringLiteral("status c0000135")));
+    QVERIFY(resObj.value(QLatin1String("app_stdout_excerpt")).toString().contains(QStringLiteral("WINWORD.EXE")));
 }
 
 QTEST_MAIN(TestPlanAndReport)

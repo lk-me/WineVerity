@@ -126,6 +126,14 @@ struct RunResult {
     QString displayMode = QStringLiteral("headless_xvfb");
     QString targetPlatform = QStringLiteral("WINE");
     Intensity intensity = Intensity::Low;
+    QString executionMode = QStringLiteral("standard_low"); // "standard_low" | "standard_high" | "fixed_stress_replay" | "diagnostic_trace"
+    bool traceEnabled = false;
+    QStringList traceModules;
+    QString wineCommit;
+    QString wineBuildArgs;
+    QString wineDllOverrides;
+    QString prefixTemplateSha256;
+    QStringList intentionalChanges;
     bool aiEnabled = false;
     QString aiModel;
     QString loginStrategy = QStringLiteral("skip");
@@ -148,9 +156,17 @@ struct RunResult {
     QList<CaseResult> cases;
     QList<DefectRecord> defects;
     QStringList warnings;
+    QString startupErrorLogExcerpt; // Redacted startup/Wine stderr error excerpt embedded directly in reports
+    QString appStdoutExcerpt;       // Redacted app stdout excerpt on failed/unready runs
     QJsonObject evidenceIndex;
+    QJsonObject aiDocAuthoring;     // Step-1 known/unknown classification, AI product doc & 100+ authored case summary
     QJsonObject aiExploration;
     QJsonObject aiDiagnostics;
+    QList<TestCaseSpec> authoredUiCatalog; // Post-login discovered UI full catalog (3,000+ cases, kept separate from fixed plan denominator)
+    QJsonArray stressStepResults;   // Phase 3: per-step load/recovery metrics for stress_result.json & stress_recipe.json
+    QJsonArray executedDynamicCases; // R9: executed dynamic case specs persisted to replay_bundle/dynamic_cases.json
+    QByteArray wineCallsJsonlBytes; // Phase 4: observed normalized wine_calls.jsonl (diagnostic runs)
+    QJsonObject wineTestsDocument;  // Phase 4: replay_bundle/wine_tests.json
 
     AggregatedSummary summary;
 

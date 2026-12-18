@@ -110,7 +110,9 @@ public:
     bool corruptSave = false;
     bool corruptPdf = false;
     QString taskDocsDirHint;
+    QString windowTitle = QStringLiteral("Mock Office App");
     QString typedBuffer;
+    QString savedBuffer;
     QString clipboard;
     QList<QPoint> clicks;
     bool running = false;
@@ -142,7 +144,7 @@ public:
         wv::WindowInfo w;
         w.windowId = 0x5555;
         w.pid = ::getpid();
-        w.title = QStringLiteral("Mock Office App");
+        w.title = windowTitle;
         w.wmClass = QStringLiteral("wps.exe");
         w.geometry = geom;
         w.supportsPing = true;
@@ -176,15 +178,25 @@ public:
     bool sendKeySym(quint32) override { return true; }
     bool sendKeyDown(quint32 ks) override {
         m_down.append(ks);
-        if (ks == 's' && m_down.contains(0xffe3u)) {
+        if ((ks == 'n' || ks == 'N') && m_down.contains(0xffe3u)) {
+            typedBuffer.clear();
+            windowTitle = QStringLiteral("Mock Office App [new]");
+        } else if ((ks == 's' || ks == 'S') && m_down.contains(0xffe3u)) {
             // Ctrl+S -> write .docx into sandbox task_files/docs
             const QString docsDir = resolveTaskDocsDir();
             if (!docsDir.isEmpty()) {
                 QDir().mkpath(docsDir);
-                const QString content = corruptSave ? QStringLiteral("WRONG_CONTENT") : typedBuffer;
-                (void)writeMinimalDocx(docsDir + QStringLiteral("/wv_roundtrip.docx"), content);
+                savedBuffer = corruptSave ? QStringLiteral("WRONG_CONTENT") : typedBuffer;
+                (void)writeMinimalDocx(docsDir + QStringLiteral("/wv_roundtrip.docx"), savedBuffer);
+                windowTitle = QStringLiteral("Mock Office App [saved: wv_roundtrip.docx]");
             }
-        } else if (ks == 'e' && m_down.contains(0xffe3u)) {
+        } else if ((ks == 'w' || ks == 'W') && m_down.contains(0xffe3u)) {
+            typedBuffer.clear();
+            windowTitle = QStringLiteral("Mock Office App [closed]");
+        } else if ((ks == 'o' || ks == 'O') && m_down.contains(0xffe3u)) {
+            typedBuffer = savedBuffer;
+            windowTitle = QStringLiteral("Mock Office App [reopened: wv_roundtrip.docx]");
+        } else if ((ks == 'e' || ks == 'E') && m_down.contains(0xffe3u)) {
             // Ctrl+E -> export PDF into sandbox task_files/docs
             const QString docsDir = resolveTaskDocsDir();
             if (!docsDir.isEmpty()) {
@@ -199,8 +211,10 @@ public:
                     }
                 }
             }
-        } else if (ks == 'c' && m_down.contains(0xffe3u)) {
-            clipboard = typedBuffer;
+        } else if ((ks == 'c' || ks == 'C') && m_down.contains(0xffe3u)) {
+            if (!typedBuffer.isEmpty()) {
+                clipboard = typedBuffer;
+            }
         }
         return true;
     }
@@ -212,6 +226,7 @@ public:
         typedBuffer += text;
         return true;
     }
+    bool supportsClipboard() const override { return true; }
     bool setClipboardText(const QString &text) override { clipboard = text; return true; }
     QString getClipboardText() override { return clipboard; }
     bool sendClick(int x, int y, int) override { clicks.append(QPoint(x, y)); return true; }

@@ -46,6 +46,11 @@ public:
     // Optional pre-extracted read-only rootfs from PreparedPackage cache (never mutated or deleted by cleanup).
     void setPreparedRootfsDir(const QString &rootfsDir);
 
+    // Phase 4: Separate bounded diagnostic Wine API tracing (+relay,+timestamp) from normal runs.
+    void setWineApiTrace(bool enabled, const QStringList &modules = {});
+    bool wineApiTraceEnabled() const { return m_wineApiTraceEnabled; }
+    const QStringList &wineApiTraceModules() const { return m_wineApiTraceModules; }
+
     // Extracts deb (if deb input) into isolated rootfs and creates task-only writable directories.
     bool prepare(const AppManifest &manifest,
                  const CandidateEntry &entry,
@@ -87,6 +92,8 @@ private:
     bool m_prepared = false;
     bool m_cleanedUp = false;
     bool m_usingExternalRootfs = false;
+    bool m_wineApiTraceEnabled = false;
+    QStringList m_wineApiTraceModules;
     QString m_templateSnapshotHash;
 };
 

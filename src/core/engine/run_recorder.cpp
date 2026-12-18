@@ -1,34 +1,96 @@
 #include "engine/run_recorder.h"
 
+#include "ai/privacy_guard.h"
 #include "report/report_writer.h"
 
 #include <QDateTime>
 #include <QFile>
 #include <QJsonDocument>
 
+#include <algorithm>
+#include <time.h>
+
 namespace wv {
 
 namespace {
 
-QString extractWineErrorExcerpt(const QString &logPath, bool *foundCrashOut) {
+qint64 recorderMonotonicMs() {
+    struct timespec ts{};
+#ifdef CLOCK_MONOTONIC_RAW
+    if (::clock_gettime(CLOCK_MONOTONIC_RAW, &ts) == 0) {
+#else
+    if (::clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+#endif
+        return static_cast<qint64>(ts.tv_sec) * 1000LL + static_cast<qint64>(ts.tv_nsec / 1000000LL);
+    }
+    return -1;
+}
+
+QString extractWineErrorExcerpt(const QString &logPath, bool includeFallbackTail, bool *foundCrashOut) {
     if (foundCrashOut) *foundCrashOut = false;
     QFile f(logPath);
     if (!f.open(QIODevice::ReadOnly)) return {};
-    const QString text = QString::fromUtf8(f.read(512 * 1024));
+    if (f.size() > 512 * 1024) {
+        f.seek(f.size() - 512 * 1024);
+    }
+    const QString text = QString::fromUtf8(f.readAll());
     QStringList kept;
-    for (const QString &line : text.split('\n')) {
+    QStringList nonEmptyAll;
+    for (const QString &rawLine : text.split('\n')) {
+        const QString line = rawLine.trimmed();
+        if (line.isEmpty()) continue;
+        if (nonEmptyAll.size() >= 120) nonEmptyAll.removeFirst();
+        nonEmptyAll.append(line);
+
         const QString low = line.toLower();
         if (low.contains(QLatin1String("page fault"))
             || low.contains(QLatin1String("unhandled exception"))
             || low.contains(QLatin1String("access violation"))
-            || low.contains(QLatin1String("segmentation fault"))) {
+            || low.contains(QLatin1String("segmentation fault"))
+            || low.contains(QLatin1String("assertion failed"))) {
             if (foundCrashOut) *foundCrashOut = true;
-            kept.append(line);
-        } else if (low.contains(QLatin1String("err:")) || low.contains(QLatin1String("import_dll"))) {
+            if (kept.size() < 200) kept.append(line);
+        } else if (low.contains(QLatin1String("err:"))
+                   || low.contains(QLatin1String("import_dll"))
+                   || low.contains(QLatin1String("loader_init"))
+                   || low.contains(QLatin1String("resolve_reparse_point"))
+                   || low.contains(QLatin1String("status c0000"))
+                   || low.contains(QLatin1String("bwrap:"))
+                   || low.contains(QLatin1String("cannot execute"))
+                   || low.contains(QLatin1String("permission denied"))
+                   || low.contains(QLatin1String("no such file"))
+                   || low.contains(QLatin1String("error:"))
+                   || low.contains(QLatin1String("fatal:"))) {
             if (kept.size() < 200) kept.append(line);
         }
     }
-    return kept.join('\n');
+    if (kept.isEmpty() && includeFallbackTail && !nonEmptyAll.isEmpty()) {
+        kept = nonEmptyAll.mid(std::max(0, nonEmptyAll.size() - 60));
+    }
+    return PrivacyGuard::redactText(kept.join(QLatin1Char('\n')));
+}
+
+QString extractLogTailRedacted(const QString &logPath, int maxLines, int maxBytes) {
+    QFile f(logPath);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    if (f.size() > 128 * 1024) {
+        f.seek(f.size() - 128 * 1024);
+    }
+    const QString text = QString::fromUtf8(f.readAll());
+    QStringList lines;
+    for (const QString &raw : text.split('\n')) {
+        const QString t = raw.trimmed();
+        if (!t.isEmpty()) lines.append(t);
+    }
+    if (lines.isEmpty()) return {};
+    if (lines.size() > maxLines) {
+        lines = lines.mid(lines.size() - maxLines);
+    }
+    QString out = PrivacyGuard::redactText(lines.join(QLatin1Char('\n')));
+    if (out.size() > maxBytes) {
+        out = out.right(maxBytes);
+    }
+    return out;
 }
 
 } // namespace
@@ -78,6 +140,7 @@ void RunRecorder::recordEvent(const QString &stage,
     QJsonObject ev{
         {"seq", ++m_eventSeq},
         {"ts", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
+        {"mono_ms", recorderMonotonicMs()},
         {"stage", stage},
         {"case_id", caseId},
         {"step_id", stepId},
@@ -113,6 +176,9 @@ void RunRecorder::recordStepResult(const QString &stage,
     QJsonObject ev{
         {"seq", ++m_eventSeq},
         {"ts", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
+        {"mono_ms", sr.endMonoMs >= 0 ? sr.endMonoMs : recorderMonotonicMs()},
+        {"start_mono_ms", sr.startMonoMs},
+        {"end_mono_ms", sr.endMonoMs},
         {"stage", stage},
         {"case_id", caseId},
         {"step_id", sr.stepId},
@@ -164,12 +230,23 @@ void RunRecorder::emitFrame(const QImage &frame, const HudEvent &hud) {
 }
 
 void RunRecorder::recordCaseResult(const CaseResult &inputCr) {
-    // Each case_id produces one final case result and one callback notification
-    if (m_statusById.contains(inputCr.caseId)) {
-        return;
+    CaseResult cr = inputCr;
+    // Detect duplicate case_id conflicts instead of silently dropping failures (F2)
+    if (m_statusById.contains(cr.caseId)) {
+        const CaseStatus existing = m_statusById.value(cr.caseId);
+        // Truly identical idempotent re-record of an already finalized same-status case -> skip duplicate
+        if (existing == cr.status && cr.status != CaseStatus::Fail) {
+            return;
+        }
+        const QString conflictMsg = QStringLiteral("Duplicate case_id conflict for '%1' (existing=%2, incoming=%3, reason=%4)")
+                                        .arg(cr.caseId, toString(existing), toString(cr.status), cr.reasonCode);
+        recordWarning(conflictMsg);
+        recordEvent(QStringLiteral("execute"), cr.caseId, {}, QStringLiteral("ERROR"),
+                    QStringLiteral("DUPLICATE_CASE_ID_CONFLICT"), conflictMsg);
+        // Never silently discard a conflicting result (especially a FAIL!); disambiguate so verdict reflects it
+        cr.caseId = QStringLiteral("%1#conflict-%2").arg(cr.caseId).arg(++m_conflictSeq);
     }
 
-    CaseResult cr = inputCr;
     // Hard invariant (G1.4): PASS is strictly forbidden without >=1 actually executed passing assertion
     if (cr.status == CaseStatus::Pass && (cr.assertionsPassed <= 0 || cr.assertionsFailed > 0)) {
         if (cr.assertionsFailed > 0) {
@@ -228,9 +305,31 @@ void RunRecorder::archiveEvidenceBeforeCleanup() {
         recordIoFailure(csvPath, csvErr);
     }
 
+    bool hasFailureOrNotReady = !m_session.mainWindowReady || !m_session.result().defects.isEmpty();
+    if (!hasFailureOrNotReady) {
+        for (const auto &cr : m_session.result().cases) {
+            if (cr.status == CaseStatus::Fail || cr.status == CaseStatus::Blocked) {
+                hasFailureOrNotReady = true;
+                break;
+            }
+        }
+    }
+
     bool wineCrashLog = false;
-    const QString excerpt = extractWineErrorExcerpt(m_session.sandbox().paths().wineLogPath, &wineCrashLog);
+    const QString excerpt = extractWineErrorExcerpt(
+        m_session.sandbox().paths().wineLogPath, hasFailureOrNotReady, &wineCrashLog);
     if (!excerpt.isEmpty()) {
+        // Embed bounded redacted excerpt directly into RunResult so report.md / report.html / PDF show it inline
+        QStringList excerptLines = excerpt.split(QLatin1Char('\n'));
+        if (excerptLines.size() > 80) {
+            excerptLines = excerptLines.mid(excerptLines.size() - 80);
+        }
+        QString inlineExcerpt = excerptLines.join(QLatin1Char('\n'));
+        if (inlineExcerpt.size() > 8192) {
+            inlineExcerpt = inlineExcerpt.right(8192);
+        }
+        m_session.result().startupErrorLogExcerpt = inlineExcerpt;
+
         const QString excerptPath = m_session.outcome().reportDir + QStringLiteral("/assets/wine_error_excerpt.log");
         IReportStorage &st = m_session.options().reportStorage
             ? *m_session.options().reportStorage
@@ -241,6 +340,14 @@ void RunRecorder::archiveEvidenceBeforeCleanup() {
                                                     QStringLiteral("assets/wine_error_excerpt.log"));
         } else {
             recordIoFailure(excerptPath, writeErr);
+        }
+    }
+
+    if (hasFailureOrNotReady) {
+        const QString stdoutLog = m_session.sandbox().paths().logsDir + QStringLiteral("/app_stdout.log");
+        const QString stdoutExcerpt = extractLogTailRedacted(stdoutLog, 40, 4096);
+        if (!stdoutExcerpt.isEmpty()) {
+            m_session.result().appStdoutExcerpt = stdoutExcerpt;
         }
     }
 }

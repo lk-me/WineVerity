@@ -312,11 +312,30 @@ QJsonObject RunResult::toJson() const {
         {"evidence_index", evidenceIndex},
         {"summary", summary.toJson()},
     };
+    if (!aiDocAuthoring.isEmpty()) {
+        obj.insert(QStringLiteral("ai_doc_authoring"), aiDocAuthoring);
+    }
     if (!aiExploration.isEmpty()) {
         obj.insert(QStringLiteral("ai_exploration"), aiExploration);
     }
     if (!aiDiagnostics.isEmpty()) {
         obj.insert(QStringLiteral("ai_diagnostics"), aiDiagnostics);
+    }
+    if (!executionMode.isEmpty()) {
+        obj.insert(QStringLiteral("execution_mode"), executionMode);
+    }
+    obj.insert(QStringLiteral("trace_enabled"), traceEnabled);
+    if (!intentionalChanges.isEmpty()) {
+        obj.insert(QStringLiteral("intentional_changes"), toJsonArr(intentionalChanges));
+    }
+    if (!stressStepResults.isEmpty()) {
+        obj.insert(QStringLiteral("stress_step_results"), stressStepResults);
+    }
+    if (!startupErrorLogExcerpt.isEmpty()) {
+        obj.insert(QStringLiteral("startup_error_log_excerpt"), startupErrorLogExcerpt);
+    }
+    if (!appStdoutExcerpt.isEmpty()) {
+        obj.insert(QStringLiteral("app_stdout_excerpt"), appStdoutExcerpt);
     }
     return obj;
 }

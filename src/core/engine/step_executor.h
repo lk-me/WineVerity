@@ -25,6 +25,15 @@ struct StepExecutionContext {
     QHash<QString, QRect> boundRects;
     QString activeDocumentPath;
     QString lastDocumentFilename;
+    bool closeAndReopenExecuted = false;
+    bool documentClosedObserved = false;
+    bool closedBufferCleared = false;
+    bool documentReopenedObserved = false;
+    bool reopenedTargetMismatch = false;
+    QImage postCloseFrame;
+    QString postCloseTitle;
+    QString postReopenTitle;
+    double reopenFrameDiffRatio = -1.0;
     bool observedMenuOpened = false;
     bool observedMenuClosedAfterOpen = false;
     bool gracefulExitDispatched = false;

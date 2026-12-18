@@ -196,3 +196,119 @@
     4. `tests/acceptance/run_m2_acceptance.py`（HIGH 不可达阻断、真实 Win32 探针 3 控 1 批 + `stress_approved_controls` + IP-1/IP-2/IP-4 + `LOW` 导出、`--login-dialog` `PRIVACY_BLOCKED` 0 次 VLM 外发、Office HIGH `stress_hotkey_burst`）：ALL 4/4 PASSED。
   - 无 XCB 裁剪与部署验证：`-DWINEVERITY_BUILD_GUI=OFF -DWINEVERITY_ENABLE_XCB=OFF -DBUILD_TESTING=OFF` 零警告编过、`readelf -d` 无直接 `xcb` 依赖、`cmake --install` 完整安装全部 8 份模板（含 `apps/wps/writer.json`）及双架构 Win32 探针。
   - 待后续阶段验证项：M3 Windows 原生/VM 复测后端（DirectVNC/QEMU/VirtualBox/VMware 与 IP-5）、真机前台 `Xephyr` 桌面交互、以及 LoongArch64/ARM64 跨架构实机转译验证。
+
+---
+
+### 2026-12-17：第四轮复核四阶段全部落地（F1–F5 & T3/T4/T7 修复 + 产品规格 + 按应用回归包/离线固定压力回放 + Wine API 反向索引与原生 C 测试闭环）
+
+- **第一阶段 · 8 项缺陷反例先行修复（F1–F5、T3、T4、T7）**：
+  - **F1（零负载压测）**：`src/core/engine/stress_actions.cpp` 完整记录 `planned_count`、`min_required_count`、`dispatched_count`、`effective_response_count`、`actual_rate_hz`、`actual_duration_ms`、`stop_reason`、`recovered_responsive`、`recovery_ms`；零负载（`STRESS_ZERO_LOAD`）或低于最低负载门槛（`STRESS_LOAD_INSUFFICIENT`）拒绝判通过，保留已证实崩溃/恢复失败。
+  - **F2（动态探索 ID 碰撞丢失失败）**：`high_explorer.cpp` 对每次提案严格递增分配唯一 `TC-AI-EXP-NNN`；`run_recorder.cpp` 检测意外 `case_id` 冲突并显式告警保留（`DUPLICATE_CASE_ID_CONFLICT`），绝不静默覆盖失败。
+  - **F3（AI 断言替换与导出 LOW 失败）**：`high_explorer.cpp` 原样执行 `assert_window_responsive` / `assert_visible` 且拒绝未知动作；`TestCaseSpec::toJson()` 序列化补齐 `steps[].id/action`，打通 HIGH 发现 → 导出 → 关 AI → LOW 重新编译执行闭环。
+  - **F4（文档未重开仍通过）**：`document_actions.cpp` 与 `office.json` / `apps/wps/writer.json` 默认启用 `verify_ui_readback=true`，结合关闭态变化检查 + 剪贴板哨兵 `Ctrl+A`/`Ctrl+C` 回读，区分 `DOCUMENT_NOT_REOPENED_IN_UI` / `UI_READBACK_TOKEN_MISMATCH` / `UI_READBACK_UNAVAILABLE`；Win32 样本 `fixture_app.c` 补齐 `Ctrl+A`、`[closed]` 标题、`--no-reopen` 与 `--profile-menu` 反例开关。
+  - **F5（错误模板与登录前置条件）**：`plan_compiler.cpp` 拒绝未知显式模板（`UNKNOWN_PROFILE`）、缺失父模板（`MISSING_PARENT_PROFILE`）与继承环（`PROFILE_INHERITANCE_CYCLE`）；`gui_lifecycle.cpp` 与 `case_executor.cpp` 按正向证据判定 `OFFLINE_OR_LOGGED_IN` / `NEW_DOC_OPENED`，登录框活跃且 `login_strategy=skip` 时对非登录前用例实现 0 业务输入、0 误报缺陷。
+  - **T3（运行时覆盖进入冻结契约）**：`RunSession::applyRuntimeOverridesToFrozenPlan()` 将 `--ready-timeout-ms` 等覆盖值物化到 `plan.thresholds`、`steps[].params` 与 `plan.effective_overrides`，`ParityComparator` 逐项比对并标为 `NON_COMPARABLE` 且不计入 `first_divergence_case_id`。
+  - **T4（菜单整词匹配）**：`ui_actions.cpp` 英文按完整词/短语匹配、中文按边界别名匹配，拒绝 `Pro[file]` 与 `Re[new] membership` 误认。
+  - **T7（归档声明证据逐项校验）**：`ArchiveValidator` 区分 `reportReadable` / `evidenceComplete` / `comparable`，缺失任意已声明事件/截图/遥测文件时返回 `ARCHIVE_EVIDENCE_MISSING`。
+- **第二阶段 · 产品说明阅读、版本识别与 P0–P3 用例生成（`src/core/spec/requirements_spec.*`）**：
+  - 实现本地文档解析（`spec-extract`）、内容 SHA-256 指纹、版本范围核对、文档/版本变化增量标 `pending_review`、`doc_specified`/`windows_verified`/`inferred_unconfirmed` 分列约束、`confirmed`/`pending_review`/`conflict` 审核状态、P0–P3 草稿用例生成以及计划覆盖度核查（`spec-check` 与报告渲染）。
+  - 为试点应用建立 `profiles/apps/utility_fixture/main/requirements.json` 与 `profiles/apps/wps/writer/requirements.json`（与表格/演示分档且不污染 Profile 自动发现）。
+- **第三阶段 · 按应用版本化回归包与离线固定压力回放（`src/core/regression/regression_pack.*`）**：
+  - 每次运行自动在 `replay_bundle/` 输出 `regression_manifest.json`，含压测时自动输出基于语义目标的 `stress_recipe.json` 与 `stress_result.json`。
+  - 实现 `archive-regression`（按 `<app_id>/<entry_id>/<app_build>/<run_id>` 追加归档、绝不自动覆盖已审批基线）、`approve-baseline`（拒绝未完成/零负载/诊断追踪跑）与独立离线模式 `FixedStressReplay`（`replay-stress`，不改动 `LOW`/`HIGH` 契约、支持控件位置变化后按语义重定位、禁止新增 AI 动作）。
+- **第四阶段 · Wine API 反向索引、原生格式 Wine C 测试与变更驱动选测（`src/core/wine_trace/wine_call_index.*` + `tests/wine_native/`）**：
+  - 正常跑与限量诊断追踪跑（`--trace-wine-api --trace-modules ...`）严格分离：正常跑写 `not_collected` 零伪造；诊断跑启用 `+relay,+timestamp` 解析脱敏归属并输出 `wine_calls.jsonl` 与 `wine_tests.json`，对比时以 `DIAGNOSTIC_TRACE_TIMING_EXCLUDED` 排除时延，且未经原生 Windows 实测对照严禁标为 `confirmed_wine_compat_bug`。
+  - 新增符合上游 Wine `include/wine/test.h` 格式、零应用依赖的 `user32_menu_focus_test.c`（17/17 PASS）与 `kernel32_doc_roundtrip_test.c`（21/21 PASS），以及 `select-regression` 变更驱动快速选测命令。
+- **端到端验证**：
+  - 新增 4 套 QtTest 单元测试（`test_round4_f1_f5_t3_t4_t7`、`test_phase2_requirements_spec`、`test_phase3_regression_pack`、`test_phase4_wine_index`），全部通过；
+  - 新增真实 Wine 10.0 验收脚本 `tests/acceptance/run_round4_phase1_acceptance.py`（7/7 PASS）与双试点闭环演示 `tests/acceptance/run_round4_pilot_demo.py`（7/7 PASS：工具类菜单压测 + 办公/WPS 文档读写压测，完成规格检查 → 归档审批 → 诊断追踪 → 变更选测 → 原生 Wine C 测试 → 离线历史配方回放 → 新旧对比零分歧）。
+
+---
+
+### 2026-12-17（第五轮复核修复 · R1–R9 全部落地与真实 Wine 10.0 全闭环验收）
+
+按第五轮复核清单先补充失败复现反例套（`tests/unit/test_round5_r1_r4.cpp`、`tests/unit/test_round5_r5_r9.cpp`），逐项验证先红后绿并完成全部修复与真实 Wine 10.0 端到端闭环：
+
+- **P0 修复（R1–R4）**：
+  - **R1（基线审批硬校验与原子切换）**：`src/core/regression/regression_pack.cpp` `approveBaseline()` 严拒 `FAIL`/`INCOMPLETE`/`CONDITIONAL_PASS`、诊断追踪跑及缺失/损坏/空数组/未达负载/恢复失败的压测产物，通过后晋升 `candidate_stress_recipe -> approved_fixed_recipe` 并以临时文件 + `std::rename` 原子更新指针与索引，失败时原基线指针/索引零改动。
+  - **R2（固定压测可比性与回归拦截门禁）**：`compileFixedStressPlan()` 完整冻结并保留源运行的 `required`、`depends_on`、`requires`、`stress_profile`、`timeout_ms` 与实际生效的 `target_descriptors`；`ParityComparator` 新增 `--cases <csv>` 定向比较与 `regression_gate_passed`，任一目标缺失或 `NON_COMPARABLE` 均阻断放行，注入卡死稳定归类 `DIVERGED_B_FAIL`。
+  - **R3（单调时钟限速限次与响应分离）**：`src/core/engine/stress_actions.cpp` 统一引入单调时钟 `StressPacer`，按绝对时隙调度并严格受 `planned_count` / `duration_ms` 双上限约束、落后跳过过期时隙（1 Hz × 1 s 严格派发 1 次，实机双按钮工具 36/36、办公 45/45 零失控）；分离焦点完好计数（`focus_intact_count`）与可观察响应探针（`observed_feedback_probes` / `responsive_feedback_probes`）。
+  - **R4（文档关闭失效与错文件校验）**：`src/core/engine/document_actions.cpp` 在 `Ctrl+W` 后增加主动剪贴板哨兵探针核验旧内容确实离开编辑区（`DOCUMENT_CLOSE_NOT_VERIFIED` / `CLOSE_STATE_UNOBSERVABLE`），并在 `Ctrl+O` 后校验目标文件名（`WRONG_DOCUMENT_REOPENED`），彻底拦截 `--no-close --no-reopen` 旧编辑区残留与 `--wrong-reopen`。
+- **P1 修复（R5–R9）**：
+  - **R5（离线回放护栏与多控件均衡重定位）**：分离 `candidate_stress_recipe` 与 `approved_fixed_recipe`，启动前严格校验 `allow_offline_replay`、`audit_status`、`recipe_sha256`、`app_id` 与 `entry_id`（不匹配或禁用时 0 派发阻断，显式验证新版提供 `--allow-target-override`）；保存全部语义目标及顺序，逐一唯一重定位并统计 `per_target_counts`（缺失或歧义直接阻塞）。
+  - **R6（逐模块覆盖核算与动态消费选测）**：`src/core/wine_trace/wine_call_index.cpp` 按模块逐一计算 `uncovered_modules` 与 `candidate_only_modules`（混合变更 `user32+dwrite` 稳定触发 `escalation_required=true`），配方严格解析自当前 `approved_baseline.json` 指针（`selected_approved_baselines`）；试点脚本直接消费 `select-regression` 输出，取消硬编码。
+  - **R7（Wine `+relay` 时钟对齐与调用栈配对）**：`L1Sandbox` 在诊断模式下经沙箱只读覆盖 `user.reg` 注入 Wine 官方 `RelayInclude`（不改动只读模板目录，将 ~909 MB 启动噪音压至 ~0.6–3.6 MB 且 `log_truncated=false`）；`StepExecutor`/`RunRecorder` 统一使用与 Wine 10.0 `+timestamp` 同源的 `CLOCK_MONOTONIC_RAW`；`WineCallIndex` 用每线程调用栈配对 `Call`/`Ret`（缺返回留 `unknown_no_ret`），移除未命中时回填全部用例逻辑，严格区分 `has_candidate_native_test` 与 `minimal_repro_extracted`，并验证固定压测配方诊断模式准确归属 `TC-UTL-002`、`TC-UTL-004`、`TC-OFF-001`、`TC-OFF-003`。
+  - **R8（产品规格严格身份绑定与变更同步）**：`RequirementsSpecManager::discoverForEntry()` 强制校验应用+入口（支持显式 `app_aliases`/`entry_aliases`，阻止 `acme-calculator` 借通用模板带入他品说明）；新增真实源码文档 `docs/products/{utility_fixture_spec,wps_writer_help}.md` 及对应 SHA-256 与 CMake 安装规则；顶层版本冲突或来源文件漂移强制受影响条款进入 `pending_review`（`confirmed_covered=0`）；接入 `wineverity-cli spec-sync` 并在计划与报告中分列 `planned_linked_ids` / `executed_passed_ids`。
+  - **R9（稳定语义动态用例 ID 与强制语义重定位）**：`HighIntensityExplorer` 按动作+语义目标+断言哈希生成稳定 `TC-AI-{CLK,KEY,RESP,VIS}-<hex6>`（保留同轮重复提案 `-2/-3` 去重保护 F2），所有已执行动态契约原子写入 `replay_bundle/dynamic_cases.json` 供 `ParityComparator` 比对；`UiActions::click()` 对声明语义目标的点击强制经控件探针唯一重定位并检验点击后响应，目标丢失/探针不可用时 0 点击阻塞、绝不回退旧坐标。
+- **全量验证结果（Debian 13 trixie `x86_64` · GCC 14.2.0 · Qt 5.15.15 · Wine 10.0 · Xvfb · bwrap）**：
+  - 声明验证边界：实机运行基于 Wine 10.0、Xvfb、x86 Win32 双控件工具/办公样本与本地模拟 AI 服务；Qt 模拟驱动单测另行独立覆盖；**未验证**真实商业 WPS 闭环、真实云端大模型、原生 Windows 基线或跨架构（LoongArch64/ARM64）运行。
+  - `python3 scripts/validate_profiles.py`：8 份模板、30 条用例、38 个动作契约全部通过。
+  - `build/m1c`（GUI + XCB + 全部前后端单元测试）：**16/16 CTest 100% 通过**（含新增 `test_round5_r1_r4` [6/6]、`test_round5_r5_r9` [7/7] 与 `test_gui_workbench`，耗时 114.54s）。
+  - `build/cli-noxcb`（无 GUI / 无 XCB）：零警告编译通过，`readelf -d` 确认无 `libxcb` 与 `Qt5Widgets` 直接依赖；`cmake --install` 完整安装全部模板、`requirements.json`、`docs/products/*.md` 与双架构 Win32 探针。
+  - 真实 Wine 10.0 端到端全套验收零残留通过（`/tmp/wv-sandbox-*` 与 `/tmp/wv-wine-native-*` 均为空）：
+    1. `tests/acceptance/run_round4_pilot_demo.py`：**7/7 PASS**（R8 审阅/同步同一规格 → 双按钮工具 `36/36` [`Ping Action` 18/18 + `Second Action` 18/18] 与办公 `45/45` 归档审批 + R1 拒绝 `--profile-menu` FAIL 审批 → R7 `CLOCK_MONOTONIC_RAW` 诊断归属 `TC-UTL-002`/`TC-UTL-004`/`TC-OFF-001`/`TC-OFF-003` → R6 混合 `user32+dwrite` 告警并动态选测 → 原生 Wine C 测试 0 失败 → 离线固定压测含双按钮位移重定位 `MATCH_PASS`/`rule_comparable=True`/`gate_passed=True` → 注入 `WV_FIXTURE_HANG_AFTER_CLICKS=18` 卡死捕获 `DIVERGED_B_FAIL` 且 `regression_gate_passed=False` 拦截放行）；
+    2. `tests/acceptance/run_round4_phase1_acceptance.py`：**7/7 PASS**（含 R4 `--no-close --no-reopen` / `--wrong-reopen` 与 R9 `--shift-buttons` 离线 LOW 语义重定位）；
+    3. `tests/verify_probe_and_fixture.py`：PASS；
+    4. `tests/acceptance/run_m2_acceptance.py`：**4/4 PASS**；
+    5. `tests/acceptance/run_m1b_domain_acceptance.py`：**5/5 PASS**。
+
+---
+
+### 2026-12-17（第六轮复核修复 · R1–R9 深度反例闭环与真实 Wine 10.0 全量复验）
+
+按第六轮复核清单分两批先补失败反例套（`tests/unit/test_round6_batch1.cpp` [4/4 先红]、`tests/unit/test_round6_batch2.cpp` [5/5 先红]），逐项修复并复验全绿：
+
+- **第一批 P0（R1、R2、R4、R5 · 防止误放行与错派发）**：
+  - **R1（同运行全证据交叉校验与事务回滚）**：`src/core/regression/regression_pack.cpp` `approveBaseline()` 在改动任何文件前先核验 `regression_manifest.json`、`result.json`、冻结 `plan`、`stress_recipe.json`、`stress_result.json` 与 `regression_index.json` 可读且同属同一 `run_id` 与应用/入口/版本；核对配方 `source_run_id` 与规范 SHA-256，从冻结计划独立重算总预算及逐目标配额/下限（拒绝自报降低门槛或缺失 `per_target_counts`）；提交前校验全部备份可读，任一写入失败自动全量回滚。
+  - **R2（全选中目标均需 `MATCH_PASS` + 保留筛选参数）**：`src/core/parity/parity_comparator.{h,cpp}` 单列 `common_fail_cases`，要求选中目标集合非空、完整可比且逐项 `MATCH_PASS` 才允许 `regression_gate_passed=true`（`MATCH_PASS` 与 `MATCH_FAIL` 并存时阻断放行）；`StressRecipeStep` 与 `compileFixedStressPlan()` 完整保留 `target_name`/`target_role`/`target_class` 筛选参数以维持可比性。
+  - **R4（剪贴板哨兵未更新不得充当关闭证明）**：`src/core/engine/document_actions.cpp` 区分 `sentinel_unchanged`/`copy_failed`/`stale_token_detected`/`replaced_without_token`，剪贴板未更新时绝不视为关闭证据，须凭独立的标题/画面关闭态变化或非旧标记替换确认关闭（明确未关闭判 `FAIL/DOCUMENT_CLOSE_NOT_VERIFIED`，证据不足判 `BLOCKED/CLOSE_STATE_UNOBSERVABLE`）；并在关闭探针按键（`Ctrl+A`/`Ctrl+C`）之后重新采集可比基线帧与标题，避免选区高亮冒充重开信号。
+  - **R5（强制身份/版本/摘要校验与预算覆盖预检）**：`loadAndAuditStressRecipe()` 强制校验非空 `app_id`、`entry_id`、`app_build` 及 64 位合法十六进制 `recipe_sha256`（缺字段或跨版本未显式 `--allow-target-override` 均 0 派发阻塞）；`stress_approved_controls` 与 `loadAndAuditStressRecipe()` / `approveBaseline()` 禁止 `planned_count < target_count` 留出零配额目标（返回 `STRESS_BUDGET_INSUFFICIENT_FOR_TARGETS`）。
+- **第二批 P1（R3、R6、R7、R8、R9 · 压测口径、变更选测、调用归属、规格同步与点击业务效果）**：
+  - **R3（起点间距防突发补发与观察窗口速率口径）**：`src/core/engine/stress_actions.cpp` `StressPacer` 按实际发送起点记录间隔（`min/max/avg_interval_ms`），超时时隙跳过并对下次派发施加 85% 最小起点间隔约束（10 Hz 下首帧延迟 190 ms 不再触发 6 ms 密集补发）；区分 `driver_active_ms`、`actual_duration_ms` 与 `observation_window_ms`，单次派发标明 `has_adjacent_interval=false` 并按完整观察窗口计算有效速率（1 Hz × 1 s 耗时 62 ms 不再畸变为 16.13 Hz）。
+  - **R6（选测前复用配方审计、跨模块重命名双路径与精准执行 C 测试）**：`src/core/wine_trace/wine_call_index.cpp` `selectRegressionForChangedFiles()` 复用 `RegressionPack::loadAndAuditStressRecipe()` 校验已审批配方，截断/空步骤/摘要不符配方绝不入选并去重触发升级；`collectChangedFilesFromGit()` 改用 `git -c core.quotepath=false diff --name-status -M` 同时返回重命名/复制的新旧路径；`tests/wine_native/build_and_run_wine_tests.sh` 支持按参数精准编译并仅执行选中的本地 Wine C 测试。
+  - **R7（按触发 API 精确归属业务步骤与未对齐时钟保候选）**：`parseWineRelayLog()` 在 `!monotonicClockAligned` 或非 `business` 进程角色时一律保留 `evidence_status="candidate"`；`buildWineTestsDocument()` 先按 `triggerApiPrefixes` 过滤记录再提取 `linked_case_ids`/`linked_step_ids`/`linked_requirement_ids` 并输出 `matched_call_links` 元组（杜绝同模块 `GetTickCount` 串入文件读写测试）；试点演示将办公固定压测（`TC-OFF-005`）诊断追踪纳入常规验收。
+  - **R8（全字段增量同步、显式规格身份核对与正确 PDF 映射）**：`src/core/spec/requirements_spec.{h,cpp}` `detectDocOrVersionChanges()` 覆盖前置条件、适用版本、优先级、分类、操作、预期断言与禁止动作全字段对比，新条款自动追加并进入 `pending_review`；`evaluatePlanCoverage()` 对显式 `--requirements` 同样核验产品与入口身份（`product_identity_matched=false` 时 0 条 `confirmed_covered_ids`）；修正 `run_round4_pilot_demo.py` 中 PDF 需求映射为 `TC-OFF-003` 并补充 `--corrupt-pdf` 真实 Wine 复测确认失败项不进入 `executed_passed_ids`。
+  - **R9（区分点击送达与业务生效、跳过探测记录未知）**：`profiles/action_registry.json` 与 `src/core/engine/ui_actions.cpp` 为 `click` 增加 `expect_title_change`/`expected_title_regex`/`require_observable_effect` 可选断言及 `effect_verification_scope`；跳过 `window_ping` 时输出 `post_click_ping_status="unknown_skipped"` 与 `post_click_responsive=null`（不再默认写 `true`）；`HighIntensityExplorer` 在 HIGH 探索点击产生可观察标题/画面变化时自动向导出的 LOW 用例写入业务断言（无业务变化者单列 `dispatch_only_unverified_cases`），离线 LOW 回放 `--noop-ping` 样本稳定拦截 `CLICK_NO_OBSERVABLE_EFFECT`。
+- **全量验证结果（Debian 13 trixie `x86_64` · GCC 14.2.0 · Qt 5.15.15 · Wine 10.0 · Xvfb · bwrap）**：
+  - 验证边界声明：实机运行基于 Wine 10.0、Xvfb、x86 Win32 样本与本地模拟 AI 服务；**未验证**真实商业 WPS、真实云端模型、原生 Windows 或跨架构运行。
+  - `python3 scripts/validate_profiles.py`：8 份模板、30 条用例、38 个动作校验通过。
+  - `build/m1c`（GUI + XCB）：**18/18 CTest 100% 通过**（含新增 `test_round6_batch1`、`test_round6_batch2`，耗时 140.47s）。
+  - `build/cli-noxcb`（无 GUI / 无 XCB）：零警告编过，`readelf -d` 确认无 `xcb` 与 `Qt5Widgets` 直接依赖；`cmake --install` 产物完整；`/tmp` 零残留。
+  - 真实 Wine 10.0 全套验收（23/23 + 探针冒烟全绿）：
+    1. `tests/acceptance/run_round4_phase1_acceptance.py`：**7/7 PASS**（新增 `--no-close --no-reopen --drop-first-copy` 与 `--shift-buttons --noop-ping` 真实 Wine 反例拦截）；
+    2. `tests/acceptance/run_round4_pilot_demo.py`：**7/7 PASS**（新增 R8 `--corrupt-pdf` 排除、R1 审批前后指针核对、R2 混合 `MATCH_PASS`+`MATCH_FAIL` 拦门禁、R5 缺字段跨应用零派发、R7 办公压测 `TC-OFF-005` 诊断、R6 单模块 `user32` 精准仅跑单测 + 多模块选测 + 注入卡死 `DIVERGED_B_FAIL` 正反对照）；
+    3. `tests/acceptance/run_m2_acceptance.py`：**4/4 PASS**；
+    4. `tests/acceptance/run_m1b_domain_acceptance.py`：**5/5 PASS**；
+    5. `tests/verify_probe_and_fixture.py`：**PASS**。
+
+---
+
+### 2026-12-17（UI v0.2.0 苹果特效工作台、自动图标生成与桌面打包发布）
+
+- **苹果 macOS 特效 UI 升级（`src/gui/theme/` + `src/gui/widgets/`）**：
+  - `src/gui/theme/apple_theme.{h,cpp}`：实现 macOS Sonoma/Sequoia 风格浅色/深色（`Light` / `Dark`）双外观热切换，支持圆角毛玻璃高光卡片（`AppleCard` + `QGraphicsDropShadowEffect` 柔和阴影）、半透明侧边栏胶囊导航（`AppleNavButton`）、苹果蓝/红主操作胶囊按钮、超细悬浮滚动条与苹果 HIG 适配分级色板（同步修复深色模式树表分组头配色）。
+  - `src/gui/widgets/apple_widgets.{h,cpp}`：实现自定义绘制半透明磨砂顶部工具栏（`AppleGlassHeader`，含三色信号灯实时运行脉冲动画与品牌图标）、平滑 `OutCubic` 淡入切页容器（`AppleAnimatedStack`）。
+  - `src/gui/widgets/regression_spec_widget.{h,cpp}` & `parity_compare_widget.{h,cpp}`：将第四–六轮产品规格提取/覆盖度核查、按应用归档与基线审批、离线固定压测回放、Wine `+relay` 诊断追踪开关与变更驱动选测，以及 `--cases` 对比门禁（`regression_gate_passed` / `common_fail_cases`）完整接入 GUI 工作台。
+- **自动图标生成（`src/gui/theme/app_icon.{h,cpp}` + `scripts/generate_icons.py`）**：
+  - 基于纯 Qt5 `QPainter` 与矢量 SVG 自动生成苹果圆角矩形（Squircle）蓝紫渐变玻璃盾牌对勾图标；支持 `wineverity --export-icon <size> <path>` 无头导出，`scripts/generate_icons.py` 自动产出 `assets/icons/wineverity.svg`、`assets/icons/wineverity.png` 及全套 `hicolor/{16..512}/apps/wineverity.png`。
+- **可执行 `.desktop` 文件与自动化打包（`packaging/wineverity.desktop` + `packaging/build_package.sh`）**：
+  - `CMakeLists.txt` 增补 `.desktop` 与 `hicolor`/pixmaps 图标安装规则；
+  - `packaging/build_package.sh` 一键完成 Release 构建、图标自动生成、`desktop-file-validate` 零提示校验、生成 Debian 安装包 `dist/wineverity_0.2.0_amd64.deb`（含 `postinst`/`postrm` 刷新桌面与图标缓存）、便携包 `dist/wineverity-0.2.0-linux-amd64.tar.gz` 与可直接双击运行的可执行 `dist/WineVerity.desktop`（`chmod 0755`）。
+- **验证**：`test_gui_workbench` **13/13 PASS**（Xvfb + offscreen 双通过，含新增苹果主题/图标/选测单测）；在 Xvfb 下实拍浅色/深色窗口并肉眼复核无截断无错位；解压 `.deb` 复测 `wineverity --version`、`wineverity-cli --version` 与便携包启动均通过。
+
+---
+
+### 2026-12-17（默认 Debian 10 `glibc <= 2.28` / Qt 5.11.3 兼容编译链与 Debian 11 虚拟机部署）
+
+- **参考方案**：对齐 `/home/mecry/文档/问题记录/exe自安装Wine容器/scripts/package-debian` 与 `scripts/debian-package.md`，在 `amd64` 架构默认以 Debian 10（`buster`，`glibc <= 2.28`，Qt 5.11.3）作为编译与打包基线。
+- **源码 Qt 5.11.3 / glibc 2.28 兼容修复**：
+  - 新增 `src/core/util/qt_compat.h`（统一 `wv::kSkipEmptyParts` 与 `wv::toQSet`），替换 7 处 `Qt::SkipEmptyParts` 与 1 处 `QSet` 迭代器构造；
+  - 补齐 Qt 5.11 下必需的 `<QHash>`、`<QDateTime>`、`<QVariant>` 头文件，并在 `src/core/CMakeLists.txt` 显式链接 `Threads::Threads`（解决 glibc 2.28 下 `libpthread` 独立分库链接）。
+- **Debian 10 工具链、预设与打包门禁**：
+  - 新增 `packaging/prepare_debian10_sdk.sh`：免 `root` 在 `~/.cache/wineverity/debian10-sdk` 准备 `conda-forge` C++17 工具链（`gcc/g++`、`sysroot_linux-64=2.28`、`patchelf`、`pkg-config`）与官方 `archive.debian.org` Debian 10 Qt 5.11.3 + XCB 1.13 sysroot（SHA-256 校验、相对符号链接改写、`qt5-moc`/`pkg-config-debian10` 隔离包装）；
+  - 新增 `packaging/debian10_toolchain.cmake`、`CMakePresets.json`（默认 `debian10-release`）与 `packaging/DEBIAN10_BUILD.md`；
+  - 升级 `packaging/build_package.sh`：默认执行 Debian 10 编译，随 `.deb` 打包 `/usr/lib/wineverity/cxx/{libstdc++.so.6,libgcc_s.so.1}` 并通过 `patchelf --force-rpath` 设置 `RPATH`，强制执行纯 Qt 5 链接校验与全部 ELF `GLIBC <= 2.28` 门禁，导出 `runtime-packages.tsv`、`debian10-sysroot-packages.tsv`、`DEBIAN/md5sums` 及 `.sha256`；便携包同步附带 Debian 10 轻量 XCB 兼容库以支持免 `root` 即开即用。
+- **验证与部署**：
+  - ELF 门禁校验：`wineverity`、`wineverity-cli`、`libstdc++.so.6` 最高仅要求 **`GLIBC_2.17`**，`libgcc_s.so.1` 为 **`GLIBC_2.14`**，便携包 `libxcb-*` 最高 `GLIBC_2.14`；
+  - 宿主机全量 CTest 回归：**18/18 PASS**；
+  - 拷贝并实机验证于本机 Debian 11 虚拟机（`exe-harbor-debian11`，`GLIBC 2.31` + `Qt 5.15.2`）：`.deb` / `.tar.gz` SHA-256 通过、`ldd` 零缺失库、`wineverity-cli probe-host` 通过、`Xvfb` 真实 X11 GUI 启动存活通过，并已生成可直接双击的 `/home/loongson/桌面/WineVerity.desktop`。

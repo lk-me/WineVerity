@@ -13,10 +13,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define ID_BTN_CLOSE 1001
-#define ID_BTN_PING  1002
-#define ID_EDIT_DOC  1003
-#define ID_EDIT_URL  1004
+#define ID_BTN_CLOSE  1001
+#define ID_BTN_PING   1002
+#define ID_EDIT_DOC   1003
+#define ID_EDIT_URL   1004
+#define ID_BTN_SECOND 1005
 #define ID_TIMER_LEAK 2001
 #define ID_TIMER_SPLASH 2002
 #define ID_TIMER_GROW 2003
@@ -42,9 +43,20 @@ typedef struct {
     BOOL corner_indicator;
     BOOL corner_lit;
     BOOL format_menu;
+    BOOL profile_menu;
+    BOOL no_close;
+    BOOL no_reopen;
+    BOOL wrong_reopen;
+    BOOL drop_first_copy;
+    BOOL dropped_first_copy;
+    BOOL noop_ping;
+    BOOL shift_buttons;
     BOOL corrupt_save;
     BOOL corrupt_pdf;
     BOOL service_listen;
+    BOOL hang_triggered;
+    DWORD hang_after_clicks;
+    DWORD hang_after_hotkeys;
     DWORD grow_after_ms;
     DWORD leak_mb_per_tick;
     wchar_t title[256];
@@ -52,6 +64,7 @@ typedef struct {
     wchar_t args_log_path[MAX_PATH];
     wchar_t last_http_body[512];
     DWORD click_count;
+    DWORD second_click_count;
     DWORD tab_count;
     DWORD hotkey_count;
     HWND hwnd_edit;
@@ -345,11 +358,18 @@ static void office_save_doc(HWND hwnd) {
         utf8[0] = '\0';
     }
     if (write_minimal_docx(path, utf8)) {
-        SetWindowTextW(hwnd, L"WineVerity Office Fixture [saved]");
+        SetWindowTextW(hwnd, L"WineVerity Office Fixture [saved: wv_roundtrip.docx]");
     }
 }
 
 static void office_open_doc(HWND hwnd) {
+    if (g_state.wrong_reopen) {
+        if (g_state.hwnd_edit) {
+            SetWindowTextW(g_state.hwnd_edit, L"WRONG_OTHER_DOCUMENT_CONTENT");
+        }
+        SetWindowTextW(hwnd, L"WineVerity Office Fixture [reopened: wrong_other.docx]");
+        return;
+    }
     wchar_t path[MAX_PATH];
     if (!build_task_win_path(L"WV_TASK_DOCS_DIR", L"C:\\wv_docs", L"wv_roundtrip.docx", path, MAX_PATH)) {
         return;
@@ -359,7 +379,7 @@ static void office_open_doc(HWND hwnd) {
         if (g_state.hwnd_edit) {
             SetWindowTextW(g_state.hwnd_edit, wbuf);
         }
-        SetWindowTextW(hwnd, L"WineVerity Office Fixture [reopened]");
+        SetWindowTextW(hwnd, L"WineVerity Office Fixture [reopened: wv_roundtrip.docx]");
     }
 }
 
@@ -532,20 +552,29 @@ static LRESULT CALLBACK fixture_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
     case WM_CREATE: {
         HINSTANCE inst = GetModuleHandleW(NULL);
         if (g_state.mode == MODE_NORMAL) {
+            int ping_x = g_state.shift_buttons ? 20 : 20;
+            int ping_y = g_state.shift_buttons ? 152 : 64;
+            int sec_x  = g_state.shift_buttons ? 280 : 145;
+            int sec_y  = g_state.shift_buttons ? 152 : 64;
             CreateWindowW(L"STATIC",
                           L"WineVerity P0 Windows GUI Fixture Ready",
                           WS_CHILD | WS_VISIBLE,
-                          20, 20, 380, 24,
+                          20, 20, 400, 24,
                           hwnd, NULL, inst, NULL);
             CreateWindowW(L"BUTTON",
                           L"Ping Action",
                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                          20, 64, 120, 32,
+                          ping_x, ping_y, 115, 32,
                           hwnd, (HMENU)(INT_PTR)ID_BTN_PING, inst, NULL);
+            CreateWindowW(L"BUTTON",
+                          L"Second Action",
+                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                          sec_x, sec_y, 125, 32,
+                          hwnd, (HMENU)(INT_PTR)ID_BTN_SECOND, inst, NULL);
             CreateWindowW(L"BUTTON",
                           L"Close",
                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                          160, 64, 120, 32,
+                          285, 64, 100, 32,
                           hwnd, (HMENU)(INT_PTR)ID_BTN_CLOSE, inst, NULL);
         } else if (g_state.mode == MODE_OFFICE_EDITOR) {
             CreateWindowW(L"STATIC",
@@ -651,13 +680,28 @@ static LRESULT CALLBACK fixture_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
         }
-        if (LOWORD(wparam) == ID_BTN_PING || LOWORD(wparam) == ID_MENU_FILE_STATUS) {
+        if (LOWORD(wparam) == ID_BTN_PING || LOWORD(wparam) == ID_BTN_SECOND || LOWORD(wparam) == ID_MENU_FILE_STATUS) {
+            if (LOWORD(wparam) == ID_BTN_PING && g_state.noop_ping) {
+                return 0;
+            }
             g_state.click_count += 1;
-            wchar_t status[128];
+            if (LOWORD(wparam) == ID_BTN_SECOND) {
+                g_state.second_click_count += 1;
+            }
+            wchar_t status[160];
             _snwprintf(status, sizeof(status) / sizeof(status[0]),
-                       L"%ls [clicks=%lu]", g_state.title, (unsigned long)g_state.click_count);
+                       L"%ls [clicks=%lu, second=%lu]",
+                       g_state.title,
+                       (unsigned long)g_state.click_count,
+                       (unsigned long)g_state.second_click_count);
             status[(sizeof(status) / sizeof(status[0])) - 1] = L'\0';
             SetWindowTextW(hwnd, status);
+            if (!g_state.hang_triggered
+                && g_state.hang_after_clicks > 0
+                && g_state.click_count >= g_state.hang_after_clicks) {
+                g_state.hang_triggered = TRUE;
+                Sleep(15000);
+            }
             return 0;
         }
         break;
@@ -786,6 +830,24 @@ static void parse_cli(int argc, wchar_t **argv) {
             g_state.corner_indicator = TRUE;
         } else if (wcscmp(argv[i], L"--format-menu") == 0) {
             g_state.format_menu = TRUE;
+        } else if (wcscmp(argv[i], L"--profile-menu") == 0) {
+            g_state.profile_menu = TRUE;
+        } else if (wcscmp(argv[i], L"--no-close") == 0) {
+            g_state.no_close = TRUE;
+        } else if (wcscmp(argv[i], L"--no-reopen") == 0) {
+            g_state.no_reopen = TRUE;
+        } else if (wcscmp(argv[i], L"--wrong-reopen") == 0) {
+            g_state.wrong_reopen = TRUE;
+        } else if (wcscmp(argv[i], L"--drop-first-copy") == 0) {
+            g_state.drop_first_copy = TRUE;
+        } else if (wcscmp(argv[i], L"--noop-ping") == 0) {
+            g_state.noop_ping = TRUE;
+        } else if (wcscmp(argv[i], L"--shift-buttons") == 0) {
+            g_state.shift_buttons = TRUE;
+        } else if (wcscmp(argv[i], L"--hang-after-clicks") == 0 && i + 1 < argc) {
+            (void)parse_u32_bounded(argv[++i], 10000u, &g_state.hang_after_clicks);
+        } else if (wcscmp(argv[i], L"--hang-after-hotkeys") == 0 && i + 1 < argc) {
+            (void)parse_u32_bounded(argv[++i], 10000u, &g_state.hang_after_hotkeys);
         } else if (wcscmp(argv[i], L"--grow-after-ms") == 0 && i + 1 < argc) {
             (void)parse_u32_bounded(argv[++i], 60000u, &g_state.grow_after_ms);
         } else if (wcscmp(argv[i], L"--delay-ms") == 0 && i + 1 < argc) {
@@ -805,6 +867,25 @@ static void parse_cli(int argc, wchar_t **argv) {
                     (sizeof(g_state.args_log_path) / sizeof(g_state.args_log_path[0])) - 1);
             g_state.args_log_path[(sizeof(g_state.args_log_path) / sizeof(g_state.args_log_path[0])) - 1] = L'\0';
         }
+    }
+    /* Optional runtime fault/layout injection env vars (keeps .deb payload SHA-256 identical for Wine parity tests) */
+    wchar_t env_buf[64];
+    if (GetEnvironmentVariableW(L"WV_FIXTURE_SHIFT_BUTTONS", env_buf, 64) > 0 && wcscmp(env_buf, L"1") == 0) {
+        g_state.shift_buttons = TRUE;
+    }
+    if (GetEnvironmentVariableW(L"WV_FIXTURE_DROP_FIRST_COPY", env_buf, 64) > 0 && wcscmp(env_buf, L"1") == 0) {
+        g_state.drop_first_copy = TRUE;
+    }
+    if (GetEnvironmentVariableW(L"WV_FIXTURE_NOOP_PING", env_buf, 64) > 0 && wcscmp(env_buf, L"1") == 0) {
+        g_state.noop_ping = TRUE;
+    }
+    if (GetEnvironmentVariableW(L"WV_FIXTURE_HANG_AFTER_CLICKS", env_buf, 64) > 0) {
+        DWORD v = 0;
+        if (parse_u32_bounded(env_buf, 10000u, &v)) g_state.hang_after_clicks = v;
+    }
+    if (GetEnvironmentVariableW(L"WV_FIXTURE_HANG_AFTER_HOTKEYS", env_buf, 64) > 0) {
+        DWORD v = 0;
+        if (parse_u32_bounded(env_buf, 10000u, &v)) g_state.hang_after_hotkeys = v;
     }
 }
 
@@ -882,6 +963,11 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
                      && AppendMenuW(hDropMenu, MF_SEPARATOR, 0, NULL)
                      && AppendMenuW(hDropMenu, MF_STRING, ID_MENU_FILE_STATUS, L"&Paragraph...")
                      && AppendMenuW(hMenuBar, MF_POPUP, (UINT_PTR)hDropMenu, L"&Format");
+            } else if (g_state.profile_menu) {
+                ok = AppendMenuW(hDropMenu, MF_STRING, ID_MENU_FILE_STATUS, L"Re&new membership")
+                     && AppendMenuW(hDropMenu, MF_SEPARATOR, 0, NULL)
+                     && AppendMenuW(hDropMenu, MF_STRING, ID_MENU_FILE_STATUS, L"&Settings")
+                     && AppendMenuW(hMenuBar, MF_POPUP, (UINT_PTR)hDropMenu, L"Pro&file");
             } else {
                 ok = AppendMenuW(hDropMenu, MF_STRING, ID_MENU_FILE_STATUS, L"&Status\tCtrl+I")
                      && AppendMenuW(hDropMenu, MF_SEPARATOR, 0, NULL)
@@ -901,9 +987,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     }
 
     int width = (g_state.mode == MODE_SPLASH_EXIT) ? 260
-              : (g_state.mode == MODE_OFFICE_EDITOR || g_state.mode == MODE_BROWSER_MOCK) ? 620 : 440;
+              : (g_state.mode == MODE_OFFICE_EDITOR || g_state.mode == MODE_BROWSER_MOCK) ? 620 : 460;
     int height = (g_state.mode == MODE_SPLASH_EXIT) ? 140
-               : (g_state.mode == MODE_OFFICE_EDITOR || g_state.mode == MODE_BROWSER_MOCK) ? 430 : 250;
+               : (g_state.mode == MODE_OFFICE_EDITOR || g_state.mode == MODE_BROWSER_MOCK) ? 430 : 260;
     HWND hwnd = CreateWindowExW(0,
                                 wc.lpszClassName,
                                 g_state.title,
@@ -924,11 +1010,23 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
         if (msg.message == WM_KEYDOWN) {
             BOOL ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             if (g_state.mode == MODE_OFFICE_EDITOR && ctrl) {
+                if (msg.wParam == 'A') {
+                    if (g_state.hwnd_edit) {
+                        SetFocus(g_state.hwnd_edit);
+                        SendMessageW(g_state.hwnd_edit, EM_SETSEL, 0, -1);
+                    }
+                    continue;
+                }
+                if (msg.wParam == 'C' && g_state.drop_first_copy && !g_state.dropped_first_copy) {
+                    g_state.dropped_first_copy = TRUE;
+                    continue;
+                }
                 if (msg.wParam == 'N') {
                     if (g_state.hwnd_edit) {
                         SetWindowTextW(g_state.hwnd_edit, L"");
                         SetFocus(g_state.hwnd_edit);
                     }
+                    SetWindowTextW(hwnd, L"WineVerity Office Fixture [new]");
                     continue;
                 }
                 if (msg.wParam == 'S') {
@@ -936,11 +1034,16 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
                     continue;
                 }
                 if (msg.wParam == 'W') {
-                    if (g_state.hwnd_edit) SetWindowTextW(g_state.hwnd_edit, L"");
+                    if (!g_state.no_close) {
+                        if (g_state.hwnd_edit) SetWindowTextW(g_state.hwnd_edit, L"");
+                        SetWindowTextW(hwnd, L"WineVerity Office Fixture [closed]");
+                    }
                     continue;
                 }
                 if (msg.wParam == 'O') {
-                    office_open_doc(hwnd);
+                    if (!g_state.no_reopen) {
+                        office_open_doc(hwnd);
+                    }
                     continue;
                 }
                 if (msg.wParam == 'E') {
@@ -954,6 +1057,12 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
                                L"%ls [fmt=%lu]", g_state.title, (unsigned long)g_state.hotkey_count);
                     st[(sizeof(st) / sizeof(st[0])) - 1] = L'\0';
                     SetWindowTextW(hwnd, st);
+                    if (!g_state.hang_triggered
+                        && g_state.hang_after_hotkeys > 0
+                        && g_state.hotkey_count >= g_state.hang_after_hotkeys) {
+                        g_state.hang_triggered = TRUE;
+                        Sleep(15000);
+                    }
                     continue;
                 }
             } else if (g_state.mode == MODE_BROWSER_MOCK) {

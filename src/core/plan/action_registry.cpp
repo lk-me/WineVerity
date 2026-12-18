@@ -301,6 +301,22 @@ bool ActionRegistry::validateStep(const QString &caseId,
                            QStringLiteral("unknown key name '%1'").arg(arr[i].toString()));
                 }
             }
+        } else if (ps.type == QLatin1String("object_array")) {
+            if (!val.isArray()) {
+                addErr(fieldPath, QStringLiteral("parameter '%1' must be an array of objects").arg(ps.name));
+                continue;
+            }
+            const QJsonArray arr = val.toArray();
+            if (ps.nonEmpty && arr.isEmpty()) {
+                addErr(fieldPath, QStringLiteral("parameter '%1' must not be empty").arg(ps.name));
+                continue;
+            }
+            for (int i = 0; i < arr.size(); ++i) {
+                if (!arr[i].isObject() || arr[i].toObject().isEmpty()) {
+                    addErr(QStringLiteral("%1[%2]").arg(fieldPath).arg(i),
+                           QStringLiteral("object array entry must be a non-empty JSON object"));
+                }
+            }
         } else if (ps.type == QLatin1String("combo_array")) {
             if (!val.isArray()) {
                 addErr(fieldPath, QStringLiteral("parameter '%1' must be an array of key combos").arg(ps.name));

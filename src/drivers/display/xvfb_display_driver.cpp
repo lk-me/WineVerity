@@ -938,6 +938,10 @@ bool XvfbDisplayDriver::sendAsciiChar(QChar ch) {
     return shiftUpOk;
 }
 
+bool XvfbDisplayDriver::supportsClipboard() const {
+    return !QStandardPaths::findExecutable(QStringLiteral("xclip")).isEmpty();
+}
+
 bool XvfbDisplayDriver::setClipboardText(const QString &text) {
     if (!isRunning() || m_display.isEmpty()) return false;
     const QString xclipBin = QStandardPaths::findExecutable(QStringLiteral("xclip"));
@@ -1075,6 +1079,7 @@ bool XvfbDisplayDriver::sendKeySym(quint32) { return false; }
 bool XvfbDisplayDriver::sendKeyDown(quint32) { return false; }
 bool XvfbDisplayDriver::sendKeyUp(quint32) { return false; }
 bool XvfbDisplayDriver::sendAsciiChar(QChar) { return false; }
+bool XvfbDisplayDriver::supportsClipboard() const { return false; }
 bool XvfbDisplayDriver::setClipboardText(const QString &) { return false; }
 QString XvfbDisplayDriver::getClipboardText() { return {}; }
 bool XvfbDisplayDriver::sendClick(int, int, int) { return false; }

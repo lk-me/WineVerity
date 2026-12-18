@@ -85,6 +85,7 @@ public:
     virtual bool sendText(const QString &text,
                           quint64 targetWindowId,
                           const std::atomic<bool> *cancelFlag = nullptr);
+    virtual bool supportsClipboard() const { return false; }
     virtual bool setClipboardText(const QString &text) { Q_UNUSED(text); return false; }
     virtual QString getClipboardText() { return {}; }
     virtual bool sendClick(int x, int y, int button = 1) = 0;

@@ -3,6 +3,8 @@
 #include "engine/gui_lifecycle.h"
 #include "engine/lifecycle_strategy.h"
 #include "parity/image_diff.h"
+#include "probe/control_probe.h"
+#include "util/qt_compat.h"
 
 #include <QColor>
 #include <QDateTime>
@@ -12,11 +14,13 @@
 #include <QJsonArray>
 #include <QPainter>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QStandardPaths>
 #include <QTemporaryFile>
 #include <QThread>
 
 #include <algorithm>
+#include <cmath>
 
 namespace wv {
 
@@ -175,22 +179,56 @@ bool hasReadableIdentityText(const QString &text) {
     return meaningful >= 2;
 }
 
+bool isCjkChar(QChar ch) {
+    return ch.unicode() >= 0x4E00 && ch.unicode() <= 0x9FFF;
+}
+
 bool matchesAnyExpectedToken(const QString &observed, const QStringList &expectedList) {
     const QString normObs = normalizeMenuText(observed);
     if (normObs.isEmpty()) return false;
-    const QStringList obsWords = normObs.split(QLatin1Char(' '));
+    const QStringList obsWords = normObs.split(QLatin1Char(' '), wv::kSkipEmptyParts);
     for (const QString &expRaw : expectedList) {
         const QString normExp = normalizeMenuText(expRaw);
         if (normExp.isEmpty()) continue;
-        if (normObs == normExp || obsWords.contains(normExp)) {
-            return true;
-        }
-        if (normExp.size() >= 3 && normObs.contains(normExp)) {
-            return true;
-        }
-        // CJK single/multi-char substring match
-        if (normExp.at(0).unicode() >= 0x4E00 && normObs.contains(normExp)) {
-            return true;
+
+        const bool hasCjk = std::any_of(normExp.cbegin(), normExp.cend(), isCjkChar);
+        if (!hasCjk) {
+            // T4: Strict whole-word or whole-phrase matching for English/Latin tokens
+            // so "File" never matches "Profile" and "New" never matches "Renew membership".
+            const QStringList expWords = normExp.split(QLatin1Char(' '), wv::kSkipEmptyParts);
+            if (expWords.isEmpty()) continue;
+            if (expWords.size() == 1) {
+                if (obsWords.contains(expWords.first())) {
+                    return true;
+                }
+            } else if (obsWords.size() >= expWords.size()) {
+                for (int i = 0; i + expWords.size() <= obsWords.size(); ++i) {
+                    bool phraseMatch = true;
+                    for (int j = 0; j < expWords.size(); ++j) {
+                        if (obsWords[i + j] != expWords[j]) {
+                            phraseMatch = false;
+                            break;
+                        }
+                    }
+                    if (phraseMatch) return true;
+                }
+            }
+        } else {
+            // Explicit Chinese menu alias matching: exact match or bounded CJK token
+            // (avoid matching compound nouns like "配置文件" when expecting top-level "文件").
+            if (normObs == normExp || obsWords.contains(normExp)) {
+                return true;
+            }
+            int pos = 0;
+            while ((pos = normObs.indexOf(normExp, pos)) >= 0) {
+                const bool leftIsCjk = (pos > 0 && isCjkChar(normObs.at(pos - 1)));
+                const int endPos = pos + normExp.size();
+                const bool rightIsCjk = (endPos < normObs.size() && isCjkChar(normObs.at(endPos)));
+                if (!leftIsCjk && !rightIsCjk) {
+                    return true;
+                }
+                pos += 1;
+            }
         }
     }
     return false;
@@ -319,7 +357,7 @@ StepResult UiActions::assertFrameNotBlank(const StepSpec &step,
 }
 
 StepResult UiActions::hotkey(const StepSpec &step,
-                             StepExecutionContext &,
+                             StepExecutionContext &ctx,
                              RunSession &session,
                              RunRecorder &recorder) {
     StepResult sr;
@@ -330,6 +368,29 @@ StepResult UiActions::hotkey(const StepSpec &step,
     QStringList keys;
     for (const QJsonValue &kv : keyArr) {
         keys.append(kv.toString());
+    }
+
+    // Safety guard: forbid non-exit AI/dynamic cases from killing the application mid-run via Alt+F4 / Ctrl+Q / Ctrl+F4
+    if (ctx.caseId != QLatin1String("BASE-06")) {
+        bool hasAlt = false, hasCtrl = false, hasF4 = false, hasQ = false;
+        for (const QString &k : keys) {
+            if (k.compare(QLatin1String("Alt"), Qt::CaseInsensitive) == 0) hasAlt = true;
+            else if (k.compare(QLatin1String("Ctrl"), Qt::CaseInsensitive) == 0) hasCtrl = true;
+            else if (k.compare(QLatin1String("F4"), Qt::CaseInsensitive) == 0) hasF4 = true;
+            else if (k.compare(QLatin1String("Q"), Qt::CaseInsensitive) == 0) hasQ = true;
+        }
+        const bool isClosingCombo = (hasAlt && hasF4) || (hasCtrl && hasQ) || (hasCtrl && hasF4);
+        if (isClosingCombo && (ctx.caseId.startsWith(QLatin1String("TC-AI-"))
+                               || ctx.caseId.startsWith(QLatin1String("TC-UI-"))
+                               || ctx.caseId.startsWith(QLatin1String("TC-DOC-"))
+                               || ctx.caseId.startsWith(QLatin1String("TC-LIFE-")))) {
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = QStringLiteral("DANGEROUS_CLOSE_SHORTCUT_BLOCKED");
+            sr.expected = QStringLiteral("Non-destructive shortcut");
+            sr.observed = QStringLiteral("Blocked window-closing shortcut [%1] outside BASE-06 to preserve live app window")
+                              .arg(keys.join(QLatin1Char('+')));
+            return sr;
+        }
     }
 
     (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
@@ -370,12 +431,6 @@ StepResult UiActions::hotkey(const StepSpec &step,
         return sr;
     }
 
-    if (keys.size() == 2
-        && keys[0].compare(QLatin1String("Ctrl"), Qt::CaseInsensitive) == 0
-        && keys[1].compare(QLatin1String("N"), Qt::CaseInsensitive) == 0) {
-        session.satisfiedPreconditions.insert(QStringLiteral("NEW_DOC_OPENED"));
-    }
-
     sr.outcome = StepOutcome::Pass;
     sr.observed = kr.detail;
     return sr;
@@ -404,6 +459,7 @@ StepResult UiActions::assertMenuState(const StepSpec &step,
     stepTimer.start();
 
     IDisplayDriver *display = session.display();
+    (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
     if (!display || session.mainWindow.windowId == 0) {
         sr.durationMs = stepTimer.elapsed();
         sr.outcome = StepOutcome::Blocked;
@@ -812,6 +868,7 @@ StepResult UiActions::click(const StepSpec &step,
     t.start();
 
     IDisplayDriver *display = session.display();
+    (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
     if (!display || session.mainWindow.windowId == 0) {
         sr.durationMs = t.elapsed();
         sr.outcome = StepOutcome::Blocked;
@@ -824,6 +881,14 @@ StepResult UiActions::click(const StepSpec &step,
     int x = -1;
     int y = -1;
     const QString targetRef = step.params.value(QLatin1String("target_ref")).toString().trimmed();
+    const QString targetName = step.params.value(QLatin1String("target_name")).toString().trimmed();
+    const QString targetRole = step.params.value(QLatin1String("target_role")).toString().trimmed();
+    const QString targetClass = step.params.value(QLatin1String("target_class")).toString().trimmed();
+    const QString targetPath = step.params.value(QLatin1String("target_path")).toString().trimmed();
+    const bool hasSemanticTarget = !targetName.isEmpty() || !targetRole.isEmpty() || !targetClass.isEmpty() || !targetPath.isEmpty();
+    bool relocatedViaProbe = false;
+    ControlNode relocatedCtrl;
+
     if (!targetRef.isEmpty()) {
         if (!ctx.boundRects.contains(targetRef) || !ctx.boundRects.value(targetRef).isValid()) {
             sr.durationMs = t.elapsed();
@@ -836,17 +901,101 @@ StepResult UiActions::click(const StepSpec &step,
         const QRect r = ctx.boundRects.value(targetRef);
         x = r.center().x();
         y = r.center().y();
+    } else if (hasSemanticTarget) {
+        // R9: Semantic targets MUST be uniquely relocated via live control probe; NEVER fall back to stale x/y!
+        const int timeoutMs = step.params.value(QLatin1String("timeout_ms")).toInt(5000);
+        IControlProbe *probe = session.controlProbe();
+        if (!probe || !probe->isAvailable()) {
+            sr.durationMs = t.elapsed();
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = QStringLiteral("CONTROL_PROBE_UNAVAILABLE");
+            sr.expected = QStringLiteral("Relocate semantic target (name='%1', role='%2', class='%3') via control probe")
+                              .arg(targetName, targetRole, targetClass);
+            sr.observed = QStringLiteral("Control probe unavailable; refused to fall back to stale coordinates");
+            return sr;
+        }
+        const ControlTreeSnapshot tree = probe->probe(session, timeoutMs);
+        if (!tree.valid) {
+            sr.durationMs = t.elapsed();
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = QStringLiteral("CONTROL_PROBE_FAILED");
+            sr.expected = QStringLiteral("Relocate semantic target (name='%1', role='%2', class='%3')")
+                              .arg(targetName, targetRole, targetClass);
+            sr.observed = QStringLiteral("Control probe failed: %1; refused to fall back to stale coordinates").arg(tree.error);
+            return sr;
+        }
+        QList<ControlNode> matches;
+        for (const auto &w : tree.windows) {
+            for (const auto &c : w.controls) {
+                if (!c.visible || !c.enabled || !c.rect.isValid()) continue;
+                if (!targetName.isEmpty() && c.name.trimmed().compare(targetName, Qt::CaseInsensitive) != 0) continue;
+                if (!targetRole.isEmpty() && c.role.trimmed().compare(targetRole, Qt::CaseInsensitive) != 0) continue;
+                if (!targetClass.isEmpty() && c.className.trimmed().compare(targetClass, Qt::CaseInsensitive) != 0) continue;
+                if (!targetPath.isEmpty()
+                    && c.fullUiPath().compare(targetPath, Qt::CaseInsensitive) != 0
+                    && c.parentPath.trimmed().compare(targetPath, Qt::CaseInsensitive) != 0) {
+                    continue;
+                }
+                matches.append(c);
+            }
+        }
+        // Fallback for owner-drawn OCR controls (e.g. Office Ribbon under Wine) when doc path prefix differs
+        // from visual OCR band label ("顶部选项卡" / "功能区"), while STILL enforcing strict unique name match!
+        if (matches.isEmpty() && !targetName.isEmpty() && !targetPath.isEmpty()) {
+            for (const auto &w : tree.windows) {
+                for (const auto &c : w.controls) {
+                    if (c.sourceLayer != QLatin1String("ocr")) continue;
+                    if (!c.visible || !c.enabled || !c.rect.isValid()) continue;
+                    if (c.name.trimmed().compare(targetName, Qt::CaseInsensitive) == 0) {
+                        matches.append(c);
+                    }
+                }
+            }
+        }
+        if (matches.isEmpty()) {
+            sr.durationMs = t.elapsed();
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = QStringLiteral("CLICK_TARGET_NOT_FOUND");
+            sr.expected = QStringLiteral("Unique control matching name='%1', role='%2', class='%3'")
+                              .arg(targetName, targetRole, targetClass);
+            sr.observed = QStringLiteral("Semantic click target not found in live control tree; 0 clicks dispatched");
+            return sr;
+        }
+        if (matches.size() > 1) {
+            sr.durationMs = t.elapsed();
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = QStringLiteral("CLICK_TARGET_AMBIGUOUS");
+            sr.expected = QStringLiteral("Unique control matching name='%1', role='%2', class='%3'")
+                              .arg(targetName, targetRole, targetClass);
+            sr.observed = QStringLiteral("Ambiguous semantic click target (%1 matches); 0 clicks dispatched").arg(matches.size());
+            return sr;
+        }
+        if (matches.first().destructive) {
+            sr.durationMs = t.elapsed();
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = QStringLiteral("CLICK_TARGET_DESTRUCTIVE");
+            sr.expected = QStringLiteral("Non-destructive control matching '%1'").arg(targetName);
+            sr.observed = QStringLiteral("Matched control '%1' is flagged destructive; click blocked").arg(matches.first().name);
+            return sr;
+        }
+        relocatedViaProbe = true;
+        relocatedCtrl = matches.first();
+        x = relocatedCtrl.rect.center().x();
+        y = relocatedCtrl.rect.center().y();
     } else if (step.params.contains(QLatin1String("x")) && step.params.contains(QLatin1String("y"))) {
         x = step.params.value(QLatin1String("x")).toInt(-1);
         y = step.params.value(QLatin1String("y")).toInt(-1);
     } else {
-        // Default to main window center when neither target_ref nor explicit coordinates given
+        // Default to main window center when neither target_ref, semantic target, nor explicit coordinates given
         x = session.mainWindow.geometry.center().x();
         y = session.mainWindow.geometry.center().y();
     }
 
     const int button = step.params.value(QLatin1String("button")).toInt(1);
-    sr.expected = QStringLiteral("Click button %1 at (%2, %3)").arg(button).arg(x).arg(y);
+    sr.expected = relocatedViaProbe
+        ? QStringLiteral("Relocate '%1' and click button %2 at (%3, %4)")
+              .arg(relocatedCtrl.name.isEmpty() ? targetName : relocatedCtrl.name).arg(button).arg(x).arg(y)
+        : QStringLiteral("Click button %1 at (%2, %3)").arg(button).arg(x).arg(y);
 
     if (x < 0 || y < 0) {
         sr.durationMs = t.elapsed();
@@ -865,6 +1014,18 @@ StepResult UiActions::click(const StepSpec &step,
         return sr;
     }
 
+    auto readCurrentMainTitle = [&]() -> QString {
+        for (const auto &w : display->listWindows()) {
+            if (w.windowId == session.mainWindow.windowId) {
+                return w.title;
+            }
+        }
+        return session.mainWindow.title;
+    };
+
+    const QString beforeTitle = readCurrentMainTitle();
+    const QImage beforeFrame = display->captureWindow(session.mainWindow.windowId);
+
     if (!display->sendClick(x, y, button)) {
         sr.durationMs = t.elapsed();
         sr.outcome = StepOutcome::Blocked;
@@ -874,15 +1035,118 @@ StepResult UiActions::click(const StepSpec &step,
     }
 
     QThread::msleep(60);
+    const QString afterTitle = readCurrentMainTitle();
+    if (!afterTitle.isEmpty()) {
+        session.mainWindow.title = afterTitle;
+    }
+
+    // R9: Verify post-click responsiveness honestly — NEVER report post_click_responsive=true when ping was skipped!
+    QString postClickPingStatus = QStringLiteral("unknown_skipped");
+    QJsonValue postClickResponsiveVal = QJsonValue::Null;
+    int postClickPingMs = -1;
+    bool postClickPingFailed = false;
+    if (relocatedViaProbe && session.mainWindow.supportsPing && session.availableCaps.contains(QStringLiteral("window_ping"))) {
+        const bool pingOk = display->pingWindow(session.mainWindow.windowId,
+                                                std::min(3000, session.result().plan.thresholds.anrTimeoutMs),
+                                                &postClickPingMs);
+        postClickResponsiveVal = pingOk;
+        postClickPingStatus = pingOk ? QStringLiteral("passed") : QStringLiteral("failed");
+        postClickPingFailed = !pingOk;
+    }
+
     const QImage after = display->captureWindow(session.mainWindow.windowId);
     if (!after.isNull()) {
         recorder.emitFrame(after, HudEvent{ctx.caseId, QStringLiteral("click(%1,%2)").arg(x).arg(y),
                                            QRect(x - 16, y - 16, 32, 32), false});
     }
+
+    const bool titleChanged = !beforeTitle.isEmpty() && !afterTitle.isEmpty() && (beforeTitle != afterTitle);
+    double visualDiffRatio = 0.0;
+    if (!beforeFrame.isNull() && !after.isNull()) {
+        const ImageDiffResult diff = ImageDiff::compare(beforeFrame, after, QRect(), 12);
+        if (diff.comparable) {
+            visualDiffRatio = diff.pixelDiffRatio;
+        }
+    }
+    const double minVisualDiff = step.params.value(QLatin1String("min_visual_diff_ratio")).toDouble(0.005);
+    const bool visualChanged = (visualDiffRatio >= minVisualDiff);
+    const bool businessEffectObserved = titleChanged || visualChanged;
+
+    const bool expectTitleChange = step.params.value(QLatin1String("expect_title_change")).toBool(false);
+    const QString expectedTitleRegex = step.params.value(QLatin1String("expected_title_regex")).toString().trimmed();
+    const bool requireObservableEffect = step.params.value(QLatin1String("require_observable_effect")).toBool(false);
+    const bool hasBusinessAssertion = expectTitleChange || !expectedTitleRegex.isEmpty() || requireObservableEffect;
+
+    const QString effectScope = hasBusinessAssertion
+        ? QStringLiteral("business_assertion")
+        : (postClickPingStatus == QLatin1String("passed")
+               ? QStringLiteral("dispatch_and_liveness_only")
+               : QStringLiteral("dispatch_only_unverified"));
+
     sr.durationMs = t.elapsed();
-    sr.extra = QJsonObject{{"x", x}, {"y", y}, {"button", button}};
+    sr.extra = QJsonObject{
+        {"x", x},
+        {"y", y},
+        {"button", button},
+        {"relocated_via_probe", relocatedViaProbe},
+        {"target_name", relocatedViaProbe ? relocatedCtrl.name : targetName},
+        {"target_role", relocatedViaProbe ? relocatedCtrl.role : targetRole},
+        {"target_class", relocatedViaProbe ? relocatedCtrl.className : targetClass},
+        {"before_title", beforeTitle},
+        {"after_title", afterTitle},
+        {"title_changed", titleChanged},
+        {"visual_diff_ratio", std::round(visualDiffRatio * 10000.0) / 10000.0},
+        {"business_effect_observed", businessEffectObserved},
+        {"effect_verification_scope", effectScope},
+        {"post_click_responsive", postClickResponsiveVal},
+        {"post_click_ping_status", postClickPingStatus},
+        {"post_click_ping_ms", postClickPingMs},
+    };
+    if (postClickPingFailed) {
+        session.result().telemetry.anrDetected = true;
+        sr.assertionExecuted = true;
+        sr.outcome = StepOutcome::Fail;
+        sr.reasonCode = QStringLiteral("WINDOW_UNRESPONSIVE_AFTER_CLICK");
+        sr.observed = QStringLiteral("Window became unresponsive after clicking relocated control '%1' at (%2, %3)")
+                          .arg(relocatedCtrl.name).arg(x).arg(y);
+        return sr;
+    }
+    if (hasBusinessAssertion) {
+        sr.isAssertion = true;
+        sr.assertionExecuted = true;
+        if (expectTitleChange && !titleChanged) {
+            sr.outcome = StepOutcome::Fail;
+            sr.reasonCode = QStringLiteral("CLICK_NO_OBSERVABLE_EFFECT");
+            sr.observed = QStringLiteral("Clicked '%1' at (%2, %3), but window title remained unchanged ('%4'); expected observable title update")
+                              .arg(relocatedViaProbe ? relocatedCtrl.name : targetName).arg(x).arg(y).arg(afterTitle);
+            return sr;
+        }
+        if (!expectedTitleRegex.isEmpty()) {
+            const QRegularExpression re(expectedTitleRegex);
+            if (!re.isValid() || !re.match(afterTitle).hasMatch()) {
+                sr.outcome = StepOutcome::Fail;
+                sr.reasonCode = QStringLiteral("CLICK_TITLE_EXPECTATION_FAILED");
+                sr.observed = QStringLiteral("Clicked '%1' at (%2, %3), post-click title '%4' did not match regex '%5'")
+                                  .arg(relocatedViaProbe ? relocatedCtrl.name : targetName).arg(x).arg(y)
+                                  .arg(afterTitle, expectedTitleRegex);
+                return sr;
+            }
+        }
+        if (requireObservableEffect && !businessEffectObserved) {
+            sr.outcome = StepOutcome::Fail;
+            sr.reasonCode = QStringLiteral("CLICK_NO_OBSERVABLE_EFFECT");
+            sr.observed = QStringLiteral("Clicked '%1' at (%2, %3), but neither window title nor client frame changed (diff=%4)")
+                              .arg(relocatedViaProbe ? relocatedCtrl.name : targetName).arg(x).arg(y)
+                              .arg(visualDiffRatio, 0, 'f', 4);
+            return sr;
+        }
+    }
     sr.outcome = StepOutcome::Pass;
-    sr.observed = QStringLiteral("Clicked button %1 at (%2, %3)").arg(button).arg(x).arg(y);
+    sr.observed = relocatedViaProbe
+        ? QStringLiteral("Relocated '%1' via probe and clicked button %2 at (%3, %4) [scope=%5, ping=%6]")
+              .arg(relocatedCtrl.name).arg(button).arg(x).arg(y).arg(effectScope, postClickPingStatus)
+        : QStringLiteral("Clicked button %1 at (%2, %3) [scope=%4, ping=%5]")
+              .arg(button).arg(x).arg(y).arg(effectScope, postClickPingStatus);
     return sr;
 }
 
@@ -898,6 +1162,7 @@ static StepResult runVisualMatchCheck(const StepSpec &step,
     t.start();
 
     IDisplayDriver *display = session.display();
+    (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
     if (!display || session.mainWindow.windowId == 0) {
         sr.durationMs = t.elapsed();
         sr.outcome = StepOutcome::Blocked;
@@ -1037,6 +1302,7 @@ StepResult UiActions::assertVisible(const StepSpec &step,
     t.start();
 
     IDisplayDriver *display = session.display();
+    (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
     if (!display || session.mainWindow.windowId == 0) {
         sr.durationMs = t.elapsed();
         sr.outcome = StepOutcome::Blocked;
@@ -1167,6 +1433,7 @@ StepResult UiActions::typeUniqueToken(const StepSpec &step,
     sr.expected = QStringLiteral("Type unique token bound to '%1'").arg(bindKey);
 
     IDisplayDriver *display = session.display();
+    (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
     if (!display || session.mainWindow.windowId == 0) {
         sr.durationMs = t.elapsed();
         sr.outcome = StepOutcome::Blocked;
@@ -1218,6 +1485,7 @@ StepResult UiActions::resizeWindow(const StepSpec &step,
     sr.expected = QStringLiteral("Resize main window to %1x%2 within %3 ms").arg(targetW).arg(targetH).arg(timeoutMs);
 
     IDisplayDriver *display = session.display();
+    (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
     if (!display || session.mainWindow.windowId == 0) {
         sr.durationMs = t.elapsed();
         sr.outcome = StepOutcome::Blocked;

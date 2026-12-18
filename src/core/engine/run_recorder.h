@@ -57,6 +57,7 @@ private:
     RunSession &m_session;
     qint64 m_eventSeq = 0;
     int m_defectSeq = 0;
+    int m_conflictSeq = 0;
     bool m_ioWriteFailed = false;
     QStringList m_ioWriteErrors;
     QHash<QString, CaseStatus> m_statusById;

@@ -37,6 +37,21 @@ bool isBaselineCaseId(const QString &caseId) {
     return caseId.startsWith(QLatin1String("BASE-"));
 }
 
+bool isBusinessInputAction(const QString &action) {
+    static const QSet<QString> kInputActions = {
+        QStringLiteral("hotkey"),
+        QStringLiteral("click"),
+        QStringLiteral("type_text"),
+        QStringLiteral("type_unique_token"),
+        QStringLiteral("save_document_to_task_dir"),
+        QStringLiteral("close_and_reopen_document"),
+        QStringLiteral("export_secondary_format"),
+        QStringLiteral("stress_hotkey_burst"),
+        QStringLiteral("stress_approved_controls"),
+    };
+    return kInputActions.contains(action);
+}
+
 } // namespace
 
 CaseExecutor::CaseExecutor(const StepExecutor &stepExecutor)
@@ -76,7 +91,10 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
         }
     }
 
-    // 4. Login gate & runtime preconditions (R2)
+    // 4. Login gate & strict positive runtime preconditions (R2 / F5)
+    const bool loginGateActive = session.loginGateDetected
+        && !session.satisfiedPreconditions.contains(QStringLiteral("LOGIN_COMPLETED"));
+
     if (spec.requiresCaps.contains(QStringLiteral("login_session"))
         && session.options().loginStrategy == QLatin1String("skip")) {
         const CaseStatus st = spec.required ? CaseStatus::Blocked : CaseStatus::Skip;
@@ -90,40 +108,40 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
         if (session.satisfiedPreconditions.contains(pre)) {
             continue;
         }
-        if (pre == QLatin1String("LOGIN_COMPLETED")) {
-            const CaseStatus st = spec.required ? CaseStatus::Blocked : CaseStatus::Skip;
+        const CaseStatus st = spec.required ? CaseStatus::Blocked : CaseStatus::Skip;
+        const bool isLoginRelatedPre = (pre == QLatin1String("LOGIN_COMPLETED")
+                                        || pre == QLatin1String("OFFLINE_OR_LOGGED_IN")
+                                        || pre == QLatin1String("STANDARD_FILE_MENU")
+                                        || pre == QLatin1String("NEW_DOC_OPENED"));
+        if (pre == QLatin1String("LOGIN_COMPLETED") || (loginGateActive && isLoginRelatedPre)) {
             recorder.recordCaseResult(buildBaseCaseResult(
                 spec, st, QStringLiteral("LOGIN_REQUIRED"),
-                QStringLiteral("Precondition '%1' not satisfied (login_strategy=%2)")
-                    .arg(pre, session.options().loginStrategy),
+                QStringLiteral("Login dialog '%1' is active; precondition '%2' not satisfied under login_strategy=%3")
+                    .arg(session.loginDialogTitle, pre, session.options().loginStrategy),
                 0, 0, 0));
             return st;
         }
-        if (pre == QLatin1String("STANDARD_FILE_MENU")) {
-            const CaseStatus st = spec.required ? CaseStatus::Blocked : CaseStatus::Skip;
-            if (session.loginGateDetected) {
+        recorder.recordCaseResult(buildBaseCaseResult(
+            spec, st, QStringLiteral("PRECONDITION_NOT_MET"),
+            QStringLiteral("Required runtime precondition '%1' is not satisfied").arg(pre),
+            0, 0, 0));
+        return st;
+    }
+
+    // F5: While a login dialog is active and unauthenticated, forbid dispatching business input
+    // actions to non-baseline cases unless the case explicitly opts into PRELOGIN_VISIBLE.
+    if (loginGateActive && !isBaselineCaseId(spec.caseId)
+        && !spec.preconditions.contains(QStringLiteral("PRELOGIN_VISIBLE"))) {
+        for (const StepSpec &stepSpec : spec.steps) {
+            if (isBusinessInputAction(stepSpec.action)) {
+                const CaseStatus st = spec.required ? CaseStatus::Blocked : CaseStatus::Skip;
                 recorder.recordCaseResult(buildBaseCaseResult(
                     spec, st, QStringLiteral("LOGIN_REQUIRED"),
-                    QStringLiteral("Login dialog '%1' is active; precondition STANDARD_FILE_MENU not satisfied under login_strategy=%2")
-                        .arg(session.loginDialogTitle, session.options().loginStrategy),
+                    QStringLiteral("Login dialog '%1' is active; refusing business input action '%2' before login")
+                        .arg(session.loginDialogTitle, stepSpec.action),
                     0, 0, 0));
-            } else {
-                recorder.recordCaseResult(buildBaseCaseResult(
-                    spec, st, QStringLiteral("PRECONDITION_NOT_MET"),
-                    QStringLiteral("Target window does not satisfy precondition STANDARD_FILE_MENU"),
-                    0, 0, 0));
+                return st;
             }
-            return st;
-        }
-        if (pre == QLatin1String("PREFLIGHT_PASSED")
-            || pre == QLatin1String("SANDBOX_READY")
-            || pre == QLatin1String("APP_BUSINESS_READY")) {
-            const CaseStatus st = spec.required ? CaseStatus::Blocked : CaseStatus::Skip;
-            recorder.recordCaseResult(buildBaseCaseResult(
-                spec, st, QStringLiteral("PRECONDITION_NOT_MET"),
-                QStringLiteral("Required runtime precondition '%1' is not satisfied").arg(pre),
-                0, 0, 0));
-            return st;
         }
     }
 

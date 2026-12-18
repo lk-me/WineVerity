@@ -2,8 +2,12 @@
 
 #include "engine/test_runner.h"
 #include "models/case_tree_model.h"
+#include "theme/apple_theme.h"
+#include "widgets/ai_case_studio_widget.h"
+#include "widgets/apple_widgets.h"
 #include "widgets/hud_preview_widget.h"
 #include "widgets/parity_compare_widget.h"
+#include "widgets/regression_spec_widget.h"
 
 #include <QCheckBox>
 #include <QCloseEvent>
@@ -12,9 +16,13 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMainWindow>
+#include <QMenu>
 #include <QPlainTextEdit>
+#include <QProgressBar>
 #include <QPushButton>
+#include <QStackedWidget>
 #include <QTabWidget>
+#include <QTextBrowser>
 #include <QTreeView>
 
 #include <atomic>
@@ -30,6 +38,8 @@ public:
 
     // Programmatic hooks for both UI & QtTest verification
     bool analyzeInputPath(const QString &path, QString *errorOut = nullptr);
+    void startAnalyzeAsync(const QString &path);
+    void cancelAnalyzeForTesting();
     bool validateStartPreconditions(QString *reasonOut = nullptr) const;
     void setSelectedIntensity(Intensity intensity);
     void setAiModeEnabled(bool enabled);
@@ -38,8 +48,10 @@ public:
     void setAiTransportFactoryForTesting(RunOptions::AiTransportFactory factory);
     void setControlProbeFactoryForTesting(RunOptions::ControlProbeFactory factory);
     void setTakeoverCallbackForTesting(RunOptions::TakeoverCallback cb);
-    void setAiConfig(const AiConfig &cfg) { m_aiConfig = cfg; }
+    void setAiConfig(const AiConfig &cfg);
     const AiConfig &aiConfig() const { return m_aiConfig; }
+    void setAiConfigFilePathForTesting(const QString &path) { m_aiConfigFileOverride = path; }
+    QString aiConfigButtonText() const { return m_btnAiConfig ? m_btnAiConfig->text() : QString(); }
     void setReportBaseDirForTesting(const QString &dir);
     void triggerStartForTesting() { onStartTestClicked(); }
     void triggerCancelForTesting() { onCancelTestClicked(); }
@@ -50,6 +62,10 @@ public:
     CaseFilterProxyModel *filterProxy() const { return m_filterProxy; }
     QTreeView *caseTreeView() const { return m_treeView; }
     ParityCompareWidget *parityWidget() const { return m_parityWidget; }
+    RegressionSpecWidget *regressionSpecWidget() const { return m_regSpecWidget; }
+    AiCaseStudioWidget *aiCaseStudioWidget() const { return m_aiStudioWidget; }
+    void selectWorkspacePage(int index, bool animate = true);
+    int activeWorkspacePage() const { return m_stack ? m_stack->currentIndex() : 0; }
     QString summaryBannerText() const { return m_summaryLabel ? m_summaryLabel->text() : QString(); }
     QString lastStatusMessage() const { return m_lastStatusMessage; }
     QString reportViewText() const { return m_reportView ? m_reportView->toPlainText() : QString(); }
@@ -59,6 +75,13 @@ public:
     QLineEdit *inputLineEdit() const { return m_editInput; }
     int entryComboCount() const { return m_comboEntry ? m_comboEntry->count() : 0; }
     bool isRunningTask() const { return m_running; }
+    bool isAnalyzingTask() const { return m_analyzing; }
+    bool isProgressStripVisible() const { return m_progressStrip && !m_progressStrip->isHidden(); }
+    int progressBarValue() const { return m_progressBar ? m_progressBar->value() : -1; }
+    QString progressStatusText() const { return m_progressLabel ? m_progressLabel->text() : QString(); }
+    bool exportLastReportToHtml(const QString &destPath, QString *errorOut = nullptr) const;
+    bool exportLastReportToPdf(const QString &destPath, QString *errorOut = nullptr) const;
+    bool convertMarkdownFileToPdf(const QString &srcMdPath, const QString &destPdfPath, QString *errorOut = nullptr) const;
 
 public slots:
     void retranslateUi();
@@ -69,26 +92,54 @@ protected:
 private slots:
     void onBrowseInput();
     void onAnalyzeClicked();
+    void onCancelAnalyzeClicked();
+    void onAnalyzeFinished();
     void onEntryChanged(int index);
     void onIntensityOrAiChanged();
     void onStartTestClicked();
     void onCancelTestClicked();
     void onExportMarkdownClicked();
+    void onExportHtmlClicked();
+    void onExportPdfClicked();
+    void onConvertMarkdownToPdfClicked();
     void onShowHostEnvClicked();
     void onConfigureAiClicked();
     void onLanguageComboChanged(int index);
+    void onToggleThemeClicked();
+    void onAppearanceChanged(wv::AppleAppearance mode);
+    void onReplayFixedStressRequested(const QString &recipePath);
+    void onAiStudioCasesApplied(const wv::AiAuthoringResult &result);
     void onFiltersChanged();
     void onRunFinished();
 
 private:
+    struct AnalyzeOutcome {
+        bool ok = false;
+        bool cancelled = false;
+        QString inputPath;
+        qint64 fileSize = -1;
+        qint64 mtimeMs = -1;
+        AppManifest manifest;
+        QString error;
+    };
+
     void setupUi();
+    void applyAnalyzeOutcome(const AnalyzeOutcome &outcome, bool showErrorDialog);
+    void updateProgressDisplay(bool active, int percent, const QString &text, bool showCancelAnalyze);
+    QString formatStageProgressText(bool isAnalyze, const QString &stage, const QString &detail, int percent) const;
+    void launchRunWithOptions(RunOptions opts);
+    void syncRegressionSpecContext();
     void rebuildPlanPreview();
     void updateSummaryBanner();
     void updateStartButtonState();
+    void updateAiConfigButtonSummary();
     void setRunningState(bool running);
+    void setAnalyzingState(bool analyzing);
 
     QString m_profilesDir;
     QString m_analyzedInputPath;
+    qint64 m_analyzedFileSize = -1;
+    qint64 m_analyzedMtimeMs = -1;
     AppManifest m_manifest;
     TestPlan m_previewPlan;
     bool m_planValid = false;
@@ -97,23 +148,39 @@ private:
     QString m_lastStatusMessage;
     bool m_hasOutcome = false;
     bool m_running = false;
+    bool m_analyzing = false;
     bool m_closing = false;
     quint64 m_activeRunGen = 0;
     quint64 m_watcherRunGen = 0;
+    quint64 m_analyzeGen = 0;
+    quint64 m_watcherAnalyzeGen = 0;
     std::atomic<bool> m_cancelFlag{false};
+    std::atomic<bool> m_analyzeCancelFlag{false};
     QFutureWatcher<RunOutcome> m_runWatcher;
+    QFutureWatcher<AnalyzeOutcome> m_analyzeWatcher;
     TestRunner::DisplayFactory m_testDisplayFactory;
     RunOptions::AiTransportFactory m_testAiTransportFactory;
     RunOptions::ControlProbeFactory m_testControlProbeFactory;
     RunOptions::TakeoverCallback m_testTakeoverCallback;
     AiConfig m_aiConfig;
+    QString m_aiConfigFileOverride;
     QString m_reportBaseDirOverride;
 
-    // Top bar & language switcher
+    // Top Apple glass chrome bar & appearance/language controls
+    AppleGlassHeader *m_glassHeader = nullptr;
+    QLabel *m_lblBrandIcon = nullptr;
     QLabel *m_lblHeaderTitle = nullptr;
+    QLabel *m_lblHeaderSubtitle = nullptr;
+    QLabel *m_lblVersionPill = nullptr;
+    QPushButton *m_btnThemeToggle = nullptr;
     QLabel *m_lblLanguage = nullptr;
     QComboBox *m_comboLang = nullptr;
     QPushButton *m_btnHostEnv = nullptr;
+
+    // macOS vibrancy sidebar navigation
+    QLabel *m_lblSidebarSection = nullptr;
+    QList<AppleNavButton *> m_navButtons;
+    QLabel *m_lblSidebarStatus = nullptr;
 
     // Task setup panel
     QLabel *m_lblInput = nullptr;
@@ -138,8 +205,20 @@ private:
 
     QPushButton *m_btnStart = nullptr;
     QPushButton *m_btnCancel = nullptr;
+    QPushButton *m_btnOpenAiStudio = nullptr;
     QPushButton *m_btnExportMd = nullptr;
+    QMenu *m_exportMenu = nullptr;
+    QAction *m_actExportMd = nullptr;
+    QAction *m_actExportHtml = nullptr;
+    QAction *m_actExportPdf = nullptr;
+    QAction *m_actConvertMdToPdf = nullptr;
     QLabel *m_lblConstraintHint = nullptr;
+
+    // Live non-blocking progress strip (shared by async static analysis & test execution)
+    QWidget *m_progressStrip = nullptr;
+    QLabel *m_progressLabel = nullptr;
+    QProgressBar *m_progressBar = nullptr;
+    QPushButton *m_btnCancelAnalyze = nullptr;
 
     // Filter bar (affects ONLY tree view, NEVER summary denominators per v0.2 4.5)
     QLabel *m_lblFilterSev = nullptr;
@@ -151,15 +230,25 @@ private:
     QCheckBox *m_chkRequiredOnly = nullptr;
     QLineEdit *m_editSearch = nullptr;
 
-    // Immutable summary banner & tabs
+    // Immutable summary banner & animated workspace pages
     QLabel *m_summaryLabel = nullptr;
-    QTabWidget *m_tabs = nullptr;
+    AppleAnimatedStack *m_stack = nullptr;
     CaseTreeModel *m_treeModel = nullptr;
     CaseFilterProxyModel *m_filterProxy = nullptr;
     QTreeView *m_treeView = nullptr;
     HudPreviewWidget *m_hudWidget = nullptr;
+    QStackedWidget *m_reportStack = nullptr;
+    QTextBrowser *m_reportHtmlView = nullptr;
     QPlainTextEdit *m_reportView = nullptr;
+    QPushButton *m_btnReportHtmlPreview = nullptr;
+    QPushButton *m_btnReportMdSource = nullptr;
+    QPushButton *m_btnReportExportMd = nullptr;
+    QPushButton *m_btnReportExportHtml = nullptr;
+    QPushButton *m_btnReportExportPdf = nullptr;
+    QPushButton *m_btnReportMd2Pdf = nullptr;
     ParityCompareWidget *m_parityWidget = nullptr;
+    RegressionSpecWidget *m_regSpecWidget = nullptr;
+    AiCaseStudioWidget *m_aiStudioWidget = nullptr;
 };
 
 } // namespace wv

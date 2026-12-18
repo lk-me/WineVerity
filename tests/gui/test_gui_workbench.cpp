@@ -2,6 +2,8 @@
 #include "i18n/i18n.h"
 #include "main_window.h"
 #include "report/report_writer.h"
+#include "theme/app_icon.h"
+#include "theme/apple_theme.h"
 
 #include <QtTest/QtTest>
 #include <QFileInfo>
@@ -25,6 +27,11 @@ private slots:
     void testBatch4_CloseEventCancelsAndWaitsForBackgroundRun();
     void testT2_FirstImportEnablesStartButtonAndRealClickStartsRun();
     void testM2_AiConfigAndHighModeStartInWorkbench();
+    void testAppleThemeIconAndRegressionSpecPanel();
+    void testDeepSeekApiKeyConfigAndButtonSummary();
+    void testAsyncAnalyzeProgressBarAndNonBlockingCancel();
+    void testHtmlAndMarkdownToPdfExport();
+    void testAiCaseStudioAnd3000PlusTreeScale();
 };
 
 void TestGuiWorkbench::testBilingualHotSwitching() {
@@ -495,6 +502,251 @@ void TestGuiWorkbench::testM2_AiConfigAndHighModeStartInWorkbench() {
     QVERIFY(win.summaryBannerText().contains(QStringLiteral("INCOMPLETE"))
             || win.summaryBannerText().contains(QStringLiteral("不完整")));
     QVERIFY(win.reportViewText().contains(QStringLiteral("HIGH")));
+}
+
+void TestGuiWorkbench::testAppleThemeIconAndRegressionSpecPanel() {
+    // 1. Auto-generated Apple squircle icon must have transparent corners & crisp opaque glass body
+    const QImage icon256 = wv::AppIcon::renderImage(256);
+    QCOMPARE(icon256.width(), 256);
+    QCOMPARE(icon256.height(), 256);
+    QCOMPARE(qAlpha(icon256.pixel(0, 0)), 0);
+    QCOMPARE(qAlpha(icon256.pixel(255, 255)), 0);
+    QCOMPARE(qAlpha(icon256.pixel(128, 128)), 255);
+    QVERIFY(!wv::AppIcon::applicationIcon().isNull());
+
+    // 2. Apple Light / Dark live appearance switch & sidebar navigation across all 5 pages
+    const QString profilesDir = QStringLiteral(WV_SOURCE_DIR) + QStringLiteral("/profiles");
+    wv::AppleTheme::instance().setAppearance(wv::AppleAppearance::Light);
+    wv::MainWindow win(profilesDir);
+    QVERIFY(!win.styleSheet().isEmpty());
+    QVERIFY(win.styleSheet().contains(QStringLiteral("#F5F5F7")));
+
+    wv::AppleTheme::instance().setAppearance(wv::AppleAppearance::Dark);
+    QVERIFY(win.styleSheet().contains(QStringLiteral("#1C1C1E")));
+    wv::AppleTheme::instance().setAppearance(wv::AppleAppearance::Light);
+
+    for (int page = 0; page < 5; ++page) {
+        win.selectWorkspacePage(page, false);
+        QCOMPARE(win.activeWorkspacePage(), page);
+    }
+
+    // 3. Regression & Wine-Trace panel executes select-regression cleanly and renders structured JSON
+    QTemporaryDir td;
+    QVERIFY(td.isValid());
+    QVERIFY(win.regressionSpecWidget() != nullptr);
+    win.regressionSpecWidget()->setRegressionRepoDir(td.path());
+    win.regressionSpecWidget()->setChangedFilesText(QStringLiteral("dlls/user32/menu.c"));
+    QString err;
+    QVERIFY2(win.regressionSpecWidget()->runChangeSelectionNow(&err), qPrintable(err));
+    QVERIFY(win.regressionSpecWidget()->outputLogText().contains(QStringLiteral("user32")));
+    QVERIFY(win.regressionSpecWidget()->outputLogText().contains(QStringLiteral("escalation_required")));
+}
+
+void TestGuiWorkbench::testDeepSeekApiKeyConfigAndButtonSummary() {
+    const QString profilesDir = QStringLiteral(WV_SOURCE_DIR) + QStringLiteral("/profiles");
+    qputenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG", "1");
+    wv::I18n::instance().setLanguage(wv::UiLanguage::ZhCN);
+    wv::MainWindow win(profilesDir);
+
+    // Default unconfigured GUI preset is DeepSeek without a key
+    QCOMPARE(win.aiConfig().providerId, QStringLiteral("deepseek"));
+    QCOMPARE(win.aiConfig().endpoint, QStringLiteral("https://api.deepseek.com/v1"));
+    QCOMPARE(win.aiConfig().model, QStringLiteral("deepseek-chat"));
+    QVERIFY(!win.aiConfig().shouldSendVisionImage());
+    QVERIFY2(win.aiConfigButtonText().contains(QStringLiteral("DeepSeek")), qPrintable(win.aiConfigButtonText()));
+    QVERIFY2(win.aiConfigButtonText().contains(QStringLiteral("未填 Key")), qPrintable(win.aiConfigButtonText()));
+
+    // Configure DeepSeek API key -> button immediately shows Key Ready and never exposes raw key!
+    wv::AiConfig ds = wv::AiConfig::fromProviderPreset(QStringLiteral("deepseek"));
+    ds.apiKey = QStringLiteral("sk-gui-deepseek-secret-1234567890abcd");
+    win.setAiConfig(ds);
+    QVERIFY2(win.aiConfigButtonText().contains(QStringLiteral("已配 Key")), qPrintable(win.aiConfigButtonText()));
+    QVERIFY(!win.aiConfigButtonText().contains(ds.apiKey));
+
+    // Live bilingual switch updates button badge cleanly
+    wv::I18n::instance().setLanguage(wv::UiLanguage::EnUS);
+    QVERIFY2(win.aiConfigButtonText().contains(QStringLiteral("DeepSeek")), qPrintable(win.aiConfigButtonText()));
+    QVERIFY2(win.aiConfigButtonText().contains(QStringLiteral("Key Ready")), qPrintable(win.aiConfigButtonText()));
+    wv::I18n::instance().setLanguage(wv::UiLanguage::ZhCN);
+    qunsetenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG");
+}
+
+void TestGuiWorkbench::testAsyncAnalyzeProgressBarAndNonBlockingCancel() {
+    const QString sourceDir = QStringLiteral(WV_SOURCE_DIR);
+    const QString buildDir = QStringLiteral(WV_BUILD_DIR);
+    const QString profilesDir = sourceDir + QStringLiteral("/profiles");
+    const QString debPath = buildDir + QStringLiteral("/gui-debs/wv-fixture-gui_default_1.0.0_amd64.deb");
+    QVERIFY2(QFileInfo(debPath).isFile(), qPrintable(debPath));
+
+    qputenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG", "1");
+    wv::I18n::instance().setLanguage(wv::UiLanguage::ZhCN);
+    wv::MainWindow win(profilesDir);
+
+    // 1. startAnalyzeAsync returns immediately without blocking the UI thread and displays live progress
+    QElapsedTimer startTimer;
+    startTimer.start();
+    win.startAnalyzeAsync(debPath);
+    QVERIFY2(startTimer.elapsed() < 500, "startAnalyzeAsync must not block the GUI thread");
+    QVERIFY(win.isAnalyzingTask());
+    QVERIFY(win.isProgressStripVisible());
+    QVERIFY(!win.progressStatusText().isEmpty());
+
+    QElapsedTimer waitTimer;
+    waitTimer.start();
+    while (win.isAnalyzingTask() && waitTimer.elapsed() < 15000) {
+        QCoreApplication::processEvents();
+        QThread::msleep(15);
+    }
+    QVERIFY(!win.isAnalyzingTask());
+    QVERIFY(!win.isProgressStripVisible());
+    QCOMPARE(win.entryComboCount(), 1);
+    QVERIFY(win.startButton()->isEnabled());
+
+    // 2. Cancelling an async analysis cleans up smoothly without hanging
+    win.startAnalyzeAsync(debPath);
+    win.cancelAnalyzeForTesting();
+    waitTimer.restart();
+    while (win.isAnalyzingTask() && waitTimer.elapsed() < 15000) {
+        QCoreApplication::processEvents();
+        QThread::msleep(15);
+    }
+    QVERIFY(!win.isAnalyzingTask());
+    QVERIFY(!win.isProgressStripVisible());
+    qunsetenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG");
+}
+
+void TestGuiWorkbench::testHtmlAndMarkdownToPdfExport() {
+    const QString profilesDir = QStringLiteral(WV_SOURCE_DIR) + QStringLiteral("/profiles");
+    const QString buildDir = QStringLiteral(WV_BUILD_DIR);
+    qputenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG", "1");
+    wv::I18n::instance().setLanguage(wv::UiLanguage::ZhCN);
+    wv::MainWindow win(profilesDir);
+
+    QTemporaryDir td;
+    QVERIFY(td.isValid());
+
+    wv::RunOutcome out;
+    out.published = true;
+    out.reportDir = td.filePath(QStringLiteral("rep"));
+    out.result.runId = QStringLiteral("pdf-export-demo");
+    out.result.appName = QStringLiteral("Microsoft Office 2024 测试");
+    out.result.appVersion = QStringLiteral("16.0.17928");
+    out.result.entryId = QStringLiteral("word");
+    out.result.runStatus = wv::RunStatus::Completed;
+    out.result.cleanupStatus = wv::CleanupStatus::Ok;
+    wv::CaseResult cr;
+    cr.caseId = QStringLiteral("BASE-01");
+    cr.name = QStringLiteral("沙箱准备与入口校验");
+    cr.severity = wv::Severity::P0;
+    cr.status = wv::CaseStatus::Pass;
+    cr.durationMs = 210;
+    out.result.cases.append(cr);
+    out.result.summary = wv::ResultAggregator::aggregate(out.result);
+
+    win.applyRunOutcome(out);
+
+    // 1. Export HTML
+    const QString htmlPath = td.filePath(QStringLiteral("report.html"));
+    QString err;
+    QVERIFY2(win.exportLastReportToHtml(htmlPath, &err), qPrintable(err));
+    QFile hf(htmlPath);
+    QVERIFY(hf.open(QIODevice::ReadOnly));
+    const QString htmlText = QString::fromUtf8(hf.readAll());
+    QVERIFY(htmlText.contains(QStringLiteral("<!DOCTYPE html>")));
+    QVERIFY(htmlText.contains(QStringLiteral("Microsoft Office 2024 测试")));
+    QVERIFY(htmlText.contains(QStringLiteral("BASE-01")));
+
+    // 2. Export PDF directly from last outcome
+    const QString pdfPath = td.filePath(QStringLiteral("report.pdf"));
+    QVERIFY2(win.exportLastReportToPdf(pdfPath, &err), qPrintable(err));
+    QFile pf(pdfPath);
+    QVERIFY(pf.open(QIODevice::ReadOnly));
+    QVERIFY(pf.size() > 1024);
+    QCOMPARE(pf.read(5), QByteArray("%PDF-"));
+    pf.close();
+
+    // 3. Convert arbitrary Markdown file to PDF via GUI hook
+    const QString mdSrc = td.filePath(QStringLiteral("custom_notes.md"));
+    {
+        QFile mf(mdSrc);
+        QVERIFY(mf.open(QIODevice::WriteOnly));
+        mf.write("# 自定义 Markdown 转 PDF 验证\n\n| 列A | 列B |\n|---|---|\n| 1 | PASS |\n\n> 支持中文表格与代码块\n");
+    }
+    const QString pdfFromMd = td.filePath(QStringLiteral("custom_notes.pdf"));
+    QVERIFY2(win.convertMarkdownFileToPdf(mdSrc, pdfFromMd, &err), qPrintable(err));
+    QFile pf2(pdfFromMd);
+    QVERIFY(pf2.open(QIODevice::ReadOnly));
+    QVERIFY(pf2.size() > 1024);
+    QCOMPARE(pf2.read(5), QByteArray("%PDF-"));
+    pf2.close();
+
+    // 4. Verify headless CLI `md2pdf` works even with DISPLAY cleared
+    const QString cliBin = buildDir + QStringLiteral("/src/cli/wineverity-cli");
+    if (QFileInfo(cliBin).isExecutable()) {
+        const QString cliPdf = td.filePath(QStringLiteral("cli_headless.pdf"));
+        QProcess proc;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.remove(QStringLiteral("DISPLAY"));
+        env.remove(QStringLiteral("QT_QPA_PLATFORM"));
+        proc.setProcessEnvironment(env);
+        proc.start(cliBin, {QStringLiteral("md2pdf"), mdSrc, cliPdf, QStringLiteral("--json")});
+        QVERIFY(proc.waitForFinished(20000));
+        QCOMPARE(proc.exitCode(), 0);
+        QFile pf3(cliPdf);
+        QVERIFY(pf3.open(QIODevice::ReadOnly));
+        QVERIFY(pf3.size() > 1024);
+        QCOMPARE(pf3.read(5), QByteArray("%PDF-"));
+    }
+
+    qunsetenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG");
+}
+
+void TestGuiWorkbench::testAiCaseStudioAnd3000PlusTreeScale() {
+    qputenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG", "1");
+    const QString profilesDir = QStringLiteral(WV_SOURCE_DIR) + QStringLiteral("/profiles");
+    wv::MainWindow win(profilesDir);
+
+    // Verify new page 5 (AI Doc & Case Studio) is reachable alongside pages 0..4
+    QVERIFY(win.aiCaseStudioWidget() != nullptr);
+    win.selectWorkspacePage(5, false);
+    QCOMPARE(win.activeWorkspacePage(), 5);
+    win.selectWorkspacePage(0, false);
+
+    // Load 3,200 post-login discovered cases into CaseTreeModel & verify fast search for "插入列"
+    QList<wv::TestCaseSpec> bigCatalog;
+    bigCatalog.reserve(3200);
+    for (int i = 0; i < 3200; ++i) {
+        wv::TestCaseSpec tc;
+        tc.caseId = QStringLiteral("TC-UI-SCALE-%1").arg(i + 1, 4, 10, QLatin1Char('0'));
+        tc.name = (i % 40 == 0)
+            ? QStringLiteral("[插入] 控件直达交互验证：插入 > 表格 > 插入列 #%1").arg(i)
+            : QStringLiteral("[开始] 功能区控件交互验证：按钮 #%1").arg(i);
+        tc.category = (i % 3 == 0) ? wv::CategoryId::Render : wv::CategoryId::Interaction;
+        tc.severity = (i % 5 == 0) ? wv::Severity::P1 : wv::Severity::P2;
+        tc.required = false;
+        tc.intensity = wv::Intensity::Low;
+        tc.source = wv::CaseSource::AiRuntimeExpanded;
+        bigCatalog.append(tc);
+    }
+
+    QElapsedTimer t;
+    t.start();
+    win.caseTreeModel()->appendCatalogCases(bigCatalog);
+    const qint64 loadMs = t.elapsed();
+    QCOMPARE(win.caseTreeModel()->totalCaseCount(), 3200);
+    QCOMPARE(win.caseTreeModel()->catalogedOnlyCount(), 3200);
+    QVERIFY2(loadMs < 1500, qPrintable(QStringLiteral("3200-case model load took too long: %1 ms").arg(loadMs)));
+
+    // Verify filter finds "插入列" accurately across 3,200 rows
+    win.filterProxy()->setSearchText(QStringLiteral("插入列"));
+    int matchedRows = 0;
+    for (int catRow = 0; catRow < win.filterProxy()->rowCount(); ++catRow) {
+        matchedRows += win.filterProxy()->rowCount(win.filterProxy()->index(catRow, 0));
+    }
+    QCOMPARE(matchedRows, 80); // 3200 / 40 = 80
+    win.filterProxy()->setSearchText(QString());
+
+    qunsetenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG");
 }
 
 QTEST_MAIN(TestGuiWorkbench)

@@ -4,6 +4,7 @@
 #include "monitor/telemetry_monitor.h"
 
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -172,6 +173,72 @@ void restoreWritableTree(const QString &path) {
     }
 }
 
+QString buildWineRelayIncludeSpec(const QStringList &modules) {
+    QStringList eff = modules;
+    if (eff.isEmpty()) {
+        eff = QStringList{
+            QStringLiteral("user32"), QStringLiteral("kernel32"), QStringLiteral("kernelbase"),
+            QStringLiteral("gdi32"), QStringLiteral("riched20"), QStringLiteral("comdlg32"),
+            QStringLiteral("winhttp"), QStringLiteral("wininet"), QStringLiteral("dwrite"),
+        };
+    }
+    QStringList patterns;
+    for (const QString &raw : eff) {
+        QString m = raw.trimmed().toLower();
+        if (m.endsWith(QLatin1String(".dll"))) m.chop(4);
+        if (m.isEmpty()) continue;
+        if (m == QLatin1String("kernel32") || m == QLatin1String("kernelbase")) {
+            // Wine RelayInclude supports exact "mod.Func" or full "mod.*" (NOT prefix wildcards like CreateFile*).
+            // Enumerate high-signal file/directory/process/library APIs to capture real I/O without >300 MB boot noise.
+            static const char *const kFileApis[] = {
+                "CreateFileW", "CreateFileA", "CreateFile2",
+                "WriteFile", "WriteFileEx", "ReadFile", "ReadFileEx",
+                "FlushFileBuffers", "SetFilePointer", "SetFilePointerEx",
+                "DeleteFileW", "DeleteFileA", "MoveFileW", "MoveFileExW", "CopyFileW",
+                "CreateDirectoryW", "CreateDirectoryA", "RemoveDirectoryW",
+                "CreateProcessW", "CreateProcessA",
+                "GetFileAttributesW", "GetFileAttributesExW", "GetFileSize", "GetFileSizeEx",
+                "LoadLibraryW", "LoadLibraryA", "LoadLibraryExW"
+            };
+            for (const char *api : kFileApis) {
+                patterns.append(m + QLatin1Char('.') + QLatin1String(api));
+            }
+        } else {
+            patterns.append(m + QStringLiteral(".*"));
+        }
+    }
+    patterns.removeDuplicates();
+    return patterns.join(QLatin1Char(';'));
+}
+
+bool writeDiagnosticRelayUserReg(const QString &sourceUserReg,
+                                 const QString &destUserReg,
+                                 const QString &relayIncludeSpec) {
+    QByteArray base = "WINE REGISTRY Version 2\n";
+    if (!sourceUserReg.isEmpty() && QFileInfo(sourceUserReg).isFile()) {
+        QFile sf(sourceUserReg);
+        if (sf.open(QIODevice::ReadOnly)) {
+            const QByteArray existing = sf.readAll();
+            if (!existing.trimmed().isEmpty()) {
+                base = existing;
+            }
+        }
+    }
+    if (!base.endsWith('\n')) base.append('\n');
+    QString escaped = relayIncludeSpec;
+    escaped.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+    escaped.replace(QLatin1Char('"'), QStringLiteral("\\\""));
+    base.append("\n[Software\\\\Wine\\\\Debug] 1700000000\n\"RelayInclude\"=\"");
+    base.append(escaped.toUtf8());
+    base.append("\"\n");
+
+    QFile df(destUserReg);
+    if (!df.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    return df.write(base) == base.size() && df.flush();
+}
+
 } // namespace
 
 L1Sandbox::L1Sandbox(QString runId)
@@ -203,6 +270,11 @@ void L1Sandbox::setPreparedRootfsDir(const QString &rootfsDir) {
         m_paths.rootfsDir = rootfsDir;
         m_usingExternalRootfs = true;
     }
+}
+
+void L1Sandbox::setWineApiTrace(bool enabled, const QStringList &modules) {
+    m_wineApiTraceEnabled = enabled;
+    m_wineApiTraceModules = modules;
 }
 
 bool L1Sandbox::preflightIsolation(QString *reasonCodeOut, QString *errorOut) {
@@ -380,6 +452,21 @@ bool L1Sandbox::buildLaunchCommand(const AppManifest &manifest,
                           << m_paths.containersDir
                           << (entry.appRoot + QStringLiteral("/containers"));
             }
+            // R7: In bounded diagnostic trace mode, overlay a sandbox-local user.reg with Wine RelayInclude
+            // over template/user.reg (WITHOUT modifying host/cache template!) so wineboot & app emit only
+            // targeted module calls instead of ~900 MB of unfiltered boot spam.
+            if (m_wineApiTraceEnabled && !entry.templatePath.isEmpty()) {
+                const QString hostTplUserReg = m_paths.rootfsDir + entry.templatePath + QStringLiteral("/user.reg");
+                if (QFileInfo(hostTplUserReg).isFile()) {
+                    const QString diagUserReg = m_paths.logsDir + QStringLiteral("/diagnostic_user.reg");
+                    if (writeDiagnosticRelayUserReg(hostTplUserReg, diagUserReg,
+                                                    buildWineRelayIncludeSpec(m_wineApiTraceModules))) {
+                        bwrapArgs << QStringLiteral("--ro-bind")
+                                  << diagUserReg
+                                  << (entry.templatePath + QStringLiteral("/user.reg"));
+                    }
+                }
+            }
         }
         // Preserve in-package /usr/bin symlinks/entries using unprivileged ro-overlay when supported
         const QString stageUsrBin = m_paths.rootfsDir + QStringLiteral("/usr/bin");
@@ -480,7 +567,11 @@ bool L1Sandbox::buildLaunchCommand(const AppManifest &manifest,
     env.insert(QStringLiteral("WV_TASK_RUN_ID"), m_runId);
     env.insert(QStringLiteral("WV_TASK_FILES_DIR"), m_paths.taskFilesDir);
     env.insert(QStringLiteral("WV_TASK_DOCS_DIR"), m_paths.taskFilesDir + QStringLiteral("/docs"));
-    env.insert(QStringLiteral("WINEDEBUG"), QStringLiteral("err+all,+loaddll"));
+    if (m_wineApiTraceEnabled) {
+        env.insert(QStringLiteral("WINEDEBUG"), QStringLiteral("err+all,+relay,+timestamp"));
+    } else {
+        env.insert(QStringLiteral("WINEDEBUG"), QStringLiteral("err+all,+loaddll"));
+    }
 
     // For non-ExeHarbor direct_exe, assign isolated WINEPREFIX inside sandbox
     QString prefixHint = resolveTaskPrefixPath(entry);
@@ -488,6 +579,11 @@ bool L1Sandbox::buildLaunchCommand(const AppManifest &manifest,
         prefixHint = m_paths.containersDir + QStringLiteral("/direct-prefix");
         QDir().mkpath(prefixHint);
         env.insert(QStringLiteral("WINEPREFIX"), prefixHint);
+        if (m_wineApiTraceEnabled) {
+            const QString directUserReg = prefixHint + QStringLiteral("/user.reg");
+            (void)writeDiagnosticRelayUserReg(directUserReg, directUserReg,
+                                              buildWineRelayIncludeSpec(m_wineApiTraceModules));
+        }
     }
 
     if (cmdOut) {

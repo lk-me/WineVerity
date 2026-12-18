@@ -1,6 +1,7 @@
 #include "models/case_tree_model.h"
 
 #include "i18n/i18n.h"
+#include "theme/apple_theme.h"
 
 #include <QBrush>
 #include <QColor>
@@ -13,25 +14,27 @@ namespace wv {
 namespace {
 
 QColor severityColor(Severity s) {
+    const bool dark = AppleTheme::instance().isDark();
     switch (s) {
-    case Severity::P0: return QColor(200, 38, 38);
-    case Severity::P1: return QColor(205, 110, 18);
-    case Severity::P2: return QColor(37, 109, 195);
-    case Severity::P3: return QColor(124, 77, 185);
+    case Severity::P0: return dark ? QColor(255, 69, 58)  : QColor(215, 0, 21);
+    case Severity::P1: return dark ? QColor(255, 159, 10) : QColor(201, 100, 0);
+    case Severity::P2: return dark ? QColor(10, 132, 255) : QColor(0, 102, 214);
+    case Severity::P3: return dark ? QColor(191, 90, 242) : QColor(137, 68, 171);
     }
-    return QColor(80, 80, 80);
+    return dark ? QColor(174, 174, 178) : QColor(80, 80, 80);
 }
 
 QColor statusColor(bool executed, CaseStatus st) {
-    if (!executed) return QColor(110, 120, 132);
+    const bool dark = AppleTheme::instance().isDark();
+    if (!executed) return dark ? QColor(152, 152, 157) : QColor(110, 110, 115);
     switch (st) {
-    case CaseStatus::Pass:          return QColor(22, 138, 66);
-    case CaseStatus::Fail:          return QColor(205, 36, 36);
-    case CaseStatus::Blocked:       return QColor(196, 122, 14);
-    case CaseStatus::Skip:          return QColor(95, 112, 135);
-    case CaseStatus::NotApplicable: return QColor(130, 130, 130);
+    case CaseStatus::Pass:          return dark ? QColor(48, 209, 88)  : QColor(36, 138, 61);
+    case CaseStatus::Fail:          return dark ? QColor(255, 69, 58)  : QColor(215, 0, 21);
+    case CaseStatus::Blocked:       return dark ? QColor(255, 159, 10) : QColor(201, 100, 0);
+    case CaseStatus::Skip:          return dark ? QColor(142, 142, 147) : QColor(99, 99, 102);
+    case CaseStatus::NotApplicable: return dark ? QColor(120, 120, 126) : QColor(142, 142, 147);
     }
-    return QColor(80, 80, 80);
+    return dark ? QColor(174, 174, 178) : QColor(80, 80, 80);
 }
 
 } // namespace
@@ -47,9 +50,12 @@ CaseTreeModel::CaseTreeModel(QObject *parent)
         CategoryId::Stress,
     };
     for (CategoryId c : kOrder) {
-        m_buckets.append(CategoryBucket{c, {}});
+        m_buckets.append(CategoryBucket{c, {}, {}});
     }
     connect(&I18n::instance(), &I18n::languageChanged, this, &CaseTreeModel::refreshTranslations);
+    connect(&AppleTheme::instance(), &AppleTheme::appearanceChanged, this, [this](AppleAppearance) {
+        refreshTranslations();
+    });
 }
 
 int CaseTreeModel::bucketIndexFor(CategoryId cat) const {
@@ -59,22 +65,37 @@ int CaseTreeModel::bucketIndexFor(CategoryId cat) const {
     return 0;
 }
 
+void CaseTreeModel::rebuildIndex(CategoryBucket &bucket) {
+    bucket.indexByCaseId.clear();
+    bucket.indexByCaseId.reserve(bucket.items.size());
+    for (int i = 0; i < bucket.items.size(); ++i) {
+        bucket.indexByCaseId.insert(bucket.items[i].caseId, i);
+    }
+}
+
 void CaseTreeModel::sortBucketBySeverity(CategoryBucket &bucket) {
     std::stable_sort(bucket.items.begin(), bucket.items.end(),
                      [](const CaseRowItem &a, const CaseRowItem &b) {
                          return static_cast<int>(a.severity) < static_cast<int>(b.severity);
                      });
+    rebuildIndex(bucket);
 }
 
 void CaseTreeModel::clear() {
     beginResetModel();
-    for (auto &b : m_buckets) b.items.clear();
+    for (auto &b : m_buckets) {
+        b.items.clear();
+        b.indexByCaseId.clear();
+    }
     endResetModel();
 }
 
 void CaseTreeModel::loadPlan(const TestPlan &plan) {
     beginResetModel();
-    for (auto &b : m_buckets) b.items.clear();
+    for (auto &b : m_buckets) {
+        b.items.clear();
+        b.indexByCaseId.clear();
+    }
     for (const auto &c : plan.cases) {
         CaseRowItem row;
         row.caseId = c.caseId;
@@ -84,13 +105,81 @@ void CaseTreeModel::loadPlan(const TestPlan &plan) {
         row.required = c.required;
         row.source = c.source;
         row.executed = false;
-        m_buckets[bucketIndexFor(c.category)].items.append(row);
+        row.catalogOnly = false;
+        auto &b = m_buckets[bucketIndexFor(c.category)];
+        if (b.indexByCaseId.contains(row.caseId)) continue;
+        b.indexByCaseId.insert(row.caseId, b.items.size());
+        b.items.append(row);
     }
     for (auto &b : m_buckets) sortBucketBySeverity(b);
     endResetModel();
 }
 
+void CaseTreeModel::appendCatalogCases(const QList<TestCaseSpec> &catalogCases) {
+    if (catalogCases.isEmpty()) return;
+    beginResetModel();
+    for (const auto &c : catalogCases) {
+        auto &b = m_buckets[bucketIndexFor(c.category)];
+        if (b.indexByCaseId.contains(c.caseId)) continue;
+        CaseRowItem row;
+        row.caseId = c.caseId;
+        row.name = c.name;
+        row.category = c.category;
+        row.severity = c.severity;
+        row.required = false;
+        row.source = c.source;
+        row.executed = false;
+        row.catalogOnly = true;
+        row.reasonCode = QStringLiteral("CATALOGED");
+        row.detail = QStringLiteral("Post-login discovered UI case cataloged for replay");
+        b.indexByCaseId.insert(row.caseId, b.items.size());
+        b.items.append(row);
+    }
+    endResetModel();
+}
+
 void CaseTreeModel::applyResults(const QList<CaseResult> &results) {
+    if (results.size() > 64) {
+        beginResetModel();
+        for (const auto &cr : results) {
+            const int bi = bucketIndexFor(cr.category);
+            auto &bucket = m_buckets[bi];
+            auto itIdx = bucket.indexByCaseId.constFind(cr.caseId);
+            if (itIdx != bucket.indexByCaseId.constEnd()) {
+                auto &it = bucket.items[itIdx.value()];
+                it.name = cr.name;
+                it.severity = cr.severity;
+                it.required = cr.required;
+                it.source = cr.source;
+                it.executed = true;
+                it.catalogOnly = false;
+                it.status = cr.status;
+                it.reasonCode = cr.reasonCode;
+                it.detail = cr.detail;
+                it.durationMs = cr.durationMs;
+                it.evidencePaths = cr.evidencePaths;
+            } else {
+                CaseRowItem row;
+                row.caseId = cr.caseId;
+                row.name = cr.name;
+                row.category = cr.category;
+                row.severity = cr.severity;
+                row.required = cr.required;
+                row.source = cr.source;
+                row.executed = true;
+                row.catalogOnly = false;
+                row.status = cr.status;
+                row.reasonCode = cr.reasonCode;
+                row.detail = cr.detail;
+                row.durationMs = cr.durationMs;
+                row.evidencePaths = cr.evidencePaths;
+                bucket.indexByCaseId.insert(row.caseId, bucket.items.size());
+                bucket.items.append(row);
+            }
+        }
+        endResetModel();
+        return;
+    }
     for (const auto &cr : results) {
         upsertCaseResult(cr);
     }
@@ -101,23 +190,24 @@ void CaseTreeModel::upsertCaseResult(const CaseResult &cr) {
     auto &bucket = m_buckets[bi];
     const QModelIndex catIdx = index(bi, 0);
 
-    for (int r = 0; r < bucket.items.size(); ++r) {
-        if (bucket.items[r].caseId == cr.caseId) {
-            auto &it = bucket.items[r];
-            it.name = cr.name;
-            it.severity = cr.severity;
-            it.required = cr.required;
-            it.source = cr.source;
-            it.executed = true;
-            it.status = cr.status;
-            it.reasonCode = cr.reasonCode;
-            it.detail = cr.detail;
-            it.durationMs = cr.durationMs;
-            it.evidencePaths = cr.evidencePaths;
-            emit dataChanged(index(r, 0, catIdx), index(r, ColCount - 1, catIdx));
-            emit dataChanged(index(bi, 0), index(bi, ColCount - 1));
-            return;
-        }
+    auto existingIt = bucket.indexByCaseId.constFind(cr.caseId);
+    if (existingIt != bucket.indexByCaseId.constEnd()) {
+        const int r = existingIt.value();
+        auto &it = bucket.items[r];
+        it.name = cr.name;
+        it.severity = cr.severity;
+        it.required = cr.required;
+        it.source = cr.source;
+        it.executed = true;
+        it.catalogOnly = false;
+        it.status = cr.status;
+        it.reasonCode = cr.reasonCode;
+        it.detail = cr.detail;
+        it.durationMs = cr.durationMs;
+        it.evidencePaths = cr.evidencePaths;
+        emit dataChanged(index(r, 0, catIdx), index(r, ColCount - 1, catIdx));
+        emit dataChanged(index(bi, 0), index(bi, ColCount - 1));
+        return;
     }
 
     const int newRow = bucket.items.size();
@@ -130,11 +220,13 @@ void CaseTreeModel::upsertCaseResult(const CaseResult &cr) {
     row.required = cr.required;
     row.source = cr.source;
     row.executed = true;
+    row.catalogOnly = false;
     row.status = cr.status;
     row.reasonCode = cr.reasonCode;
     row.detail = cr.detail;
     row.durationMs = cr.durationMs;
     row.evidencePaths = cr.evidencePaths;
+    bucket.indexByCaseId.insert(row.caseId, newRow);
     bucket.items.append(row);
     endInsertRows();
     emit dataChanged(index(bi, 0), index(bi, ColCount - 1));
@@ -143,6 +235,16 @@ void CaseTreeModel::upsertCaseResult(const CaseResult &cr) {
 int CaseTreeModel::totalCaseCount() const {
     int n = 0;
     for (const auto &b : m_buckets) n += b.items.size();
+    return n;
+}
+
+int CaseTreeModel::catalogedOnlyCount() const {
+    int n = 0;
+    for (const auto &b : m_buckets) {
+        for (const auto &it : b.items) {
+            if (it.catalogOnly && !it.executed) ++n;
+        }
+    }
     return n;
 }
 
@@ -194,7 +296,10 @@ QVariant CaseTreeModel::data(const QModelIndex &idx, int role) const {
             return f;
         }
         if (role == Qt::BackgroundRole) {
-            return QBrush(QColor(241, 245, 249));
+            return QBrush(AppleTheme::instance().isDark() ? QColor(52, 52, 58) : QColor(242, 242, 247));
+        }
+        if (role == Qt::ForegroundRole) {
+            return QBrush(AppleTheme::instance().isDark() ? QColor(245, 245, 247) : QColor(29, 29, 31));
         }
         if (role == Qt::DisplayRole) {
             if (idx.column() == ColId) {
@@ -247,7 +352,11 @@ QVariant CaseTreeModel::data(const QModelIndex &idx, int role) const {
         case ColSeverity: return i18n.severityName(item.severity);
         case ColRequired: return item.required ? i18n.bi("是", "Yes") : i18n.bi("否", "No");
         case ColSource:   return i18n.sourceName(item.source);
-        case ColStatus:   return item.executed ? i18n.statusName(item.status) : i18n.bi("待执行", "Pending");
+        case ColStatus:   return item.executed
+                                 ? i18n.statusName(item.status)
+                                 : (item.catalogOnly
+                                        ? i18n.bi("已编录(待回放)", "Cataloged")
+                                        : i18n.bi("待执行", "Pending"));
         case ColDuration: return item.executed ? QStringLiteral("%1 ms").arg(item.durationMs) : QStringLiteral("-");
         case ColReasonEvidence: {
             QStringList parts;

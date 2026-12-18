@@ -35,6 +35,9 @@ public:
     qint64 remainingBudgetMs(qint64 deadlineElapsedMs) const;
     int resolvedReadyTimeoutMs(int stepTimeoutMs) const;
     int resolvedExitTimeoutMs(int stepTimeoutMs) const;
+    // Materializes effective runtime overrides (timeouts, sample durations, exit_action)
+    // directly into the frozen TestPlan contract so archived replay & ParityComparator see exact rules (T3).
+    void applyRuntimeOverridesToFrozenPlan();
 
     // Resource acquisition helpers
     bool createDisplayDriver(QString *errorOut);
@@ -102,6 +105,8 @@ public:
     QSet<QString> satisfiedPreconditions;
     QHash<QString, QString> runtimeVars;
     QJsonObject effectiveConfig;
+    QJsonArray stressStepResults;
+    QJsonArray executedDynamicCases; // R9: persisted to replay_bundle/dynamic_cases.json for parity contract comparison
 
     bool reportTreeReady = false;
     bool isolationPreflightPassed = false;

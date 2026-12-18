@@ -1,6 +1,7 @@
 #include "engine/test_runner.h"
 
 #include "ai/ai_gateway.h"
+#include "ai/app_case_author.h"
 #include "analyzer/package_analyzer.h"
 #include "engine/case_executor.h"
 #include "engine/gui_lifecycle.h"
@@ -12,10 +13,18 @@
 #include "engine/vnc_takeover.h"
 #include "plan/action_registry.h"
 #include "plan/plan_compiler.h"
+#include "regression/regression_pack.h"
 #include "sandbox/l1_sandbox.h"
 #include "sandbox/prepared_package.h"
+#include "spec/requirements_spec.h"
+#include "util/qt_compat.h"
 
+#include <QDateTime>
+#include <QFile>
 #include <QFileInfo>
+#include <QThread>
+
+#include <algorithm>
 
 namespace wv {
 
@@ -83,11 +92,52 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         return finalizer.finish(true);
     }
 
+    auto emitProgress = [&](int pct, const QString &stage, const QString &detail) {
+        if (opts.callbacks.onProgress) {
+            opts.callbacks.onProgress(pct, stage, detail);
+        }
+    };
+
     // 1. Static package analysis & content-addressed rootfs preparation (PreparedPackage)
     recorder.recordEvent(QStringLiteral("parse"), {}, {}, QStringLiteral("START"), {}, opts.inputPath);
+    emitProgress(2, QStringLiteral("parse"), QFileInfo(opts.inputPath).fileName());
+
+    const QFileInfo inputFi(opts.inputPath);
+    const AppManifest *reusableManifest = nullptr;
+    if (!opts.precomputedManifest.entries.isEmpty()
+        && !opts.precomputedManifest.inputSha256.isEmpty()
+        && opts.precomputedManifest.inputPath == inputFi.absoluteFilePath()
+        && opts.precomputedFileSize >= 0
+        && inputFi.exists()
+        && inputFi.size() == opts.precomputedFileSize
+        && inputFi.lastModified().toMSecsSinceEpoch() == opts.precomputedMtimeMs) {
+        reusableManifest = &opts.precomputedManifest;
+    }
+
+    auto prepProgressCb = [&](const AnalyzeProgress &ap) {
+        if (ap.percent >= 0) {
+            emitProgress(2 + (ap.percent * 33) / 100, ap.stage, ap.detail);
+        } else {
+            emitProgress(-1, ap.stage, ap.detail);
+        }
+    };
+
     QString parseErr;
     PreparedPackage prepared;
-    if (!PreparedPackage::acquire(opts.inputPath, &prepared, &parseErr)) {
+    if (!PreparedPackage::acquire(opts.inputPath,
+                                  &prepared,
+                                  &parseErr,
+                                  QString(),
+                                  prepProgressCb,
+                                  opts.cancelFlag,
+                                  reusableManifest)) {
+        if (session.isCancelled()) {
+            res.runStatus = RunStatus::Cancelled;
+            res.cleanupStatus = CleanupStatus::NotNeeded;
+            recorder.recordEvent(QStringLiteral("parse"), {}, {}, QStringLiteral("CANCELLED"),
+                                 QStringLiteral("CANCELLED"), parseErr);
+            return finalizer.finish(true);
+        }
         res.runStatus = RunStatus::Blocked;
         res.cleanupStatus = CleanupStatus::NotNeeded;
         recorder.recordWarning(parseErr);
@@ -96,7 +146,14 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         return finalizer.finish(true);
     }
     res.manifest = prepared.manifest;
+    for (const QString &mw : res.manifest.warnings) {
+        recorder.recordWarning(mw);
+    }
     session.preparedRootfsDir = prepared.readOnlyRootfsDir;
+    emitProgress(38, QStringLiteral("plan"),
+                 prepared.fromCache
+                     ? QStringLiteral("Using cached read-only rootfs")
+                     : QStringLiteral("Package rootfs prepared"));
 
     const QString baseSlug = QFileInfo(opts.inputPath).completeBaseName();
     res.appName = !res.manifest.debPackage.isEmpty() ? res.manifest.debPackage : baseSlug;
@@ -142,26 +199,139 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         return finalizer.finish(true);
     }
 
+    const bool isFixedStressReplay = opts.fixedStressReplay || !opts.stressRecipePath.isEmpty();
+    res.traceEnabled = opts.traceWineApi;
+    res.traceModules = opts.traceModules;
+    res.intentionalChanges = opts.intentionalChanges;
+    session.sandbox().setWineApiTrace(opts.traceWineApi, opts.traceModules);
+    if (isFixedStressReplay) {
+        res.executionMode = QStringLiteral("fixed_stress_replay");
+        res.intensity = Intensity::High;
+        res.aiEnabled = false;
+    } else if (opts.traceWineApi) {
+        res.executionMode = QStringLiteral("diagnostic_trace");
+    } else {
+        res.executionMode = (opts.intensity == Intensity::High)
+            ? QStringLiteral("standard_high")
+            : QStringLiteral("standard_low");
+    }
+
     QList<ValidationError> planErrs;
     QString blockRc, blockMsg;
-    if (!PlanCompiler::compile(selected, session.profilesDir, opts.explicitProfileId,
-                               opts.intensity, opts.aiEnabled, opts.loginStrategy,
-                               &session.actionRegistry(),
-                               &res.plan, &planErrs, &blockRc, &blockMsg)) {
-        res.runStatus = RunStatus::Blocked;
-        res.cleanupStatus = CleanupStatus::NotNeeded;
-        recorder.recordWarning(blockMsg);
-        recorder.recordEvent(QStringLiteral("preflight"), {}, {}, QStringLiteral("BLOCKED"), blockRc, blockMsg);
-        return finalizer.finish(true);
+    if (isFixedStressReplay) {
+        if (opts.aiEnabled) {
+            recorder.recordWarning(QStringLiteral("FixedStressReplay disables new AI action generation; running audited recipe only"));
+        }
+        StressReplayAuditOptions auditOpts;
+        auditOpts.targetAppId = !res.manifest.debPackage.isEmpty() ? res.manifest.debPackage : res.appName;
+        auditOpts.targetEntryId = selected.entryId;
+        auditOpts.targetAppBuild = !res.appVersion.isEmpty() ? res.appVersion : res.manifest.debVersion;
+        auditOpts.expectedRecipeSha256 = opts.expectedRecipeSha256;
+        auditOpts.allowCandidateRecipe = opts.allowCandidateRecipe;
+        auditOpts.allowTargetOverride = opts.allowRecipeTargetOverride;
+
+        StressRecipe stressRecipe;
+        if (!RegressionPack::loadAndAuditStressRecipe(
+                opts.stressRecipePath, &session.actionRegistry(), &stressRecipe, &blockRc, &blockMsg, auditOpts)) {
+            res.runStatus = RunStatus::Blocked;
+            res.cleanupStatus = CleanupStatus::NotNeeded;
+            recorder.recordWarning(blockMsg);
+            recorder.recordEvent(QStringLiteral("preflight"), {}, {}, QStringLiteral("BLOCKED"), blockRc, blockMsg);
+            return finalizer.finish(true);
+        }
+        if (opts.allowRecipeTargetOverride) {
+            const QString targetNote = QStringLiteral("recipe_target_override:%1/%2/%3->%4/%5/%6")
+                                           .arg(stressRecipe.appId, stressRecipe.entryId, stressRecipe.appBuild,
+                                                auditOpts.targetAppId, auditOpts.targetEntryId, auditOpts.targetAppBuild);
+            if (!res.intentionalChanges.contains(targetNote)) {
+                res.intentionalChanges.append(targetNote);
+            }
+        }
+        if (!RegressionPack::compileFixedStressPlan(
+                stressRecipe, selected, session.profilesDir, opts.loginStrategy,
+                &session.actionRegistry(), &res.plan, &blockRc, &blockMsg)) {
+            res.runStatus = RunStatus::Blocked;
+            res.cleanupStatus = CleanupStatus::NotNeeded;
+            recorder.recordWarning(blockMsg);
+            recorder.recordEvent(QStringLiteral("preflight"), {}, {}, QStringLiteral("BLOCKED"), blockRc, blockMsg);
+            return finalizer.finish(true);
+        }
+        recorder.recordEvent(QStringLiteral("fixed_stress_replay"), {}, {}, QStringLiteral("AUDITED"),
+                             {}, QStringLiteral("Loaded audited recipe '%1' (%2 step(s), seed=%3, sha256=%4)")
+                                     .arg(stressRecipe.recipeId).arg(stressRecipe.steps.size())
+                                     .arg(stressRecipe.seed).arg(stressRecipe.recipeSha256.left(12)));
+    } else {
+        if (!PlanCompiler::compile(selected, session.profilesDir, opts.explicitProfileId,
+                                   opts.intensity, opts.aiEnabled, opts.loginStrategy,
+                                   &session.actionRegistry(),
+                                   &res.plan, &planErrs, &blockRc, &blockMsg)) {
+            res.runStatus = RunStatus::Blocked;
+            res.cleanupStatus = CleanupStatus::NotNeeded;
+            recorder.recordWarning(blockMsg);
+            recorder.recordEvent(QStringLiteral("preflight"), {}, {}, QStringLiteral("BLOCKED"), blockRc, blockMsg);
+            return finalizer.finish(true);
+        }
     }
 
     if (opts.verifySecondLaunch) {
         (void)GuiLifecycle::appendSecondLaunchCase(&res.plan);
     }
 
+    // Materialize runtime overrides into the frozen TestPlan contract BEFORE execution/publishing (T3)
+    session.applyRuntimeOverridesToFrozenPlan();
+
+    // 2a. Attach reviewed product requirements.json (explicit or auto-discovered) & evaluate coverage (Phase 2)
+    {
+        QString reqPath = opts.requirementsPath.trimmed();
+        if (reqPath.isEmpty()) {
+            reqPath = RequirementsSpecManager::discoverForEntry(
+                session.profilesDir, res.manifest, selected, res.plan.appProfile);
+        }
+        ProductRequirementsSpec reqSpec;
+        bool loaded = false;
+        if (!reqPath.isEmpty()) {
+            QString reqErr;
+            if (RequirementsSpecManager::loadFromFile(reqPath, &reqSpec, &reqErr)) {
+                loaded = true;
+            } else {
+                recorder.recordWarning(QStringLiteral("Failed to load requirements spec '%1': %2").arg(reqPath, reqErr));
+            }
+        }
+        const RequirementCoverageSummary cov = RequirementsSpecManager::evaluatePlanCoverage(
+            loaded ? &reqSpec : nullptr, res.plan, res.manifest, selected);
+        if (loaded) {
+            const QSet<QString> confirmedSet = wv::toQSet(cov.confirmedCoveredIds);
+            for (const ProductRequirement &req : reqSpec.requirements) {
+                if (!confirmedSet.contains(req.reqId)) continue;
+                for (TestCaseSpec &tc : res.plan.cases) {
+                    if (req.mappedCaseIds.contains(tc.caseId) && !tc.requirementIds.contains(req.reqId)) {
+                        tc.requirementIds.append(req.reqId);
+                    }
+                }
+            }
+        }
+        res.plan.requirementsCoverage = cov.toJson();
+        for (const QString &w : cov.warnings) {
+            recorder.recordWarning(QStringLiteral("RequirementsSpec: %1").arg(w));
+        }
+        recorder.recordEvent(
+            QStringLiteral("requirements"), {}, {},
+            loaded ? QStringLiteral("LOADED") : QStringLiteral("UNATTACHED"),
+            {},
+            loaded ? QStringLiteral("Spec '%1' (sha256=%2): confirmed_covered=%3, pending=%4, conflict=%5, uncovered=%6")
+                         .arg(QFileInfo(cov.specPath).fileName(), cov.specSha256.left(12))
+                         .arg(cov.confirmedCoveredIds.size())
+                         .arg(cov.pendingReviewIds.size())
+                         .arg(cov.conflictIds.size())
+                         .arg(cov.uncoveredBusinessScope.size())
+                   : QStringLiteral("No reviewed requirements.json found; generic baseline/profile only (uncovered=%1)")
+                         .arg(cov.uncoveredBusinessScope.size()));
+    }
+
     // 2b. Initialize AI Gateway & preflight model health when AI mode is enabled (M2 Section 5.2)
+    // FixedStressReplay strictly forbids AI planning / exploration!
     bool aiHealthy = false;
-    if (opts.aiEnabled) {
+    if (!isFixedStressReplay && opts.aiEnabled) {
         AiConfig effAi = opts.aiConfig;
         effAi.enabled = true;
         if (!opts.aiModel.isEmpty()) {
@@ -189,23 +359,155 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
             recorder.recordWarning(QStringLiteral("AI unavailable in LOW mode (%1); continuing with fixed plan only").arg(healthDetail));
         } else {
             // IP-1: Request AI-planned candidate cases and merge ONLY schema-valid additions
-            const AiPlanProposal ip1 = gw->planCandidates(res.manifest, res.plan, session.actionRegistry(), opts.cancelFlag);
-            if (ip1.ok && !ip1.candidateCases.isEmpty()) {
-                for (const TestCaseSpec &cand : ip1.candidateCases) {
+            if (!opts.extraPlannedCases.isEmpty()) {
+                // User already authored & reviewed cases in GUI AI Studio — merge directly without re-querying API
+                QSet<QString> existingIds;
+                for (const auto &c : res.plan.cases) existingIds.insert(c.caseId);
+                const int beforeCount = res.plan.cases.size();
+                int mergedCount = 0;
+                for (TestCaseSpec cand : opts.extraPlannedCases) {
+                    if (existingIds.contains(cand.caseId) || cand.caseId.startsWith(QLatin1String("BASE-"))) continue;
+                    if (res.plan.intensity == Intensity::Low && (cand.intensity == Intensity::High || cand.hasStressProfile)) {
+                        cand.intensity = Intensity::Low;
+                        cand.hasStressProfile = false;
+                        cand.stressProfile = QJsonObject{};
+                    }
+                    existingIds.insert(cand.caseId);
                     res.plan.cases.append(cand);
+                    ++mergedCount;
                 }
                 QList<ValidationError> mergedErrs;
-                if (!PlanCompiler::validatePlan(res.plan, &mergedErrs)) {
-                    // Roll back invalid AI-planned additions so base plan remains pristine
-                    for (int k = 0; k < ip1.candidateCases.size(); ++k) {
-                        res.plan.cases.removeLast();
+                if (mergedCount > 0 && !PlanCompiler::validatePlan(res.plan, &mergedErrs)) {
+                    while (res.plan.cases.size() > beforeCount) res.plan.cases.removeLast();
+                    recorder.recordWarning(QStringLiteral("Pre-authored AI cases failed merged plan validation; discarded"));
+                } else if (mergedCount > 0) {
+                    recorder.recordEvent(QStringLiteral("ai_plan"), {}, {}, QStringLiteral("MERGED"), {},
+                                         QStringLiteral("Merged %1 pre-authored AI doc-driven case(s)").arg(mergedCount));
+                }
+                if (!opts.precomputedAiAuthoringSummary.isEmpty()) {
+                    res.aiDocAuthoring = opts.precomputedAiAuthoringSummary;
+                }
+                if (!opts.precomputedProductDocMarkdown.isEmpty()) {
+                    const QString docOut = session.outcome().reportDir + QStringLiteral("/replay_bundle/ai_product_doc.md");
+                    QFile df(docOut);
+                    if (df.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                        df.write(opts.precomputedProductDocMarkdown.toUtf8());
+                        df.close();
+                        res.evidenceIndex.insert(QStringLiteral("ai_product_doc"), QStringLiteral("replay_bundle/ai_product_doc.md"));
                     }
-                    recorder.recordWarning(QStringLiteral("IP-1 candidate cases failed merged plan validation; discarded"));
-                } else {
-                    recorder.recordEvent(QStringLiteral("ai_plan"), {}, {}, QStringLiteral("MERGED"), {}, ip1.detail);
+                }
+            } else if (opts.enableAiDocAuthoring) {
+                AiAuthoringOptions aOpts;
+                aOpts.targetMinCasesKnown = std::max(100, effAi.minPlannedCasesForKnownApp);
+                aOpts.intensity = res.plan.intensity;
+                auto authProgress = [&](const AiAuthoringProgress &ap) {
+                    emitProgress(38 + (std::clamp(ap.percent, 0, 100) * 4) / 100,
+                                 QStringLiteral("ai_plan"),
+                                 ap.detail);
+                };
+                const AiAuthoringResult ar = AppCaseAuthor::authorCasesWithAiDialogue(
+                    gw.get(), res.manifest, selected, res.plan, session.actionRegistry(),
+                    aOpts, authProgress, opts.cancelFlag);
+                if (ar.cancelled) {
+                    res.runStatus = RunStatus::Cancelled;
+                    res.cleanupStatus = CleanupStatus::NotNeeded;
+                    recorder.recordEvent(QStringLiteral("ai_plan"), {}, {}, QStringLiteral("CANCELLED"),
+                                         QStringLiteral("CANCELLED"), QStringLiteral("AI doc authoring cancelled"));
+                    return finalizer.finish(true);
+                }
+                if (ar.ok && !ar.authoredCases.isEmpty()) {
+                    QSet<QString> existingIds;
+                    for (const auto &c : res.plan.cases) existingIds.insert(c.caseId);
+                    const int beforeCount = res.plan.cases.size();
+                    int mergedCount = 0;
+                    for (const TestCaseSpec &cand : ar.authoredCases) {
+                        if (existingIds.contains(cand.caseId) || cand.caseId.startsWith(QLatin1String("BASE-"))) continue;
+                        existingIds.insert(cand.caseId);
+                        res.plan.cases.append(cand);
+                        ++mergedCount;
+                    }
+                    QList<ValidationError> mergedErrs;
+                    if (mergedCount > 0 && !PlanCompiler::validatePlan(res.plan, &mergedErrs)) {
+                        while (res.plan.cases.size() > beforeCount) res.plan.cases.removeLast();
+                        recorder.recordWarning(QStringLiteral("AI doc-driven cases failed merged plan validation; discarded"));
+                    } else {
+                        QString docP, casesP, txP, expErr;
+                        const QString replayDir = session.outcome().reportDir + QStringLiteral("/replay_bundle");
+                        if (AppCaseAuthor::exportAuthoredArtifacts(ar, replayDir, &docP, &casesP, &txP, &expErr)) {
+                            res.evidenceIndex.insert(QStringLiteral("ai_product_doc"), QStringLiteral("replay_bundle/ai_product_doc.md"));
+                            res.evidenceIndex.insert(QStringLiteral("ai_planned_cases"), QStringLiteral("replay_bundle/ai_planned_cases.json"));
+                            res.evidenceIndex.insert(QStringLiteral("ai_dialogue_transcript"), QStringLiteral("replay_bundle/ai_dialogue_transcript.json"));
+                        }
+                        QJsonObject sumObj = ar.toJson();
+                        sumObj.remove(QStringLiteral("cases")); // Avoid duplicating full case array inside result.json summary
+                        sumObj.remove(QStringLiteral("transcript"));
+                        res.aiDocAuthoring = sumObj;
+                        recorder.recordEvent(QStringLiteral("ai_plan"), {}, {}, QStringLiteral("MERGED"), {}, ar.summary);
+                    }
+                }
+            } else {
+                const AiPlanProposal ip1 = gw->planCandidates(res.manifest, res.plan, session.actionRegistry(), opts.cancelFlag);
+                if (ip1.ok && !ip1.candidateCases.isEmpty()) {
+                    for (const TestCaseSpec &cand : ip1.candidateCases) {
+                        res.plan.cases.append(cand);
+                    }
+                    QList<ValidationError> mergedErrs;
+                    if (!PlanCompiler::validatePlan(res.plan, &mergedErrs)) {
+                        // Roll back invalid AI-planned additions so base plan remains pristine
+                        for (int k = 0; k < ip1.candidateCases.size(); ++k) {
+                            res.plan.cases.removeLast();
+                        }
+                        recorder.recordWarning(QStringLiteral("IP-1 candidate cases failed merged plan validation; discarded"));
+                    } else {
+                        recorder.recordEvent(QStringLiteral("ai_plan"), {}, {}, QStringLiteral("MERGED"), {}, ip1.detail);
+                    }
                 }
             }
             session.setAiGateway(std::move(gw));
+        }
+    } else if (!isFixedStressReplay && !opts.extraPlannedCases.isEmpty()) {
+        // Non-AI run with pre-loaded universal/exported cases
+        QSet<QString> existingIds;
+        for (const auto &c : res.plan.cases) existingIds.insert(c.caseId);
+        const int beforeCount = res.plan.cases.size();
+        int mergedCount = 0;
+        for (TestCaseSpec cand : opts.extraPlannedCases) {
+            if (existingIds.contains(cand.caseId) || cand.caseId.startsWith(QLatin1String("BASE-"))) continue;
+            if (res.plan.intensity == Intensity::Low && (cand.intensity == Intensity::High || cand.hasStressProfile)) {
+                cand.intensity = Intensity::Low;
+                cand.hasStressProfile = false;
+                cand.stressProfile = QJsonObject{};
+            }
+            existingIds.insert(cand.caseId);
+            res.plan.cases.append(cand);
+            ++mergedCount;
+        }
+        QList<ValidationError> mergedErrs;
+        if (mergedCount > 0 && !PlanCompiler::validatePlan(res.plan, &mergedErrs)) {
+            while (res.plan.cases.size() > beforeCount) res.plan.cases.removeLast();
+        }
+        if (!opts.precomputedAiAuthoringSummary.isEmpty()) {
+            res.aiDocAuthoring = opts.precomputedAiAuthoringSummary;
+        }
+    } else if (!isFixedStressReplay && opts.enableAiDocAuthoring && !opts.aiEnabled) {
+        // Offline unknown-app universal suite expansion when explicitly requested
+        const SoftwareRecognition rec = AppCaseAuthor::classifySoftware(res.manifest, selected, res.plan.appProfile);
+        if (!rec.isKnownMajorApp) {
+            const QList<TestCaseSpec> uni = AppCaseAuthor::buildUniversalCasesForUnknownApp(
+                selected, res.plan, session.actionRegistry(), res.plan.intensity);
+            const int beforeCount = res.plan.cases.size();
+            for (const auto &u : uni) res.plan.cases.append(u);
+            QList<ValidationError> mergedErrs;
+            if (!uni.isEmpty() && !PlanCompiler::validatePlan(res.plan, &mergedErrs)) {
+                while (res.plan.cases.size() > beforeCount) res.plan.cases.removeLast();
+            } else if (!uni.isEmpty()) {
+                res.aiDocAuthoring = QJsonObject{
+                    {"used_ai_dialogue", false},
+                    {"recognition", rec.toJson()},
+                    {"authored_cases_count", uni.size()},
+                    {"summary", QStringLiteral("未知软件已自动加载 %1 条通用化测试用例").arg(uni.size())},
+                };
+            }
         }
     }
 
@@ -256,9 +558,22 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
 
     const StepExecutor stepExecutor = StepExecutor::createDefault();
     const CaseExecutor caseExecutor(stepExecutor);
+    const int totalPlannedCases = std::max(1, res.plan.cases.size());
+    int executedCasesCount = 0;
+    auto reportCaseProgress = [&](const TestCaseSpec &sp) {
+        ++executedCasesCount;
+        const int pct = std::min(90, 42 + (executedCasesCount * 48) / totalPlannedCases);
+        emitProgress(pct,
+                     QStringLiteral("execute"),
+                     QStringLiteral("[%1/%2] %3 · %4")
+                         .arg(executedCasesCount)
+                         .arg(totalPlannedCases)
+                         .arg(sp.caseId, sp.name));
+    };
 
     // Stage 1: Prepare sandbox & display (BASE-01)
     if (base01Spec) {
+        reportCaseProgress(*base01Spec);
         const CaseStatus st = caseExecutor.executeCase(*base01Spec, QStringLiteral("prepare"), session, recorder);
         if (st != CaseStatus::Pass) {
             if (session.isCancelled()) res.runStatus = RunStatus::Cancelled;
@@ -277,6 +592,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
 
     // Stage 2: Launch original entry & verify readiness (BASE-02)
     if (base02Spec) {
+        reportCaseProgress(*base02Spec);
         (void)caseExecutor.executeCase(*base02Spec, QStringLiteral("launch"), session, recorder);
     }
 
@@ -285,30 +601,119 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         && !session.isCancelled()
         && (opts.loginStrategy == QLatin1String("manual_takeover")
             || opts.loginStrategy == QLatin1String("interactive"))) {
+        emitProgress(60, QStringLiteral("login_takeover"), QStringLiteral("Waiting for manual VNC login takeover..."));
         const VncTakeoverResult tk = VncTakeoverManager::performTakeover(session, recorder);
         if (tk.outcome != TakeoverOutcome::Completed && !tk.detail.isEmpty()) {
             recorder.recordWarning(tk.detail);
         }
     }
 
-    // Stage 3: Execute steady baseline & domain cases in stable intra-stage topological order (T6)
-    const QList<const TestCaseSpec *> orderedMiddle = PlanCompiler::sortStageCasesTopologically(middleSpecs);
-    for (const TestCaseSpec *sp : orderedMiddle) {
-        (void)caseExecutor.executeCase(*sp, QStringLiteral("execute"), session, recorder);
+    // Stage 2c: Enter Office / productivity blank workspace automatically if app landed on Start/Backstage screen
+    // (e.g. Microsoft Office 2024 "下午好 / 新建 / 空白工作簿 / 空白文档 / 空白演示文稿" start page).
+    if (!isFixedStressReplay
+        && session.mainWindowReady
+        && !session.isCancelled()
+        && (res.plan.appProfile == QLatin1String("PROFILE_OFFICE") || opts.deepUiCrawl)
+        && session.display()
+        && session.controlProbe()
+        && session.controlProbe()->isAvailable()) {
+        (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
+        const ControlTreeSnapshot startTree = session.controlProbe()->probe(session, 5000);
+        if (startTree.valid) {
+            static const QStringList kBlankCardLabels = {
+                QStringLiteral("空白工作簿"), QStringLiteral("空白文档"), QStringLiteral("空白演示文稿"),
+                QStringLiteral("新建空白文档"), QStringLiteral("新建空白表格"),
+                QStringLiteral("Blank workbook"), QStringLiteral("Blank document"), QStringLiteral("Blank presentation"),
+            };
+            ControlNode blankCard;
+            bool foundBlankCard = false;
+            for (const auto &w : startTree.windows) {
+                for (const auto &c : w.controls) {
+                    if (!c.isSafeInteractive()) continue;
+                    const QString nm = c.name.trimmed();
+                    for (const QString &lbl : kBlankCardLabels) {
+                        if (nm.compare(lbl, Qt::CaseInsensitive) == 0 || nm.contains(lbl, Qt::CaseInsensitive)) {
+                            blankCard = c;
+                            foundBlankCard = true;
+                            break;
+                        }
+                    }
+                    if (foundBlankCard) break;
+                }
+                if (foundBlankCard) break;
+            }
+            if (foundBlankCard) {
+                (void)session.display()->activateWindow(session.mainWindow.windowId);
+                (void)session.display()->sendClick(blankCard.rect.center().x(), blankCard.rect.center().y(), 1);
+                QThread::msleep(1800);
+                (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
+                recorder.recordEvent(QStringLiteral("lifecycle"), {}, {}, QStringLiteral("START_SCREEN_ENTERED"), {},
+                                     QStringLiteral("Clicked start-screen card '%1' to enter main workspace")
+                                         .arg(blankCard.name));
+            }
+        }
     }
 
-    // Stage 3b: HIGH-intensity AI-guided dynamic exploration & LOW-replay persistence (M2 IP-2/IP-3/IP-4)
-    if (opts.intensity == Intensity::High
-        && opts.aiEnabled
-        && session.aiGateway()
-        && session.mainWindowReady
-        && !session.isCancelled()) {
+    // Stage 3: Execute steady baseline & domain cases in stable intra-stage topological order (T6).
+    // When post-login deep UI crawling is active, run it immediately AFTER steady baseline (BASE-03/04/05)
+    // and BEFORE potentially destructive domain/save cases so full Ribbon/menu discovery always operates
+    // on a live, responsive main window (even if a downstream save/export step hits a Wine crash).
+    const QList<const TestCaseSpec *> orderedMiddle = PlanCompiler::sortStageCasesTopologically(middleSpecs);
+    const bool runHighExplore = !isFixedStressReplay
+                                && session.mainWindowReady
+                                && !session.isCancelled()
+                                && ((opts.intensity == Intensity::High && opts.aiEnabled && session.aiGateway())
+                                    || opts.deepUiCrawl);
+    auto executeHighExplorePhase = [&](int progressPct) {
+        emitProgress(progressPct, QStringLiteral("ai_explore"),
+                     opts.deepUiCrawl
+                         ? QStringLiteral("正在执行登录后全界面按钮与子菜单深度发现及 3000+ 用例自动编排...")
+                         : QStringLiteral("Running AI-guided runtime exploration..."));
+        AiConfig fallbackCfg = opts.aiConfig;
+        fallbackCfg.enabled = false;
+        AiGateway offlineFallbackGw(fallbackCfg);
+        AiGateway &effectiveGw = session.aiGateway() ? *session.aiGateway() : offlineFallbackGw;
         const ExplorationSummary exp = HighIntensityExplorer::explore(
-            session, recorder, caseExecutor, *session.aiGateway());
+            session, recorder, caseExecutor, effectiveGw);
         res.aiExploration = exp.toJson();
         if (exp.stoppedEarly) {
             res.explorationStoppedEarly = true;
             res.explorationStopReason = exp.stoppedReason;
+        }
+    };
+
+    if (runHighExplore && opts.deepUiCrawl) {
+        QList<const TestCaseSpec *> steadySpecs;
+        QList<const TestCaseSpec *> domainSpecs;
+        for (const TestCaseSpec *sp : orderedMiddle) {
+            if (sp->caseId == QLatin1String("BASE-03")
+                || sp->caseId == QLatin1String("BASE-04")
+                || sp->caseId == QLatin1String("BASE-05")) {
+                steadySpecs.append(sp);
+            } else {
+                domainSpecs.append(sp);
+            }
+        }
+        for (const TestCaseSpec *sp : steadySpecs) {
+            reportCaseProgress(*sp);
+            (void)caseExecutor.executeCase(*sp, QStringLiteral("execute"), session, recorder);
+        }
+        if (session.mainWindowReady && !session.isCancelled()) {
+            (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
+            executeHighExplorePhase(62);
+            (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
+        }
+        for (const TestCaseSpec *sp : domainSpecs) {
+            reportCaseProgress(*sp);
+            (void)caseExecutor.executeCase(*sp, QStringLiteral("execute"), session, recorder);
+        }
+    } else {
+        for (const TestCaseSpec *sp : orderedMiddle) {
+            reportCaseProgress(*sp);
+            (void)caseExecutor.executeCase(*sp, QStringLiteral("execute"), session, recorder);
+        }
+        if (runHighExplore) {
+            executeHighExplorePhase(91);
         }
     }
 
@@ -319,11 +724,13 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
 
     // Stage 4: Graceful exit & residual/zombie check BEFORE forced cleanup (BASE-06)
     if (base06Spec) {
+        reportCaseProgress(*base06Spec);
         (void)caseExecutor.executeCase(*base06Spec, QStringLiteral("execute"), session, recorder);
     }
 
     // Stage 5: Optional second launch reusing same isolated task prefix (9.2 / A01 / T1)
     if (base02ReuseSpec) {
+        reportCaseProgress(*base02ReuseSpec);
         (void)caseExecutor.executeCase(*base02ReuseSpec, QStringLiteral("execute"), session, recorder);
     }
 
@@ -332,8 +739,11 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         recorder.recordWarning(QStringLiteral("Template directory inside rootfs was unexpectedly modified"));
     }
 
+    emitProgress(96, QStringLiteral("finalize"), QStringLiteral("Archiving evidence, cleaning sandbox & publishing report..."));
     // Unified evidence archiving, resource reclamation, frozen-plan reconciliation, aggregation & single publish
-    return finalizer.finish(true);
+    RunOutcome finalOut = finalizer.finish(true);
+    emitProgress(100, QStringLiteral("done"), QStringLiteral("Finished"));
+    return finalOut;
 }
 
 } // namespace wv

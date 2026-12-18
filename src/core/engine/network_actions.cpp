@@ -1,6 +1,8 @@
 #include "engine/network_actions.h"
+#include "util/qt_compat.h"
 
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
 #include <QElapsedTimer>
@@ -54,7 +56,7 @@ void parseProcNetTcp(const QString &procFile,
     for (int li = 1; li < lines.size(); ++li) {
         const QString line = QString::fromLatin1(lines[li]).trimmed();
         if (line.isEmpty()) continue;
-        const QStringList cols = line.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        const QStringList cols = line.split(QLatin1Char(' '), wv::kSkipEmptyParts);
         if (cols.size() < 10) continue;
         // st == "0A" means TCP_LISTEN
         if (cols[3].compare(QLatin1String("0A"), Qt::CaseInsensitive) != 0) continue;
@@ -90,7 +92,7 @@ void parseProcNetUnix(const QHash<quint64, ProcessSnapshot> &inodeOwners,
     for (int li = 1; li < lines.size(); ++li) {
         const QString line = QString::fromLatin1(lines[li]).trimmed();
         if (line.isEmpty()) continue;
-        const QStringList cols = line.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        const QStringList cols = line.split(QLatin1Char(' '), wv::kSkipEmptyParts);
         if (cols.size() < 7) continue;
         // Flags bit 0x10000 (__SO_ACCEPTCON) indicates listening unix socket; State == 01 (SS_UNCONNECTED)
         bool flagsOk = false;

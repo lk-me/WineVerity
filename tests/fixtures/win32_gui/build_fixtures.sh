@@ -34,7 +34,7 @@ build_arch() {
             -D__USE_MINGW_ANSI_STDIO=1 \
             -mconsole -static-libgcc \
             "$probe_src" \
-            -o "$probe_out" -luser32
+            -o "$probe_out" -luser32 -lole32 -loleaut32 -luuid
         echo "BUILT: $probe_out ($(stat -c%s "$probe_out") bytes)"
     fi
 }

@@ -18,6 +18,9 @@ enum class ArchivePolicy {
 
 struct ArchiveValidationResult {
     bool ok = false;
+    bool reportReadable = false;   // T7: core JSON/MD + cross-file consistency valid
+    bool evidenceComplete = false; // T7: every declared event/screenshot/telemetry/evidence file exists & non-empty
+    bool comparable = false;       // T7: eligible for parity comparison
     bool isLegacyUnmarked = false;
     QString reasonCode;
     QString message;
@@ -26,6 +29,7 @@ struct ArchiveValidationResult {
     QJsonObject resultJson;
     QJsonObject markerJson;
     QStringList missingFiles;
+    QStringList missingEvidenceFiles;
 };
 
 // Shared report archive integrity validator used by both ReportWriter::verifyArchivedReplay()

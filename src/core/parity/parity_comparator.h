@@ -49,6 +49,13 @@ struct ComparisonReport {
     QString firstDivergenceDetail;
     QString attributionNote; // Never auto-attributes single-side failure to Wine bug without verified comparability
 
+    QStringList selectedCaseIds;
+    QStringList unselectedCaseIds;
+    QStringList missingSelectedCaseIds;
+    QStringList commonFailCaseIds; // R2: Explicit list of MATCH_FAIL cases (separate from newly diverged regressions)
+    bool regressionGatePassed = false;
+    QString regressionGateReason;
+
     QJsonObject performanceComparison;
     QList<CaseComparisonItem> cases;
 
@@ -62,7 +69,8 @@ public:
                             const QString &outputDir,
                             ComparisonReport *reportOut,
                             QString *errorOut,
-                            bool allowLegacyUnmarked = false);
+                            bool allowLegacyUnmarked = false,
+                            const QStringList &selectedCaseIds = {});
 
     static QString renderMarkdown(const ComparisonReport &report);
 };

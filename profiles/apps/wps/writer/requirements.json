@@ -1,0 +1,132 @@
+{
+  "schema_version": "0.2",
+  "artifact_type": "product_requirements",
+  "app_id": "wps",
+  "app_aliases": ["wps", "wps-office", "kingsoft-wps"],
+  "entry_id": "wps-writer",
+  "entry_aliases": ["wps-writer", "wps", "ksolaunch"],
+  "product_name": "WPS 文字 (Writer)",
+  "product_version": "12.1.*",
+  "edition": "standard",
+  "language": "zh-CN",
+  "arch": "i386",
+  "target_profile_id": "APP_WPS_WRITER",
+  "sources": [
+    {
+      "source_id": "SRC-WPS-WRITER-GUIDE",
+      "source_type": "help_manual",
+      "location": "docs/products/wps_writer_help.md",
+      "section": "文档创建、编辑、保存与重开规范（仅适用 WPS 文字，表格 et 与演示 wpp 独立建档）",
+      "content_sha256": "891f92fdf730427ba5fd2b10e8754c35cfad4d326894a739e18b7a252873b709",
+      "excerpt": "WPS 文字支持离线/登录后新建 .docx 文档、中文输入、另存本地、关闭后重新打开并完整显示已保存内容、撤销/重做及导出 PDF。",
+      "captured_at_iso": "2026-12-17T00:00:00Z"
+    }
+  ],
+  "requirements": [
+    {
+      "req_id": "REQ-WPS-WRITER-001",
+      "title": "新建文档输入唯一中文标记、另存任务目录、关闭离开后重开并从编辑器 UI 回读一致文本",
+      "applicable_versions": ["12.1.*"],
+      "source_id": "SRC-WPS-WRITER-GUIDE",
+      "section": "B01 文档读写回读闭环",
+      "source_excerpt": "保存前记录唯一中文标记，关闭后确认原文档离开，重新打开同一路径后磁盘 .docx 与应用内编辑器读出文本均包含该唯一中文标记。",
+      "verification_basis": "doc_specified",
+      "review_status": "confirmed",
+      "category_id": "CAT_INTERACTION",
+      "severity": "P0",
+      "required": true,
+      "preconditions": ["APP_BUSINESS_READY", "OFFLINE_OR_LOGGED_IN"],
+      "operations": [
+        "Ctrl+N 新建空白文字文档",
+        "输入带唯一 UUID 的中文标记文本",
+        "Ctrl+S 保存至任务私有目录 .docx",
+        "Ctrl+W 关闭文档并验证关闭状态变化",
+        "Ctrl+O 重新打开同一保存路径",
+        "核对磁盘 XML 内容与编辑器 UI 读回文本"
+      ],
+      "expected_observable_states": [
+        "目标 .docx 非空且 zip/word/document.xml 包含完整唯一中文标记",
+        "关闭后文档标题或画面发生关闭态变化且旧编辑区内容离开",
+        "重开后应用编辑器 UI（剪贴板回读）实际包含同一唯一中文标记"
+      ],
+      "forbidden_actions": [
+        "登录框活跃且未登录时禁止盲发新建/输入动作",
+        "禁止仅凭磁盘文件存在或旧编辑区内容跳过重开回读校验"
+      ],
+      "mapped_case_ids": ["TC-OFF-001"],
+      "suggested_actions": [
+        "hotkey",
+        "type_unique_token",
+        "save_document_to_task_dir",
+        "close_and_reopen_document",
+        "assert_document_contains_token"
+      ]
+    },
+    {
+      "req_id": "REQ-WPS-WRITER-002",
+      "title": "中文编辑后撤销 (Ctrl+Z) 与重做 (Ctrl+Y) 保持窗口响应",
+      "applicable_versions": ["12.1.*"],
+      "source_id": "SRC-WPS-WRITER-GUIDE",
+      "section": "编辑撤销与重做",
+      "source_excerpt": "活动文档中输入中文后执行撤销与重做不出现卡死或崩溃。",
+      "verification_basis": "doc_specified",
+      "review_status": "confirmed",
+      "category_id": "CAT_INTERACTION",
+      "severity": "P1",
+      "required": true,
+      "preconditions": ["NEW_DOC_OPENED"],
+      "operations": ["输入中文测试文本", "发送 Ctrl+Z", "发送 Ctrl+Y", "检查窗口响应"],
+      "expected_observable_states": ["窗口在阈值内响应 EWMH ping 或 UI 往返探针"],
+      "forbidden_actions": ["未确认打开文档前禁止执行编辑动作"],
+      "mapped_case_ids": ["TC-OFF-002"],
+      "suggested_actions": ["type_text", "hotkey", "assert_window_responsive"]
+    },
+    {
+      "req_id": "REQ-WPS-WRITER-003",
+      "title": "导出 PDF 文件且文件头及非空完整性合法",
+      "applicable_versions": ["12.1.*"],
+      "source_id": "SRC-WPS-WRITER-GUIDE",
+      "section": "PDF 导出",
+      "source_excerpt": "导出的 PDF 文件非空且具备有效 %PDF- 头。",
+      "verification_basis": "doc_specified",
+      "review_status": "confirmed",
+      "category_id": "CAT_INTERACTION",
+      "severity": "P2",
+      "required": false,
+      "preconditions": ["NEW_DOC_OPENED"],
+      "operations": ["触发导出 PDF 至任务目录", "校验文件大小与 %PDF- 头"],
+      "expected_observable_states": ["目标 PDF >= 128 字节且文件头合法"],
+      "forbidden_actions": ["禁止覆盖用户宿主机真实目录"],
+      "mapped_case_ids": ["TC-OFF-003"],
+      "suggested_actions": ["export_secondary_format", "assert_file_nonempty"]
+    },
+    {
+      "req_id": "REQ-WPS-WRITER-004",
+      "title": "快捷键高频压测后进程存活、窗口恢复响应且临时文档仍可编辑撤销",
+      "applicable_versions": ["12.1.*"],
+      "source_id": "SRC-WPS-WRITER-GUIDE",
+      "section": "高频快捷键稳定性（测试条件，非官方性能承诺）",
+      "source_excerpt": "15 Hz 持续 3 秒名义 45 组格式快捷键压测并冷却 5 秒，需达到最低有效派发负载，冷却后恢复响应且业务编辑可用。",
+      "verification_basis": "doc_specified",
+      "review_status": "confirmed",
+      "category_id": "CAT_STRESS",
+      "severity": "P0",
+      "required": false,
+      "preconditions": ["NEW_DOC_OPENED"],
+      "operations": [
+        "15 Hz 派发格式快捷键 3 秒（最低负载 >= 50%）",
+        "冷却观察 5 秒",
+        "校验进程存活与窗口响应",
+        "执行一次临时文档编辑与撤销并核对响应"
+      ],
+      "expected_observable_states": [
+        "dispatched_count >= min_required_count (> 0)",
+        "业务进程未崩溃",
+        "窗口在冷却后恢复响应且编辑/撤销正常"
+      ],
+      "forbidden_actions": ["禁止零负载判通过", "失焦或出现敏感框时必须立即停发"],
+      "mapped_case_ids": ["TC-OFF-005"],
+      "suggested_actions": ["stress_hotkey_burst", "assert_business_process_alive", "assert_window_responsive"]
+    }
+  ]
+}

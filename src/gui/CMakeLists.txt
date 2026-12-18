@@ -3,10 +3,20 @@ add_library(wineverity-gui-lib STATIC
     i18n/i18n.cpp
     models/case_tree_model.h
     models/case_tree_model.cpp
+    theme/app_icon.h
+    theme/app_icon.cpp
+    theme/apple_theme.h
+    theme/apple_theme.cpp
+    widgets/apple_widgets.h
+    widgets/apple_widgets.cpp
+    widgets/ai_case_studio_widget.h
+    widgets/ai_case_studio_widget.cpp
     widgets/hud_preview_widget.h
     widgets/hud_preview_widget.cpp
     widgets/parity_compare_widget.h
     widgets/parity_compare_widget.cpp
+    widgets/regression_spec_widget.h
+    widgets/regression_spec_widget.cpp
     main_window.h
     main_window.cpp
 )

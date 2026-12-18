@@ -6,9 +6,23 @@
 #include "engine/telemetry_actions.h"
 #include "engine/ui_actions.h"
 
+#include <time.h>
+
 namespace wv {
 
 namespace {
+
+qint64 monotonicClockMs() {
+    struct timespec ts{};
+#ifdef CLOCK_MONOTONIC_RAW
+    if (::clock_gettime(CLOCK_MONOTONIC_RAW, &ts) == 0) {
+#else
+    if (::clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+#endif
+        return static_cast<qint64>(ts.tv_sec) * 1000LL + static_cast<qint64>(ts.tv_nsec / 1000000LL);
+    }
+    return -1;
+}
 
 QStringList effectiveStepCapabilities(const ActionSpec &spec, LifecycleType lifecycle) {
     if (lifecycle == LifecycleType::Gui) {
@@ -89,10 +103,14 @@ StepResult StepExecutor::execute(const StepSpec &step,
         return sr;
     }
 
+    const qint64 startMono = monotonicClockMs();
     StepResult out = m_handlers.value(step.action)(step, ctx, session, recorder);
+    const qint64 endMono = monotonicClockMs();
     out.stepId = step.id;
     out.action = step.action;
     out.isAssertion = spec->isAssertion;
+    if (out.startMonoMs < 0) out.startMonoMs = startMono;
+    if (out.endMonoMs < 0) out.endMonoMs = endMono;
     return out;
 }
 

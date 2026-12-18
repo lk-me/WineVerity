@@ -1,4 +1,7 @@
+find_package(Threads REQUIRED)
+
 add_library(wineverity-core STATIC
+    util/qt_compat.h
     model/types.h
     model/types.cpp
     arch/arch_probe.h
@@ -15,6 +18,12 @@ add_library(wineverity-core STATIC
     plan/action_registry.cpp
     plan/plan_compiler.h
     plan/plan_compiler.cpp
+    spec/requirements_spec.h
+    spec/requirements_spec.cpp
+    regression/regression_pack.h
+    regression/regression_pack.cpp
+    wine_trace/wine_call_index.h
+    wine_trace/wine_call_index.cpp
     report/archive_validator.h
     report/archive_validator.cpp
     report/result_aggregator.h
@@ -53,6 +62,8 @@ add_library(wineverity-core STATIC
     engine/stress_actions.cpp
     engine/high_explorer.h
     engine/high_explorer.cpp
+    engine/deep_ui_crawler.h
+    engine/deep_ui_crawler.cpp
     engine/vnc_takeover.h
     engine/vnc_takeover.cpp
     engine/telemetry_actions.h
@@ -69,6 +80,8 @@ add_library(wineverity-core STATIC
     ai/privacy_guard.cpp
     ai/ai_gateway.h
     ai/ai_gateway.cpp
+    ai/app_case_author.h
+    ai/app_case_author.cpp
     parity/image_diff.h
     parity/image_diff.cpp
     parity/parity_comparator.h
@@ -84,6 +97,7 @@ target_link_libraries(wineverity-core PUBLIC
     Qt5::Core
     Qt5::Gui
     Qt5::Network
+    Threads::Threads
 )
 
 target_compile_definitions(wineverity-core PRIVATE

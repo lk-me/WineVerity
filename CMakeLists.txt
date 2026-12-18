@@ -37,12 +37,31 @@ install(DIRECTORY ${CMAKE_SOURCE_DIR}/profiles/
         DESTINATION ${CMAKE_INSTALL_DATADIR}/wineverity/profiles
         FILES_MATCHING PATTERN "*.json")
 
+# Install product specification source docs referenced by bundled requirements.json (R8)
+install(DIRECTORY ${CMAKE_SOURCE_DIR}/docs/products/
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/wineverity/docs/products
+        FILES_MATCHING PATTERN "*.md")
+
 # Optionally install cross-compiled Win32/MSAA probe executables if present (M2)
 install(FILES
         ${CMAKE_SOURCE_DIR}/build/fixtures/wv-win32-probe-x86.exe
         ${CMAKE_SOURCE_DIR}/build/fixtures/wv-win32-probe-x64.exe
         DESTINATION ${CMAKE_INSTALL_DATADIR}/wineverity/probes
         OPTIONAL)
+
+# Install Freedesktop .desktop entry and auto-generated Apple-style icons when GUI is enabled
+if(WINEVERITY_BUILD_GUI)
+    install(FILES ${CMAKE_SOURCE_DIR}/packaging/wineverity.desktop
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/applications
+            PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
+            OPTIONAL)
+    install(DIRECTORY ${CMAKE_SOURCE_DIR}/assets/icons/hicolor/
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor
+            OPTIONAL)
+    install(FILES ${CMAKE_SOURCE_DIR}/assets/icons/wineverity.png
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/pixmaps
+            OPTIONAL)
+endif()
 
 if(BUILD_TESTING)
     find_package(Qt5 5.11 REQUIRED COMPONENTS Test)

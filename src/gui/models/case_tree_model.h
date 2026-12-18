@@ -17,6 +17,7 @@ struct CaseRowItem {
     bool required = true;
     CaseSource source = CaseSource::Fixed;
     bool executed = false;
+    bool catalogOnly = false; // Post-login discovered & authored UI case not executed in this run
     CaseStatus status = CaseStatus::Blocked;
     QString reasonCode;
     QString detail;
@@ -55,9 +56,11 @@ public:
 
     void clear();
     void loadPlan(const TestPlan &plan);
+    void appendCatalogCases(const QList<TestCaseSpec> &catalogCases);
     void applyResults(const QList<CaseResult> &results);
     void upsertCaseResult(const CaseResult &cr);
     int totalCaseCount() const;
+    int catalogedOnlyCount() const;
 
     QModelIndex index(int row, int column, const QModelIndex &parent = QModelIndex()) const override;
     QModelIndex parent(const QModelIndex &child) const override;
@@ -73,9 +76,11 @@ private:
     struct CategoryBucket {
         CategoryId id = CategoryId::Lifecycle;
         QList<CaseRowItem> items;
+        QHash<QString, int> indexByCaseId;
     };
 
     int bucketIndexFor(CategoryId cat) const;
+    void rebuildIndex(CategoryBucket &bucket);
     void sortBucketBySeverity(CategoryBucket &bucket);
 
     QList<CategoryBucket> m_buckets;

@@ -105,6 +105,54 @@ int RunSession::resolvedExitTimeoutMs(int stepTimeoutMs) const {
     return (stepTimeoutMs > 0) ? stepTimeoutMs : m_outcome.result.plan.thresholds.gracefulExitTimeoutMs;
 }
 
+void RunSession::applyRuntimeOverridesToFrozenPlan() {
+    TestPlan &plan = m_outcome.result.plan;
+    QJsonObject ov;
+
+    if (m_options.readyTimeoutMsOverride > 0) {
+        plan.thresholds.readyTimeoutMs = m_options.readyTimeoutMsOverride;
+        ov.insert(QStringLiteral("ready_timeout_ms_override"), m_options.readyTimeoutMsOverride);
+    }
+    if (m_options.gracefulExitTimeoutMsOverride > 0) {
+        plan.thresholds.gracefulExitTimeoutMs = m_options.gracefulExitTimeoutMsOverride;
+        ov.insert(QStringLiteral("graceful_exit_timeout_ms_override"), m_options.gracefulExitTimeoutMsOverride);
+    }
+    if (m_options.steadySampleMsOverride > 0) {
+        ov.insert(QStringLiteral("steady_sample_ms_override"), m_options.steadySampleMsOverride);
+    }
+    if (!m_options.exitAction.isEmpty() && m_options.exitAction != QLatin1String("wm_close")) {
+        ov.insert(QStringLiteral("exit_action"), m_options.exitAction);
+    }
+
+    // Materialize effective timeouts/durations into frozen steps so replay_recipe.json and
+    // ParityComparator compare the exact executed contract (T3).
+    for (TestCaseSpec &c : plan.cases) {
+        for (StepSpec &s : c.steps) {
+            if (m_options.readyTimeoutMsOverride > 0 && s.action == QLatin1String("wait_business_ready")) {
+                s.params.insert(QStringLiteral("timeout_ms"), m_options.readyTimeoutMsOverride);
+            }
+            if (m_options.gracefulExitTimeoutMsOverride > 0
+                && (s.action == QLatin1String("request_graceful_exit")
+                    || s.action == QLatin1String("assert_clean_exit_and_zero_zombies"))) {
+                s.params.insert(QStringLiteral("timeout_ms"), m_options.gracefulExitTimeoutMsOverride);
+            }
+            if (m_options.steadySampleMsOverride > 0
+                && (s.action == QLatin1String("sample_memory_window")
+                    || s.action == QLatin1String("sample_cpu_window")
+                    || s.action == QLatin1String("wait_idle"))) {
+                if (s.action == QLatin1String("wait_idle")) {
+                    s.params.insert(QStringLiteral("timeout_ms"), m_options.steadySampleMsOverride);
+                } else {
+                    s.params.insert(QStringLiteral("duration_ms"), m_options.steadySampleMsOverride);
+                }
+            }
+        }
+    }
+
+    plan.effectiveOverrides = ov;
+    effectiveConfig = ov;
+}
+
 bool RunSession::createDisplayDriver(QString *errorOut) {
     if (errorOut) errorOut->clear();
     if (!m_displayFactory) {

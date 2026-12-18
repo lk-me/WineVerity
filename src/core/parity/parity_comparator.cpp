@@ -57,15 +57,72 @@ QStringList relevantThresholdKeysForCase(const QString &caseId) {
     return {};
 }
 
-// Compares per-case and per-step executable contract (actions, assertions, parameters, thresholds)
-// without comparing run_id, timestamps, or host-specific paths (T3).
+QStringList relevantOverrideKeysForCase(const QString &caseId) {
+    if (caseId == QLatin1String("BASE-02")) {
+        return {QStringLiteral("ready_timeout_ms_override")};
+    }
+    if (caseId == QLatin1String("BASE-03") || caseId == QLatin1String("BASE-04") || caseId == QLatin1String("BASE-05")) {
+        return {QStringLiteral("steady_sample_ms_override")};
+    }
+    if (caseId == QLatin1String("BASE-06")) {
+        return {QStringLiteral("graceful_exit_timeout_ms_override"), QStringLiteral("exit_action")};
+    }
+    if (caseId == QLatin1String("BASE-02-REUSE")) {
+        return {QStringLiteral("ready_timeout_ms_override"), QStringLiteral("graceful_exit_timeout_ms_override"),
+                QStringLiteral("exit_action")};
+    }
+    return {};
+}
+
+QJsonArray sortedStringArray(const QJsonValue &v) {
+    if (!v.isArray()) return {};
+    QStringList items;
+    for (const QJsonValue &it : v.toArray()) {
+        if (it.isString()) items.append(it.toString());
+    }
+    items.removeDuplicates();
+    items.sort();
+    QJsonArray out;
+    for (const QString &s : items) out.append(s);
+    return out;
+}
+
+QHash<QString, QJsonObject> loadDynamicCaseSpecs(const QString &reportDir) {
+    QHash<QString, QJsonObject> out;
+    QFile f(reportDir + QStringLiteral("/replay_bundle/dynamic_cases.json"));
+    if (!f.open(QIODevice::ReadOnly)) return out;
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+    if (!doc.isObject()) return out;
+    for (const QJsonValue &cv : doc.object().value(QLatin1String("cases")).toArray()) {
+        if (!cv.isObject()) continue;
+        const QJsonObject co = cv.toObject();
+        const QString cid = co.value(QLatin1String("case_id")).toString();
+        if (!cid.isEmpty()) out.insert(cid, co);
+    }
+    return out;
+}
+
+QJsonArray toJsonStringArray(const QStringList &list) {
+    QJsonArray a;
+    for (const QString &s : list) a.append(s);
+    return a;
+}
+
+// Compares per-case and per-step executable contract (actions, assertions, parameters, thresholds, runtime overrides)
+// without comparing run_id, timestamps, or host-specific paths (T3 / R2 / R9).
 QStringList diffCaseContract(const QString &caseId,
                              const QJsonObject &specA,
                              const QJsonObject &specB,
                              const QJsonObject &threshA,
-                             const QJsonObject &threshB) {
+                             const QJsonObject &threshB,
+                             const QJsonObject &ovA,
+                             const QJsonObject &ovB,
+                             bool requireContractWhenMissing) {
     QStringList diffs;
     if (specA.isEmpty() && specB.isEmpty()) {
+        if (requireContractWhenMissing) {
+            diffs.append(QStringLiteral("plan_spec (missing_execution_contract on both sides)"));
+        }
         return diffs;
     }
     if (specA.isEmpty() != specB.isEmpty()) {
@@ -87,8 +144,8 @@ QStringList diffCaseContract(const QString &caseId,
         QStringLiteral("stress_profile"),
     };
     for (const QString &field : caseFields) {
-        const QJsonValue va = specA.value(field);
-        const QJsonValue vb = specB.value(field);
+        const QJsonValue va = (field == QLatin1String("requires")) ? QJsonValue(sortedStringArray(specA.value(field))) : specA.value(field);
+        const QJsonValue vb = (field == QLatin1String("requires")) ? QJsonValue(sortedStringArray(specB.value(field))) : specB.value(field);
         if (va != vb) {
             diffs.append(QStringLiteral("%1 (%2 -> %3)").arg(field, jsonValueBrief(va), jsonValueBrief(vb)));
         }
@@ -128,6 +185,15 @@ QStringList diffCaseContract(const QString &caseId,
             const QJsonValue vb = threshB.value(tk);
             if (va != vb) {
                 diffs.append(QStringLiteral("thresholds.%1 (%2 -> %3)").arg(tk, jsonValueBrief(va), jsonValueBrief(vb)));
+            }
+        }
+    }
+    if (!ovA.isEmpty() || !ovB.isEmpty()) {
+        for (const QString &ok : relevantOverrideKeysForCase(caseId)) {
+            const QJsonValue va = ovA.value(ok);
+            const QJsonValue vb = ovB.value(ok);
+            if (va != vb) {
+                diffs.append(QStringLiteral("effective_overrides.%1 (%2 -> %3)").arg(ok, jsonValueBrief(va), jsonValueBrief(vb)));
             }
         }
     }
@@ -200,6 +266,12 @@ QJsonObject ComparisonReport::toJson() const {
         {"first_divergence_case_id", firstDivergenceCaseId},
         {"first_divergence_detail", firstDivergenceDetail},
         {"attribution_note", attributionNote},
+        {"selected_cases", toJsonStringArray(selectedCaseIds)},
+        {"unselected_cases", toJsonStringArray(unselectedCaseIds)},
+        {"missing_selected_cases", toJsonStringArray(missingSelectedCaseIds)},
+        {"common_fail_cases", toJsonStringArray(commonFailCaseIds)},
+        {"regression_gate_passed", regressionGatePassed},
+        {"regression_gate_reason", regressionGateReason},
         {"performance_comparison", performanceComparison},
         {"cases", arr},
     };
@@ -210,7 +282,8 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
                                    const QString &outputDir,
                                    ComparisonReport *reportOut,
                                    QString *errorOut,
-                                   bool allowLegacyUnmarked) {
+                                   bool allowLegacyUnmarked,
+                                   const QStringList &selectedCaseIds) {
     if (reportOut) *reportOut = ComparisonReport{};
     if (errorOut) errorOut->clear();
 
@@ -280,12 +353,32 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
     if (!loginA.isEmpty() && !loginB.isEmpty() && loginA != loginB) {
         nonCompReasons.append(QStringLiteral("LOGIN_STRATEGY_MISMATCH (%1 vs %2)").arg(loginA, loginB));
     }
+    const QString modeA = resA.value(QLatin1String("execution_mode")).toString();
+    const QString modeB = resB.value(QLatin1String("execution_mode")).toString();
+    if (!modeA.isEmpty() && !modeB.isEmpty() && modeA != modeB
+        && !(modeA == QLatin1String("fixed_stress_replay") && modeB == QLatin1String("standard_high"))
+        && !(modeB == QLatin1String("fixed_stress_replay") && modeA == QLatin1String("standard_high"))) {
+        nonCompReasons.append(QStringLiteral("EXECUTION_MODE_MISMATCH (%1 vs %2)").arg(modeA, modeB));
+    }
+    const bool traceA = resA.value(QLatin1String("trace_enabled")).toBool(false);
+    const bool traceB = resB.value(QLatin1String("trace_enabled")).toBool(false);
 
     const bool runLevelComparable = nonCompReasons.isEmpty();
-    const QHash<QString, QJsonObject> planCasesA = indexPlanCases(planA);
-    const QHash<QString, QJsonObject> planCasesB = indexPlanCases(planB);
+    QHash<QString, QJsonObject> planCasesA = indexPlanCases(planA);
+    QHash<QString, QJsonObject> planCasesB = indexPlanCases(planB);
+    // R9: Merge executed dynamic case specs so dynamic cases are compared on their ACTUAL steps/targets!
+    const QHash<QString, QJsonObject> dynCasesA = loadDynamicCaseSpecs(reportDirA);
+    for (auto it = dynCasesA.constBegin(); it != dynCasesA.constEnd(); ++it) {
+        if (!planCasesA.contains(it.key())) planCasesA.insert(it.key(), it.value());
+    }
+    const QHash<QString, QJsonObject> dynCasesB = loadDynamicCaseSpecs(reportDirB);
+    for (auto it = dynCasesB.constBegin(); it != dynCasesB.constEnd(); ++it) {
+        if (!planCasesB.contains(it.key())) planCasesB.insert(it.key(), it.value());
+    }
     const QJsonObject threshA = planA.value(QLatin1String("thresholds")).toObject();
     const QJsonObject threshB = planB.value(QLatin1String("thresholds")).toObject();
+    const QJsonObject ovA = planA.value(QLatin1String("effective_overrides")).toObject();
+    const QJsonObject ovB = planB.value(QLatin1String("effective_overrides")).toObject();
 
     // Check performance comparability (metric availability & same timing category)
     const QJsonObject telA = resA.value(QLatin1String("telemetry")).toObject();
@@ -339,9 +432,31 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
     QStringList visualIssues;
     QStringList ruleMismatchReasons;
 
+    QSet<QString> selectedSet;
+    for (const QString &sc : selectedCaseIds) {
+        const QString t = sc.trimmed();
+        if (!t.isEmpty() && !selectedSet.contains(t)) {
+            selectedSet.insert(t);
+            rep.selectedCaseIds.append(t);
+        }
+    }
+    const bool scopedSelection = !selectedSet.isEmpty();
+    QStringList scopedRuleMismatchReasons;
+    int scopedTargetCount = 0;
+    int scopedDivergedCount = 0;
+    int scopedCommonFailCount = 0;
+    int scopedIncompleteCount = 0;
+    int scopedMatchedPassCount = 0;
+
     for (const QString &cid : orderedIds) {
         const QJsonObject oA = mapA.value(cid);
         const QJsonObject oB = mapB.value(cid);
+        const bool inSelectedScope = !scopedSelection || selectedSet.contains(cid);
+        if (inSelectedScope) {
+            scopedTargetCount += 1;
+        } else if (scopedSelection) {
+            rep.unselectedCaseIds.append(cid);
+        }
 
         CaseComparisonItem item;
         item.caseId = cid;
@@ -352,28 +467,45 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
         item.reasonA = oA.value(QLatin1String("reason_code")).toString();
         item.reasonB = oB.value(QLatin1String("reason_code")).toString();
 
-        item.ruleDiffs = diffCaseContract(cid, planCasesA.value(cid), planCasesB.value(cid), threshA, threshB);
+        const bool isDynamicCase =
+            oA.value(QLatin1String("source")).toString() == QLatin1String("AI_RUNTIME_EXPANDED")
+            || oB.value(QLatin1String("source")).toString() == QLatin1String("AI_RUNTIME_EXPANDED")
+            || cid.startsWith(QLatin1String("TC-AI-"));
+        const bool requireContract = isDynamicCase || !planCasesA.isEmpty() || !planCasesB.isEmpty();
+
+        item.ruleDiffs = diffCaseContract(cid, planCasesA.value(cid), planCasesB.value(cid),
+                                          threshA, threshB, ovA, ovB, requireContract);
         item.ruleComparable = runLevelComparable && item.ruleDiffs.isEmpty();
 
         if (!runLevelComparable) {
             item.classification = QStringLiteral("NON_COMPARABLE");
         } else if (!item.ruleComparable) {
             item.classification = QStringLiteral("NON_COMPARABLE");
-            ruleMismatchReasons.append(QStringLiteral("%1 [%2]").arg(cid, item.ruleDiffs.join(QStringLiteral(", "))));
+            const QString rm = QStringLiteral("%1 [%2]").arg(cid, item.ruleDiffs.join(QStringLiteral(", ")));
+            ruleMismatchReasons.append(rm);
+            if (inSelectedScope) scopedRuleMismatchReasons.append(rm);
         } else if (item.statusA == QLatin1String("PASS") && item.statusB == QLatin1String("PASS")) {
             item.classification = QStringLiteral("MATCH_PASS");
+            if (inSelectedScope) scopedMatchedPassCount += 1;
         } else if (item.statusA == QLatin1String("FAIL") && item.statusB == QLatin1String("FAIL")) {
             item.classification = QStringLiteral("MATCH_FAIL");
+            if (inSelectedScope) {
+                scopedCommonFailCount += 1;
+                rep.commonFailCaseIds.append(cid);
+            }
         } else if (item.statusA == QLatin1String("FAIL") && item.statusB == QLatin1String("PASS")) {
             item.classification = QStringLiteral("DIVERGED_A_FAIL");
+            if (inSelectedScope) scopedDivergedCount += 1;
         } else if (item.statusA == QLatin1String("PASS") && item.statusB == QLatin1String("FAIL")) {
             item.classification = QStringLiteral("DIVERGED_B_FAIL");
+            if (inSelectedScope) scopedDivergedCount += 1;
         } else {
             item.classification = QStringLiteral("INCOMPLETE_SIDE");
+            if (inSelectedScope) scopedIncompleteCount += 1;
         }
 
-        // Only cases with equivalent contract & rules may be reported as product regression divergence (T3)
-        if (item.ruleComparable && rep.firstDivergenceCaseId.isEmpty()
+        // Only cases with equivalent contract & rules may be reported as product regression divergence (T3 / R2)
+        if (inSelectedScope && item.ruleComparable && rep.firstDivergenceCaseId.isEmpty()
             && (item.classification == QLatin1String("DIVERGED_A_FAIL")
                 || item.classification == QLatin1String("DIVERGED_B_FAIL"))) {
             rep.firstDivergenceCaseId = cid;
@@ -417,18 +549,59 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
         rep.cases.append(item);
     }
 
-    if (runLevelComparable && ruleMismatchReasons.isEmpty()) {
+    // Check whether any explicitly selected cases are missing from either run (R2)
+    for (const QString &sc : rep.selectedCaseIds) {
+        if (!mapA.contains(sc) || !mapB.contains(sc)) {
+            rep.missingSelectedCaseIds.append(sc);
+        }
+    }
+
+    const QStringList &effectiveRuleMismatches = scopedSelection ? scopedRuleMismatchReasons : ruleMismatchReasons;
+    if (runLevelComparable && effectiveRuleMismatches.isEmpty() && rep.missingSelectedCaseIds.isEmpty()) {
         rep.functionalComparable = true;
     } else {
         rep.functionalComparable = false;
         QStringList allReasons = nonCompReasons;
-        if (!ruleMismatchReasons.isEmpty()) {
-            allReasons.append(QStringLiteral("CASE_RULE_MISMATCH: ") + ruleMismatchReasons.join(QStringLiteral("; ")));
+        if (!rep.missingSelectedCaseIds.isEmpty()) {
+            allReasons.append(QStringLiteral("MISSING_SELECTED_CASES: ") + rep.missingSelectedCaseIds.join(QStringLiteral(", ")));
+        }
+        if (!effectiveRuleMismatches.isEmpty()) {
+            allReasons.append(QStringLiteral("CASE_RULE_MISMATCH: ") + effectiveRuleMismatches.join(QStringLiteral("; ")));
         }
         rep.functionalNonComparableReason = allReasons.join(QStringLiteral("; "));
     }
 
-    if (rep.functionalComparable && hasReadyA && hasReadyB) {
+    // R2: Strict regression release gate — target set must be non-empty, complete, comparable,
+    // and EVERY SINGLE selected target must be MATCH_PASS (joint MATCH_FAIL NEVER passes release gate!).
+    if (!rep.functionalComparable) {
+        rep.regressionGatePassed = false;
+        rep.regressionGateReason = QStringLiteral("NON_COMPARABLE: ") + rep.functionalNonComparableReason;
+    } else if (scopedDivergedCount > 0 || !rep.firstDivergenceCaseId.isEmpty()) {
+        rep.regressionGatePassed = false;
+        rep.regressionGateReason = QStringLiteral("DIVERGED: ") + rep.firstDivergenceDetail;
+    } else if (scopedCommonFailCount > 0) {
+        rep.regressionGatePassed = false;
+        rep.regressionGateReason = QStringLiteral("COMMON_FAIL_PRESENT (%1 case(s): %2)")
+                                       .arg(scopedCommonFailCount)
+                                       .arg(rep.commonFailCaseIds.join(QStringLiteral(", ")));
+    } else if (scopedIncompleteCount > 0) {
+        rep.regressionGatePassed = false;
+        rep.regressionGateReason = QStringLiteral("INCOMPLETE_TARGET_CASES (%1 case(s) incomplete)").arg(scopedIncompleteCount);
+    } else if (scopedTargetCount <= 0 || scopedMatchedPassCount != scopedTargetCount) {
+        rep.regressionGatePassed = false;
+        rep.regressionGateReason = QStringLiteral("NOT_ALL_TARGET_CASES_MATCH_PASS (%1/%2)")
+                                       .arg(scopedMatchedPassCount).arg(scopedTargetCount);
+    } else {
+        rep.regressionGatePassed = true;
+        rep.regressionGateReason = QStringLiteral("ALL_%1_TARGET_CASES_COMPARABLE_AND_MATCH_PASS").arg(scopedMatchedPassCount);
+    }
+
+    if (traceA || traceB) {
+        rep.performanceComparable = false;
+        rep.performanceNonComparableReason = QStringLiteral("DIAGNOSTIC_TRACE_TIMING_EXCLUDED (trace_enabled=%1 vs %2)")
+                                                 .arg(traceA ? QStringLiteral("true") : QStringLiteral("false"),
+                                                      traceB ? QStringLiteral("true") : QStringLiteral("false"));
+    } else if (rep.functionalComparable && hasReadyA && hasReadyB) {
         rep.performanceComparable = true;
     } else {
         rep.performanceComparable = false;
@@ -499,6 +672,11 @@ QString ParityComparator::renderMarkdown(const ComparisonReport &report) {
                    report.performanceNonComparableReason.isEmpty() ? QString() : QStringLiteral(" · ") + report.performanceNonComparableReason);
     md += QStringLiteral("- **首个分歧**：%1\n")
               .arg(report.firstDivergenceCaseId.isEmpty() ? QStringLiteral("无") : report.firstDivergenceDetail);
+    md += QStringLiteral("- **共同失败（MATCH_FAIL）**：%1\n")
+              .arg(report.commonFailCaseIds.isEmpty() ? QStringLiteral("无") : report.commonFailCaseIds.join(QStringLiteral(", ")));
+    md += QStringLiteral("- **发布回归门禁**：`%1` (%2)\n")
+              .arg(report.regressionGatePassed ? QStringLiteral("PASS") : QStringLiteral("BLOCKED"),
+                   report.regressionGateReason);
     md += QStringLiteral("- **归因说明**：%1\n\n").arg(report.attributionNote);
 
     md += QStringLiteral("## 2. 用例对齐明细\n\n");

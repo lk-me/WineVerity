@@ -1,13 +1,22 @@
 #include "probe/control_probe.h"
 
+#include "ai/privacy_guard.h"
 #include "engine/run_session.h"
+#include "util/qt_compat.h"
 
+#include <QBuffer>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QProcess>
+#include <QRegularExpression>
+#include <QSet>
+#include <QStandardPaths>
+#include <QVariant>
+
+#include <algorithm>
 
 namespace wv {
 
@@ -31,7 +40,7 @@ bool classifySensitiveCpp(const ControlNode &c) {
         QStringLiteral("密码"), QStringLiteral("验证码"), QStringLiteral("登录"),
         QStringLiteral("支付"), QStringLiteral("银行卡")
     };
-    return matchesAnyKeyword(c.name, kSensitive);
+    return matchesAnyKeyword(c.name, kSensitive) || matchesAnyKeyword(c.parentPath, kSensitive);
 }
 
 bool classifyDestructiveCpp(const ControlNode &c) {
@@ -50,6 +59,14 @@ bool classifyDestructiveCpp(const ControlNode &c) {
     return matchesAnyKeyword(c.name, kDestructive);
 }
 
+QString extractShortcutFromLabel(const QString &name) {
+    static const QRegularExpression rx(
+        QStringLiteral(R"(\(((?:Ctrl|Alt|Shift|F\d{1,2})(?:\+(?:Ctrl|Alt|Shift|[A-Z0-9]|F\d{1,2}))*)\))"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch m = rx.match(name);
+    return m.hasMatch() ? m.captured(1).trimmed() : QString();
+}
+
 QRect parseRectArr(const QJsonArray &arr) {
     if (arr.size() != 4) return {};
     return QRect(arr[0].toInt(), arr[1].toInt(), arr[2].toInt(), arr[3].toInt());
@@ -57,24 +74,53 @@ QRect parseRectArr(const QJsonArray &arr) {
 
 } // namespace
 
+QString ControlNode::fullUiPath() const {
+    if (parentPath.trimmed().isEmpty()) return name.trimmed();
+    if (name.trimmed().isEmpty()) return parentPath.trimmed();
+    return parentPath.trimmed() + QStringLiteral(" > ") + name.trimmed();
+}
+
 bool ControlNode::isSafeInteractive() const {
     if (!visible || !enabled || sensitive || destructive) return false;
     if (!rect.isValid() || rect.width() < 8 || rect.height() < 8) return false;
     static const QStringList kInteractiveRoles = {
         QStringLiteral("push_button"),
+        QStringLiteral("dropdown_button"),
+        QStringLiteral("split_button"),
         QStringLiteral("check_box"),
         QStringLiteral("radio_button"),
         QStringLiteral("combo_box"),
         QStringLiteral("tab_bar"),
+        QStringLiteral("tab_item"),
         QStringLiteral("toolbar"),
+        QStringLiteral("toolbar_button"),
         QStringLiteral("menu"),
+        QStringLiteral("menu_item"),
+        QStringLiteral("list_item"),
+        QStringLiteral("tree_item"),
         QStringLiteral("control"),
     };
     return kInteractiveRoles.contains(role);
 }
 
+bool ControlNode::isCatalogableUiNode() const {
+    if (!enabled || sensitive || destructive) return false;
+    if (name.trimmed().isEmpty()) return false;
+    if (isSafeInteractive()) return true;
+    // Also catalog nested Win32/MSAA menu sub-items discovered prior to popup expansion
+    if (role == QLatin1String("menu_item") || role == QLatin1String("menu")
+        || role == QLatin1String("tab_item") || role == QLatin1String("dropdown_button")
+        || role == QLatin1String("split_button") || role == QLatin1String("push_button")
+        || role == QLatin1String("check_box") || role == QLatin1String("radio_button")
+        || role == QLatin1String("combo_box") || role == QLatin1String("list_item")
+        || role == QLatin1String("tree_item") || role == QLatin1String("text_edit")) {
+        return visible || sourceLayer == QLatin1String("menu") || !parentPath.trimmed().isEmpty();
+    }
+    return false;
+}
+
 QJsonObject ControlNode::toJson() const {
-    return QJsonObject{
+    QJsonObject obj{
         {"control_id", controlId},
         {"hwnd", hwndHex},
         {"class_name", className},
@@ -86,6 +132,13 @@ QJsonObject ControlNode::toJson() const {
         {"sensitive", sensitive},
         {"destructive", destructive},
     };
+    if (!sourceLayer.isEmpty()) obj.insert(QStringLiteral("source_layer"), sourceLayer);
+    if (!parentPath.isEmpty()) obj.insert(QStringLiteral("parent_path"), sensitive ? QStringLiteral("[REDACTED]") : parentPath);
+    if (!shortcutHint.isEmpty()) obj.insert(QStringLiteral("shortcut_hint"), shortcutHint);
+    if (depth > 0) obj.insert(QStringLiteral("depth"), depth);
+    if (menuId != 0) obj.insert(QStringLiteral("menu_id"), static_cast<qint64>(menuId));
+    if (expandable) obj.insert(QStringLiteral("expandable"), true);
+    return obj;
 }
 
 QJsonObject WindowControlTree::toJson() const {
@@ -182,12 +235,21 @@ ControlTreeSnapshot ControlTreeSnapshot::parseJson(const QByteArray &rawJson, QS
             ControlNode node;
             node.controlId = co.value(QLatin1String("control_id")).toString();
             node.hwndHex = co.value(QLatin1String("hwnd")).toString();
+            node.sourceLayer = co.value(QLatin1String("source_layer")).toString(QStringLiteral("hwnd"));
             node.className = co.value(QLatin1String("class_name")).toString();
             node.role = co.value(QLatin1String("role")).toString(QStringLiteral("control"));
             node.name = co.value(QLatin1String("name")).toString();
+            node.parentPath = co.value(QLatin1String("parent_path")).toString();
+            node.shortcutHint = co.value(QLatin1String("shortcut_hint")).toString();
+            if (node.shortcutHint.isEmpty()) {
+                node.shortcutHint = extractShortcutFromLabel(node.name);
+            }
+            node.depth = co.value(QLatin1String("depth")).toInt(0);
+            node.menuId = static_cast<quint32>(co.value(QLatin1String("menu_id")).toVariant().toULongLong());
             node.rect = parseRectArr(co.value(QLatin1String("rect")).toArray());
             node.visible = co.value(QLatin1String("visible")).toBool(false);
             node.enabled = co.value(QLatin1String("enabled")).toBool(false);
+            node.expandable = co.value(QLatin1String("expandable")).toBool(false);
             node.sensitive = co.value(QLatin1String("sensitive")).toBool(false);
             node.destructive = co.value(QLatin1String("destructive")).toBool(false);
             // Independent C++ defense-in-depth classification
@@ -195,6 +257,8 @@ ControlTreeSnapshot ControlTreeSnapshot::parseJson(const QByteArray &rawJson, QS
             node.destructive = classifyDestructiveCpp(node);
             if (node.sensitive) {
                 node.name = QStringLiteral("[REDACTED]");
+                node.parentPath = QStringLiteral("[REDACTED]");
+                node.shortcutHint.clear();
             }
             wt.controls.append(node);
         }
@@ -203,6 +267,279 @@ ControlTreeSnapshot ControlTreeSnapshot::parseJson(const QByteArray &rawJson, QS
 
     snap.valid = true;
     return snap;
+}
+
+namespace {
+
+bool isCjkChar(QChar ch) {
+    const ushort u = ch.unicode();
+    return (u >= 0x4E00 && u <= 0x9FFF) || (u >= 0x3400 && u <= 0x4DBF) || (u >= 0xF900 && u <= 0xFAFF);
+}
+
+bool containsCjk(const QString &s) {
+    for (const QChar ch : s) {
+        if (isCjkChar(ch)) return true;
+    }
+    return false;
+}
+
+bool looksLikeExpandableUiLabel(const QString &text) {
+    static const QStringList kExpandLabels = {
+        QStringLiteral("文件"), QStringLiteral("开始"), QStringLiteral("插入"), QStringLiteral("页面布局"),
+        QStringLiteral("布局"), QStringLiteral("公式"), QStringLiteral("数据"), QStringLiteral("审阅"),
+        QStringLiteral("视图"), QStringLiteral("设计"), QStringLiteral("切换"), QStringLiteral("动画"),
+        QStringLiteral("表格"), QStringLiteral("图表"), QStringLiteral("形状"), QStringLiteral("图片"),
+        QStringLiteral("条件格式"), QStringLiteral("套用表格格式"), QStringLiteral("单元格样式"), QStringLiteral("样式"),
+        QStringLiteral("边框"), QStringLiteral("排序"), QStringLiteral("筛选"), QStringLiteral("冻结"),
+        QStringLiteral("页边距"), QStringLiteral("纸张方向"), QStringLiteral("方向"), QStringLiteral("纸张大小"),
+        QStringLiteral("大小"), QStringLiteral("打印"), QStringLiteral("分栏"), QStringLiteral("格式"),
+        QStringLiteral("粘贴"), QStringLiteral("字体"), QStringLiteral("字号"), QStringLiteral("填充"),
+        QStringLiteral("颜色"), QStringLiteral("合并"), QStringLiteral("对齐"), QStringLiteral("常规"),
+        QStringLiteral("自动求和"), QStringLiteral("查找"), QStringLiteral("选择"), QStringLiteral("数据透视"),
+        QStringLiteral("插图"), QStringLiteral("图标"), QStringLiteral("加载项"), QStringLiteral("迷你图"),
+        QStringLiteral("链接"), QStringLiteral("文本"), QStringLiteral("符号"), QStringLiteral("主题"),
+        QStringLiteral("效果"), QStringLiteral("分隔符"), QStringLiteral("背景"), QStringLiteral("函数"),
+        QStringLiteral("财务"), QStringLiteral("逻辑"), QStringLiteral("获取数据"), QStringLiteral("验证"),
+        QStringLiteral("模拟分析"), QStringLiteral("分级显示"), QStringLiteral("批注"), QStringLiteral("缩放"),
+        QStringLiteral("窗口"), QStringLiteral("宏"),
+        QStringLiteral("File"), QStringLiteral("Home"), QStringLiteral("Insert"), QStringLiteral("Layout"),
+        QStringLiteral("Formulas"), QStringLiteral("Data"), QStringLiteral("Review"), QStringLiteral("View"),
+        QStringLiteral("Table"), QStringLiteral("Chart"), QStringLiteral("Format"), QStringLiteral("Styles"),
+        QStringLiteral("Paste"), QStringLiteral("Font"), QStringLiteral("Sort"), QStringLiteral("Filter"),
+        QStringLiteral("Freeze"), QStringLiteral("Margins"), QStringLiteral("Orientation"), QStringLiteral("Macros"),
+    };
+    const QString t = text.trimmed();
+    for (const QString &kw : kExpandLabels) {
+        if (t.compare(kw, Qt::CaseInsensitive) == 0 || t.contains(kw, Qt::CaseInsensitive)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isPureAsciiSingleOrDigits(const QString &s) {
+    if (s.isEmpty()) return true;
+    if (s.size() == 1 && !isCjkChar(s[0])) return true;
+    bool allDigitsOrPunct = true;
+    for (const QChar ch : s) {
+        if (!(ch.isDigit() || ch == QLatin1Char('.') || ch == QLatin1Char(',') || ch == QLatin1Char('%'))) {
+            allDigitsOrPunct = false;
+            break;
+        }
+    }
+    return allDigitsOrPunct;
+}
+
+QString cleanOcrLabel(const QString &raw) {
+    static const QString kEdgeNoise = QStringLiteral(
+        " \t\r\n\"'`“”‘’.,;:!?|-_=+<>~»«•·\\/*^()[]{}");
+    QString s = raw.trimmed();
+    while (!s.isEmpty() && kEdgeNoise.contains(s.at(0))) {
+        s.remove(0, 1);
+    }
+    while (!s.isEmpty() && kEdgeNoise.contains(s.at(s.size() - 1))) {
+        s.chop(1);
+    }
+    return s.trimmed();
+}
+
+bool isLikelyIconGibberish(const QString &text, double conf) {
+    if (text.isEmpty()) return true;
+    if (containsCjk(text)) {
+        // Real CJK labels are crisp at >= 38; drop single stray CJK glyphs with low confidence
+        if (text.size() == 1 && conf < 62.0) return true;
+        return conf < 38.0;
+    }
+    // Pure non-CJK text: keep known short UI labels (OK, FX, PDF, CSV, XML, VBA, 3D, etc.)
+    static const QSet<QString> kKnownShort = {
+        QStringLiteral("OK"), QStringLiteral("FX"), QStringLiteral("ID"), QStringLiteral("UI"),
+        QStringLiteral("3D"), QStringLiteral("PDF"), QStringLiteral("CSV"), QStringLiteral("XML"),
+        QStringLiteral("VBA"), QStringLiteral("SQL"), QStringLiteral("HTML"),
+    };
+    if (kKnownShort.contains(text.toUpper())) return false;
+    // Ribbon icons (clipboard, paint bucket, charts) often OCR as 1-2 char Latin noise ("Xx", "=m", "El", "OO", "Su", "Ar")
+    if (text.size() < 3) return true;
+    if (conf < 55.0) return true;
+    int alphaNum = 0;
+    for (const QChar ch : text) {
+        if (ch.isLetterOrNumber() || ch == QLatin1Char(' ')) ++alphaNum;
+    }
+    return alphaNum * 10 < text.size() * 8;
+}
+
+QString resolveTesseractLanguages(const QString &tessBin) {
+    static QString cached;
+    static bool probed = false;
+    if (probed) return cached;
+    probed = true;
+    cached = QStringLiteral("eng");
+    QProcess p;
+    p.start(tessBin, {QStringLiteral("--list-langs")});
+    if (p.waitForStarted(2000) && p.waitForFinished(3000)) {
+        const QString out = QString::fromUtf8(p.readAllStandardOutput() + p.readAllStandardError());
+        if (out.contains(QLatin1String("chi_sim"))) {
+            cached = QStringLiteral("chi_sim+eng");
+        }
+    }
+    return cached;
+}
+
+} // namespace
+
+QList<ControlNode> ControlTreeSnapshot::parseTesseractTsv(const QByteArray &tsvBytes,
+                                                          const QPoint &windowOrigin,
+                                                          const QSize &windowSize,
+                                                          const QString &hwndHex,
+                                                          double scaleFactor,
+                                                          int regionTopUnscaled) {
+    const double invScale = (scaleFactor > 1.01) ? (1.0 / scaleFactor) : 1.0;
+    const double unscaledWinW = windowSize.isValid() ? (windowSize.width() * invScale) : 1280.0;
+    struct WordBox {
+        int block = 0;
+        int par = 0;
+        int line = 0;
+        QRect rect;
+        QString text;
+        double conf = 0.0;
+    };
+    QList<WordBox> words;
+    const QList<QByteArray> lines = tsvBytes.split('\n');
+    for (int i = 1; i < lines.size(); ++i) {
+        const QByteArray rawLine = lines[i].trimmed();
+        if (rawLine.isEmpty()) continue;
+        const QList<QByteArray> cols = rawLine.split('\t');
+        if (cols.size() < 12) continue;
+        const int level = cols[0].toInt();
+        if (level != 5) continue; // Word level
+        const double conf = cols[10].toDouble();
+        if (conf < 32.0) continue;
+        const QString txt = cleanOcrLabel(QString::fromUtf8(cols[11]));
+        if (txt.isEmpty()) continue;
+        // Skip single punctuation noise
+        if (txt.size() == 1 && !txt[0].isLetterOrNumber() && !isCjkChar(txt[0])) continue;
+        const int x = cols[6].toInt();
+        const int y = cols[7].toInt();
+        const int w = cols[8].toInt();
+        const int h = cols[9].toInt();
+        const int maxW = static_cast<int>(600.0 * std::max(1.0, scaleFactor));
+        const int maxH = static_cast<int>(120.0 * std::max(1.0, scaleFactor));
+        if (w < 6 || h < 8 || w > maxW || h > maxH) continue;
+        // Skip top-right OS/caption/account window chrome (e.g. "登录", "Sign in", ?, -, □, ×)
+        const double ux = x * invScale;
+        const double uy = y * invScale + regionTopUnscaled;
+        if (uy < 42.0 && ux > unscaledWinW - 280.0) continue;
+
+        WordBox wb;
+        wb.block = cols[2].toInt();
+        wb.par = cols[3].toInt();
+        wb.line = cols[4].toInt();
+        wb.rect = QRect(x, y, w, h);
+        wb.text = txt;
+        wb.conf = conf;
+        words.append(wb);
+    }
+
+    // Group adjacent word boxes on the same visual line into coherent Chinese/English UI button phrases
+    std::stable_sort(words.begin(), words.end(), [](const WordBox &a, const WordBox &b) {
+        if (std::abs(a.rect.center().y() - b.rect.center().y()) > std::max(8, std::min(a.rect.height(), b.rect.height()) / 2)) {
+            return a.rect.center().y() < b.rect.center().y();
+        }
+        return a.rect.left() < b.rect.left();
+    });
+
+    QList<WordBox> phrases;
+    for (const WordBox &wb : words) {
+        bool merged = false;
+        if (!phrases.isEmpty()) {
+            WordBox &prev = phrases.last();
+            const int minH = std::max(8, std::min(prev.rect.height(), wb.rect.height()));
+            const bool sameVisualLine = std::abs(prev.rect.center().y() - wb.rect.center().y()) <= std::max(8, minH * 6 / 10);
+            const int gapX = wb.rect.left() - prev.rect.right();
+            const bool bothCjk = containsCjk(prev.text) && containsCjk(wb.text);
+            // Tighter gap threshold for top Ribbon tab row so adjacent tabs ("开始" vs "插入") remain distinct buttons!
+            const double prevUy = prev.rect.top() * invScale + regionTopUnscaled;
+            const double curUy = wb.rect.top() * invScale + regionTopUnscaled;
+            const bool inRibbonTabBand = (curUy <= 84.0 && prevUy <= 84.0);
+            const int maxGap = inRibbonTabBand
+                ? (bothCjk ? std::max(4, minH * 45 / 100) : std::max(6, minH * 55 / 100))
+                : (bothCjk ? std::max(8, minH * 85 / 100) : std::max(8, minH * 75 / 100));
+            if (sameVisualLine && gapX >= -4 && gapX <= maxGap && (prev.text.size() + wb.text.size()) <= 24) {
+                prev.rect = prev.rect.united(wb.rect);
+                if (bothCjk) prev.text += wb.text;
+                else prev.text += QLatin1Char(' ') + wb.text;
+                prev.conf = std::min(prev.conf, wb.conf);
+                merged = true;
+            }
+        }
+        if (!merged) {
+            phrases.append(wb);
+        }
+    }
+
+    QList<ControlNode> out;
+    int idx = 0;
+    for (const WordBox &ph : phrases) {
+        const QString name = cleanOcrLabel(ph.text);
+        if (name.isEmpty()) continue;
+        if (isLikelyIconGibberish(name, ph.conf)) continue;
+        // Pad small text bounding box slightly so click center is stable and meets >=8x8 interactive threshold
+        QRect localRect = ph.rect.adjusted(-4, -3, 4, 3);
+        if (windowSize.isValid()) {
+            localRect = localRect.intersected(QRect(QPoint(0, 0), windowSize));
+        }
+        if (localRect.width() < 8 || localRect.height() < 8) continue;
+
+        const int unscaledTop = static_cast<int>(localRect.top() * invScale) + regionTopUnscaled;
+        // Skip window title-bar text (e.g. "工作簿1 - Excel") while keeping menus/tabs
+        if (unscaledTop < 24 && (name.contains(QLatin1String("Excel"), Qt::CaseInsensitive)
+                                 || name.contains(QLatin1String("Word"), Qt::CaseInsensitive)
+                                 || name.contains(QLatin1String("PowerPoint"), Qt::CaseInsensitive)
+                                 || name.contains(QLatin1String("工作簿"))
+                                 || name.contains(QLatin1String("文档")))) {
+            continue;
+        }
+        // Skip spreadsheet column letters (A..Z) and row numbers (1..30) in the lower document body
+        if (unscaledTop > 210 && isPureAsciiSingleOrDigits(name)) {
+            continue;
+        }
+
+        ControlNode node;
+        node.controlId = QStringLiteral("ocr_%1").arg(++idx);
+        node.hwndHex = hwndHex;
+        node.sourceLayer = QStringLiteral("ocr");
+        node.className = QStringLiteral("OcrTextControl");
+        node.name = name;
+        node.rect = localRect.translated(windowOrigin);
+        node.visible = true;
+        node.enabled = true;
+        node.depth = 1;
+
+        if (unscaledTop >= 24 && unscaledTop <= 84) {
+            node.role = QStringLiteral("tab_item");
+            node.expandable = true;
+            node.parentPath = QStringLiteral("顶部选项卡");
+        } else if (unscaledTop <= 215 && looksLikeExpandableUiLabel(name)) {
+            node.role = QStringLiteral("dropdown_button");
+            node.expandable = true;
+            node.parentPath = QStringLiteral("功能区");
+        } else if (unscaledTop <= 215) {
+            node.role = QStringLiteral("push_button");
+            node.expandable = false;
+            node.parentPath = QStringLiteral("功能区");
+        } else {
+            node.role = QStringLiteral("push_button");
+            node.expandable = looksLikeExpandableUiLabel(name);
+        }
+
+        node.sensitive = classifySensitiveCpp(node);
+        node.destructive = classifyDestructiveCpp(node);
+        if (node.sensitive) {
+            node.name = QStringLiteral("[REDACTED]");
+            node.parentPath = QStringLiteral("[REDACTED]");
+        }
+        out.append(node);
+    }
+    return out;
 }
 
 Win32ControlProbe::Win32ControlProbe(QString probeExePath)
@@ -242,51 +579,214 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
         return snap;
     }
 
-    // Stage the read-only probe executable inside the task's bind-mounted sandbox dir
-    // because L1Sandbox intentionally hides host /home inside bwrap.
-    const QString stagedProbe = session.sandbox().paths().taskFilesDir + QStringLiteral("/.wv-win32-probe.exe");
-    if (!QFileInfo(stagedProbe).isFile()) {
-        if (!QFile::copy(m_probeExePath, stagedProbe)) {
-            snap.error = QStringLiteral("Failed to stage Win32 probe executable into sandbox: %1").arg(stagedProbe);
+    // Fast-path for owner-drawn Ribbon windows (e.g. Office NetUIHWND) that repeatedly yielded
+    // <4 named Win32 controls or timed out on WM_GETOBJECT: jump straight to hybrid OCR while
+    // keeping native Win32/HMENU/MSAA active whenever the active window changes.
+    if (session.mainWindow.windowId != 0 && m_ocrFastPathWindowId != 0
+        && session.mainWindow.windowId != m_ocrFastPathWindowId) {
+        m_ocrFastPathWindowId = 0;
+        m_lowYieldWin32Count = 0;
+    }
+
+    const bool skipWin32Helper = (session.mainWindow.windowId != 0
+                                  && m_ocrFastPathWindowId == session.mainWindow.windowId);
+    if (!skipWin32Helper) {
+        // Stage the read-only probe executable inside the task's bind-mounted sandbox dir
+        // because L1Sandbox intentionally hides host /home inside bwrap.
+        const QString stagedProbe = session.sandbox().paths().taskFilesDir + QStringLiteral("/.wv-win32-probe.exe");
+        if (!QFileInfo(stagedProbe).isFile()) {
+            if (!QFile::copy(m_probeExePath, stagedProbe)) {
+                snap.error = QStringLiteral("Failed to stage Win32 probe executable into sandbox: %1").arg(stagedProbe);
+                return snap;
+            }
+        }
+
+        const QString wineBin = session.launchCmd.effectiveWinePath.isEmpty()
+            ? QStringLiteral("wine")
+            : session.launchCmd.effectiveWinePath;
+        LaunchCommand helperCmd;
+        QString cmdErr;
+        if (!session.sandbox().buildHelperCommand(session.result().manifest,
+                                                  session.selectedEntry,
+                                                  wineBin,
+                                                  {stagedProbe},
+                                                  session.display()->displayName(),
+                                                  session.display()->xauthFile(),
+                                                  &helperCmd,
+                                                  &cmdErr)) {
+            snap.error = cmdErr;
             return snap;
+        }
+
+        QProcess p;
+        p.setProgram(helperCmd.program);
+        p.setArguments(helperCmd.arguments);
+        p.setWorkingDirectory(helperCmd.workingDirectory);
+        p.setProcessEnvironment(helperCmd.environment);
+        p.start();
+        bool win32ProbeOk = true;
+        if (!p.waitForStarted(3000) || !p.waitForFinished(std::min(timeoutMs, 4000))) {
+            p.kill();
+            p.waitForFinished(1000);
+            snap.error = QStringLiteral("Win32 control probe timed out after %1 ms").arg(std::min(timeoutMs, 4000));
+            win32ProbeOk = false;
+            if (session.mainWindow.windowId != 0) {
+                m_ocrFastPathWindowId = session.mainWindow.windowId;
+            }
+        }
+
+        if (win32ProbeOk) {
+            const QByteArray stdoutBytes = p.readAllStandardOutput();
+            QString parseErr;
+            snap = ControlTreeSnapshot::parseJson(stdoutBytes, &parseErr);
+            if (!snap.valid && !parseErr.isEmpty()) {
+                snap.error = parseErr;
+            }
         }
     }
 
-    const QString wineBin = session.launchCmd.effectiveWinePath.isEmpty()
-        ? QStringLiteral("wine")
-        : session.launchCmd.effectiveWinePath;
-    LaunchCommand helperCmd;
-    QString cmdErr;
-    if (!session.sandbox().buildHelperCommand(session.result().manifest,
-                                              session.selectedEntry,
-                                              wineBin,
-                                              {stagedProbe},
-                                              session.display()->displayName(),
-                                              session.display()->xauthFile(),
-                                              &helperCmd,
-                                              &cmdErr)) {
-        snap.error = cmdErr;
-        return snap;
+    // Hybrid OCR augmentation for owner-drawn UIs (e.g., Office 2024 NetUIHWND Ribbon, WPS Qt, Electron)
+    // where Win32 HWND/MSAA yields very few top Ribbon/menu controls (even if the bottom status bar
+    // exposes MSAA buttons!) or times out on WM_GETOBJECT.
+    const QPoint winOrigin = session.mainWindow.geometry.isValid()
+        ? session.mainWindow.geometry.topLeft()
+        : QPoint(0, 0);
+    int namedInteractiveCount = 0;
+    int ribbonInteractiveCount = 0;
+    bool hasExpandableControl = false;
+    for (const auto &w : snap.windows) {
+        for (const auto &c : w.controls) {
+            if (!c.isSafeInteractive() || c.name.trimmed().isEmpty()) continue;
+            if (c.role == QLatin1String("control")) continue; // Generic HWND container (e.g. "Ribbon", "状态栏")
+            ++namedInteractiveCount;
+            if (c.expandable
+                || c.role == QLatin1String("tab_item")
+                || c.role == QLatin1String("menu")
+                || c.role == QLatin1String("dropdown_button")
+                || c.role == QLatin1String("split_button")) {
+                hasExpandableControl = true;
+            }
+            if ((c.rect.top() - winOrigin.y()) <= 220) {
+                ++ribbonInteractiveCount;
+            }
+        }
+    }
+    const bool needsOcrAugment = (namedInteractiveCount < 16 || ribbonInteractiveCount < 6 || !hasExpandableControl);
+    if (!skipWin32Helper && session.mainWindow.windowId != 0) {
+        if (ribbonInteractiveCount < 4 || !hasExpandableControl) {
+            ++m_lowYieldWin32Count;
+            if (m_lowYieldWin32Count >= 2) {
+                m_ocrFastPathWindowId = session.mainWindow.windowId;
+            }
+        } else {
+            m_lowYieldWin32Count = 0;
+        }
     }
 
-    QProcess p;
-    p.setProgram(helperCmd.program);
-    p.setArguments(helperCmd.arguments);
-    p.setWorkingDirectory(helperCmd.workingDirectory);
-    p.setProcessEnvironment(helperCmd.environment);
-    p.start();
-    if (!p.waitForStarted(3000) || !p.waitForFinished(timeoutMs)) {
-        p.kill();
-        p.waitForFinished(1000);
-        snap.error = QStringLiteral("Win32 control probe timed out after %1 ms").arg(timeoutMs);
-        return snap;
-    }
+    if (needsOcrAugment && session.mainWindow.windowId != 0 && session.display()) {
+        const PrivacyCheckResult priv = PrivacyGuard::checkScreenContext(session.mainWindow.title, &snap);
+        const QString tessBin = QStandardPaths::findExecutable(QStringLiteral("tesseract"));
+        if (priv.safeToSend && !tessBin.isEmpty()) {
+            const QImage frame = session.display()->captureWindow(session.mainWindow.windowId);
+            const FrameBlankAnalysis blank = IDisplayDriver::analyzeBlankness(frame);
+            if (!frame.isNull() && frame.width() >= 100 && frame.height() >= 80 && blank.valid && !blank.isBlank) {
+                const QString langs = resolveTesseractLanguages(tessBin);
+                const QString winHex = QStringLiteral("0x%1").arg(session.mainWindow.windowId, 0, 16);
 
-    const QByteArray stdoutBytes = p.readAllStandardOutput();
-    QString parseErr;
-    snap = ControlTreeSnapshot::parseJson(stdoutBytes, &parseErr);
-    if (!snap.valid && !parseErr.isEmpty()) {
-        snap.error = parseErr;
+                auto runOcrOnImage = [&](const QImage &img, double scaleFactor, const QPoint &subOrigin) -> QList<ControlNode> {
+                    QByteArray pngBytes;
+                    QBuffer buf(&pngBytes);
+                    buf.open(QIODevice::WriteOnly);
+                    if (!img.save(&buf, "PNG") || pngBytes.isEmpty()) return {};
+                    QProcess tp;
+                    tp.start(tessBin, {QStringLiteral("stdin"), QStringLiteral("stdout"),
+                                       QStringLiteral("-l"), langs,
+                                       QStringLiteral("--psm"), QStringLiteral("11"),
+                                       QStringLiteral("tsv")});
+                    if (!tp.waitForStarted(2000)) return {};
+                    tp.write(pngBytes);
+                    tp.closeWriteChannel();
+                    if (!tp.waitForFinished(std::min(timeoutMs, 6000)) || tp.exitCode() != 0) {
+                        tp.kill();
+                        tp.waitForFinished(500);
+                        return {};
+                    }
+                    const QByteArray tsv = tp.readAllStandardOutput();
+                    QList<ControlNode> parsed = ControlTreeSnapshot::parseTesseractTsv(
+                        tsv, QPoint(0, 0), img.size(), winHex, scaleFactor, subOrigin.y());
+                    for (ControlNode &n : parsed) {
+                        if (scaleFactor > 1.01) {
+                            const int sx = static_cast<int>(n.rect.x() / scaleFactor);
+                            const int sy = static_cast<int>(n.rect.y() / scaleFactor);
+                            const int sw = std::max(8, static_cast<int>(n.rect.width() / scaleFactor));
+                            const int sh = std::max(8, static_cast<int>(n.rect.height() / scaleFactor));
+                            n.rect = QRect(sx, sy, sw, sh);
+                        }
+                        n.rect.translate(winOrigin + subOrigin);
+                    }
+                    return parsed;
+                };
+
+                QList<ControlNode> ocrNodes;
+                // 1) 2x upscaled top Ribbon/menu strip for crisp small CJK glyph OCR (e.g. 开始/插入/页面布局/表格/插入列)
+                const int ribbonH = std::min(frame.height(), 235);
+                if (ribbonH >= 48) {
+                    const QImage ribbonCrop = frame.copy(0, 0, frame.width(), ribbonH)
+                                                  .scaled(frame.width() * 2, ribbonH * 2,
+                                                          Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                    ocrNodes.append(runOcrOnImage(ribbonCrop, 2.0, QPoint(0, 0)));
+                }
+                // 2) 1.5x upscaled dropdown/popup/Start-Screen body region (captures "空白工作簿" & opened Ribbon dropdown items!)
+                if (frame.height() > ribbonH + 30) {
+                    const int bodyY = std::max(0, ribbonH - 16);
+                    const int bodyH = std::min(frame.height() - bodyY, 440);
+                    if (bodyH >= 40) {
+                        const QImage bodyCrop = frame.copy(0, bodyY, frame.width(), bodyH)
+                                                    .scaled((frame.width() * 3) / 2, (bodyH * 3) / 2,
+                                                            Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                        const QList<ControlNode> bodyNodes = runOcrOnImage(bodyCrop, 1.5, QPoint(0, bodyY));
+                        for (ControlNode bn : bodyNodes) {
+                            bn.controlId = QStringLiteral("ocr_b_%1").arg(ocrNodes.size() + 1);
+                            ocrNodes.append(bn);
+                        }
+                    }
+                }
+
+                if (!ocrNodes.isEmpty()) {
+                    if (snap.windows.isEmpty()) {
+                        WindowControlTree wt;
+                        wt.hwndHex = winHex;
+                        wt.title = session.mainWindow.title;
+                        wt.className = QStringLiteral("OcrWindow");
+                        wt.rect = session.mainWindow.geometry.isValid()
+                            ? session.mainWindow.geometry
+                            : QRect(QPoint(0, 0), frame.size());
+                        wt.controls = ocrNodes;
+                        snap.windows.append(wt);
+                        snap.valid = true;
+                        snap.error.clear();
+                        snap.probeName = QStringLiteral("win32_ocr_hybrid");
+                    } else {
+                        int targetWinIdx = 0;
+                        int bestArea = -1;
+                        for (int wi = 0; wi < snap.windows.size(); ++wi) {
+                            const int area = snap.windows[wi].rect.width() * snap.windows[wi].rect.height();
+                            if (area > bestArea) {
+                                bestArea = area;
+                                targetWinIdx = wi;
+                            }
+                        }
+                        snap.windows[targetWinIdx].controls.append(ocrNodes);
+                        snap.valid = true;
+                        snap.error.clear();
+                        snap.probeName = QStringLiteral("win32_hwnd_menu_msaa_ocr");
+                    }
+                }
+            }
+        }
+    }
+    if (!snap.valid && snap.error.isEmpty()) {
+        snap.error = QStringLiteral("Hybrid OCR/Win32 control probe found no visible controls (window may be blank or occluded)");
     }
     return snap;
 }

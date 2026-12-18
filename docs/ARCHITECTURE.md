@@ -735,12 +735,15 @@ wineverity/
 │   ├── core/                        # libwineverity-core（无 Widgets 依赖）
 │   │   ├── analyzer/                # DEB / .desktop / run.sh / PE 头静态解析
 │   │   ├── arch/                    # 宿主架构、转译器、Wine/GPU 环境指纹探针
-│   │   ├── sandbox/                 # 临时 WINEPREFIX / bwrap / OverlayFS 管理
+│   │   ├── sandbox/                 # 临时 WINEPREFIX / bwrap / OverlayFS 管理（含正常/诊断追踪隔离）
+│   │   ├── spec/                    # 产品说明阅读、版本核对与 P0–P3 需求规格覆盖（requirements.json）
+│   │   ├── regression/              # 按应用版本化回归包、基线保护与离线固定压力回放（FixedStressReplay）
+│   │   ├── wine_trace/              # 限量 +relay Wine API 观测解析、多对多模块索引与变更选测
 │   │   ├── engine/                  # 状态机调度、高频压测、MockServer、登录门控
 │   │   ├── monitor/                 # /proc 进程树、内存/CPU/ANR/僵尸进程/Wine日志监控
 │   │   ├── ai/                      # OpenAI 兼容网关、Prompt 管理器、缓存与熔断
 │   │   ├── parity/                  # Replay Bundle 读写、SSIM 像素比对、双平台 Diff
-│   │   └── report/                  # 结果汇总、P0–P3 统计与 Markdown 报告
+│   │   └── report/                  # 结果汇总、P0–P3 统计、归档完整性校验与 Markdown 报告
 │   ├── drivers/                     # 后端适配驱动层
 │   │   ├── display/                 # X11-HUD / Xephyr / Xvfb / libvncclient 驱动
 │   │   └── vm/                      # QEMU(QMP) / VirtualBox / VMware / DirectVNC 适配
@@ -801,3 +804,45 @@ wineverity/
 | B04 | P2 | WPS 低频导出格式失败，常用读写正常 | 归入 P2 非常用功能问题，保留产物和错误依据，其他独立用例可继续 |
 | B05 | P3 | 图表图例轻微错位，数据正确且可读 | 预设及实际等级为 P3。Qt 与报告展示对比图和容差，适用的视觉断言失败仍计入失败数 |
 | B06 | P1 | 同一 P3 外观用例实际遮住常用控件，另一个用例也命中同一事件 | 预设 P3 保持不变，实际等级为 P1 并记录影响依据。两条用例分别统计，同一缺陷只计一次 |
+
+---
+
+## 10. 按应用回归库、产品规格与 Wine 模块联动架构（v0.2 第四轮扩展）
+
+为把每次应用功能与压力测试沉淀为可复跑、可追溯、面向 Wine 源码变更快速回归的工程体系，在核心引擎之上扩展四个解耦模块：
+
+1. **产品说明与版本需求规格（`src/core/spec/requirements_spec.*`）**：
+   - 按 `profiles/apps/<app>/<entry>/requirements.json` 建档（WPS 文字/表格/演示分档，自动排除于 Profile 发现之外），记录来源文档 SHA-256、适用版本、验证依据（`doc_specified` / `windows_verified` / `inferred_unconfirmed`）与审核状态（`confirmed` / `pending_review` / `conflict`）。
+   - 严禁将 `inferred_unconfirmed` 标为 `confirmed` 或直接判为产品缺陷；说明或版本变化时仅将受影响条款标为 `pending_review`；缺少规格文件仍可运行通用基线，并在报告中单列 `uncovered_business_scope`。
+2. **按应用版本化回归包与固定压力回放（`src/core/regression/regression_pack.*`）**：
+   - 扩展 `replay_bundle/` 写入 `regression_manifest.json`、`stress_recipe.json`（保留语义目标 `name/role/class_name` 与固定种子，不死存绝对坐标）和 `stress_result.json`（计划量、有效派发量、实际速率、停止原因、恢复时间、资源峰值与业务结果）。
+   - 归档遵循 `<repo>/<app_id>/<entry_id>/<app_build>/<run_id>/` 追加只读布局，**永不自动覆盖已审批基线**；未完成运行、零负载压测和诊断追踪跑均不可提升为正常通过基线。
+   - 新增独立审计模式 **`FixedStressReplay`**（`wineverity-cli replay-stress`）：保持 `LOW`（禁止压测）与 `HIGH`（必须 AI）原契约不变，在独立模式下离线重放已审核的有限压测配方与压测后业务验证步骤，禁止新增 AI 动作。
+3. **正常跑与诊断追踪分离及 Wine API 反向索引（`src/core/wine_trace/wine_call_index.*`）**：
+   - 正常跑不开启 `+relay`，`replay_bundle/wine_calls.jsonl` 显式写明 `not_collected`，零伪造；诊断跑（`--trace-wine-api --trace-modules ...`）在沙箱内启用限量 `WINEDEBUG=err+all,+relay,+timestamp`，解析后脱敏聚合并按 `events.jsonl` 时间窗口归属（异步/跨步事件诚实标为 `candidate`），其时延在对比时以 `DIAGNOSTIC_TRACE_TIMING_EXCLUDED` 排除出正常性能基线。
+   - 生成 `replay_bundle/wine_tests.json` 建立“需求 → 应用入口 → 用例/步骤 → 实测 Wine API → Wine 源码模块 → 原生 Wine C 测试”多对多映射；未经原生 Windows 实测对照（`windows_baseline_status != "pass"`）的异常严禁标为 `confirmed_wine_compat_bug`。
+4. **上游格式原生 Wine C 测试与变更驱动选测（`tests/wine_native/` + `select-regression`）**：
+   - 提供零应用依赖、遵循上游 `include/wine/test.h`（`START_TEST` / `ok` / `win_skip`）格式的 `user32_menu_focus_test.c` 与 `kernel32_doc_roundtrip_test.c`。
+   - `wineverity-cli select-regression --repo <dir> --changed-files ...`（或 `--wine-repo` + `--git-diff`）依据 Wine 源码改动逐模块计算覆盖集合（单模块命中绝不掩盖其余未覆盖或仅有候选证据的模块），严格按当前 `approved_baseline.json` 指针解析可回放配方；触及共享核心组件（`ntdll`/`kernelbase`/`server/`）、未覆盖模块、缺审批配方或未映射文件时均自动触发扩大范围告警（R6）。
+
+### 10.1 第五轮复核工程加固（R1–R9 关键不变量）
+
+- **基线审批与离线回放护栏（R1 / R5）**：`approve-baseline` 仅接受完整、非诊断的 `COMPLETED/PASS`，按步骤核对 `stress_recipe.json` 与 `stress_result.json`（含负载达标、逐目标均衡与停压恢复）后原子更新 `approved_baseline.json` 并晋升 `candidate_stress_recipe -> approved_fixed_recipe`；`replay-stress` 启动前严格核验 `allow_offline_replay`、`audit_status`、`recipe_sha256`、`app_id` 与 `entry_id`（跨应用/禁用时 0 派发阻断，显式验证新版须传 `--allow-target-override`），并对全部语义目标逐一唯一重定位。
+- **固定压测可比性与发布拦截（R2）**：`compileFixedStressPlan()` 完整保留源运行的 `required`、`depends_on`、`requires`、`stress_profile`、`timeout_ms` 与实际生效的 `target_descriptors`；`compare --cases <csv>` 仅针对明确选中的目标用例计算 `regression_gate_passed`，目标缺失或 `NON_COMPARABLE` 均阻断放行，注入回归准确归类 `DIVERGED_B_FAIL`。
+- **单调时钟节拍调度与响应分离（R3）**：按钮连击与快捷键突发共用单调时钟 `StressPacer`，按绝对时隙调度并严格受 `planned_count` 与 `duration_ms` 双上限约束，落后跳过过期时隙；区分焦点完好计数（`focus_intact_count`）与可观察响应探测（`observed_feedback_probes` / `responsive_feedback_probes`）。
+- **文档关闭失效与错文件校验（R4）**：`close_and_reopen_document` 在关闭快捷键后通过主动剪贴板哨兵探针验证旧内容已离开编辑区（否则 `DOCUMENT_CLOSE_NOT_VERIFIED` / `CLOSE_STATE_UNOBSERVABLE`），并在重开后校验目标文件名（否则 `WRONG_DOCUMENT_REOPENED`），彻底杜绝旧编辑区残留冒充重开成功。
+- **诊断时钟对齐与调用栈配对（R7）**：`L1Sandbox` 在诊断模式下经沙箱只读覆盖 `user.reg` 注入 Wine 官方 `RelayInclude` 过滤（不修改模板目录，将 900 MB 级启动噪音压至 MB 级且 `log_truncated=false`）；`StepExecutor`/`RunRecorder` 采用与 Wine `+timestamp` 同源的 `CLOCK_MONOTONIC_RAW`，`WineCallIndex` 用每线程调用栈配对 `Call`/`Ret`（无返回保留 `unknown_no_ret`），候选调用绝不提升为已证实关联，取消未命中时回填全部用例，严格区分 `has_candidate_native_test` 与 `minimal_repro_extracted`。
+- **产品规格严格身份绑定与增量同步（R8）**：`discoverForEntry()` 强制同时校验应用与入口身份（支持显式 `app_aliases`/`entry_aliases`，禁止仅凭通用模板跨产品挂接）；`docs/products/*.md` 落地真实 SHA-256 与安装规则；顶层版本冲突或来源文件缺失/漂移时强制受影响条款进入 `pending_review`（`confirmed_covered=0`）；新增 `spec-sync` 命令并在报告中单列 `planned_linked_ids` 与 `executed_passed_ids`。
+- **动态用例稳定语义标识与强制语义重定位（R9）**：`HighIntensityExplorer` 按动作+语义目标+断言哈希生成稳定 `TC-AI-{CLK,KEY,RESP,VIS}-<hex6>`（同轮重复提案保留 `-2/-3` 后缀维持 F2），所有已执行动态契约自动写入 `replay_bundle/dynamic_cases.json` 供 `ParityComparator` 校验；`UiActions::click()` 在声明语义目标时强制经实时控件树唯一重定位，探针不可用或目标缺失/歧义直接阻塞，绝不回退旧坐标。
+
+### 10.2 第六轮复核深度加固（R1–R9 跨文件一致性与反例闭环）
+
+- **同运行交叉校验与事务回滚（R1）**：`approveBaseline()` 在任何写盘前交叉核验 `manifest`、`result`、冻结 `plan`、`stress_recipe`、`stress_result` 与 `regression_index.json` 的完整性、同源 `run_id`、规范 SHA-256、计划权威预算及逐目标计数；全部备份读取校验通过后依次写入，任一写失败全量回滚。
+- **全目标 `MATCH_PASS` 放行门禁（R2）**：`ParityComparator` 仅在选中目标非空、全部可比且逐项 `MATCH_PASS` 时置 `regression_gate_passed=true`；共同失败独立汇总至 `common_fail_cases` 并阻断放行；`StressRecipeStep` 保留原筛选参数（`target_name`/`target_role`/`target_class`）。
+- **起点间距节拍器与观察窗口速率（R3）**：`StressPacer` 记录发送起点并施加最小起点间隔约束，跳过超时时隙避免慢驱动后密集补发；分开记录 `driver_active_ms`、`actual_duration_ms` 与 `observation_window_ms`，单次派发标明 `has_adjacent_interval=false` 并按完整观察窗口折算速率。
+- **独立关闭证据与探针后基线重采（R4）**：剪贴板哨兵未变更不构成关闭证据，须凭标题/画面关闭态变化或非旧标记替换确认关闭；在关闭探针按键之后重新采集 `postCloseFrame`/`postCloseTitle`，避免选区高亮误触发 `reopen_state_changed`。
+- **强身份/摘要门槛与全目标预算预检（R5）**：`replay-stress` 强制要求 `app_id`、`entry_id`、`app_build` 及 64 位规范 `recipe_sha256`（缺字段或跨版本未经 `--allow-target-override` 均零派发阻断）；总预算小于目标控件数时预检阻断（`STRESS_BUDGET_INSUFFICIENT_FOR_TARGETS`）。
+- **可执行配方覆盖与跨模块重命名双路径（R6）**：`select-regression` 选中前复用 `loadAndAuditStressRecipe()` 过滤截断/空步骤/摘要失配配方并去重触发升级；Git 差异解析使用 `--name-status -M` 同时纳入重命名新旧路径；`build_and_run_wine_tests.sh` 支持按选中清单精准编译并执行对应原生 Wine C 测试。
+- **触发 API 精准归属与时钟失配保候选（R7）**：`parseWineRelayLog()` 在时钟未对齐或非业务进程角色时一律保留 `candidate`；`buildWineTestsDocument()` 按 `triggerApiPrefixes` 逐条记录筛选后才生成 `linked_case_ids`/`linked_requirement_ids` 与 `matched_call_links`，杜绝同模块无关 API 串用例。
+- **全字段增量同步与显式规格身份核验（R8）**：`spec-sync` 比较前置条件、适用版本、优先级、操作、断言和禁止动作并自动追加新增需求为 `pending_review`；`evaluatePlanCoverage()` 对显式 `--requirements` 同样执行产品与入口身份核验。
+- **业务效果断言与跳过探测显式未知（R9）**：`click` 支持 `expect_title_change`/`expected_title_regex`/`require_observable_effect` 并标注 `effect_verification_scope`；跳过 `window_ping` 时记录 `post_click_ping_status="unknown_skipped"` 与 `post_click_responsive=null`；HIGH 探索观察到点击标题/画面变化时自动向导出的 LOW 用例附带业务断言，缺少业务变化者单列 `dispatch_only_unverified_cases`。

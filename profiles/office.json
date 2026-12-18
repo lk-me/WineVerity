@@ -24,12 +24,13 @@
       "platforms": ["WINE", "WINDOWS"],
       "requires": ["window_match", "keyboard", "task_filesystem"],
       "preconditions": ["APP_BUSINESS_READY", "OFFLINE_OR_LOGGED_IN"],
+      "requirement_ids": ["REQ-WPS-WRITER-001"],
       "steps": [
         { "id": "s1", "action": "hotkey", "keys": ["Ctrl", "N"], "timeout_ms": 5000 },
         { "id": "s2", "action": "type_unique_token", "prefix": "WineVerity中文验证-", "bind": "doc_token", "timeout_ms": 5000 },
         { "id": "s3", "action": "save_document_to_task_dir", "filename": "wv_roundtrip.docx", "timeout_ms": 15000 },
         { "id": "s4", "action": "close_and_reopen_document", "filename": "wv_roundtrip.docx", "timeout_ms": 15000 },
-        { "id": "s5", "action": "assert_document_contains_token", "token_ref": "doc_token", "timeout_ms": 10000 }
+        { "id": "s5", "action": "assert_document_contains_token", "token_ref": "doc_token", "verify_ui_readback": true, "timeout_ms": 10000 }
       ]
     },
     {
@@ -44,6 +45,7 @@
       "platforms": ["WINE", "WINDOWS"],
       "requires": ["window_match", "keyboard", "visual_match"],
       "preconditions": ["NEW_DOC_OPENED"],
+      "requirement_ids": ["REQ-WPS-WRITER-002"],
       "steps": [
         { "id": "s1", "action": "type_text", "text": "自动化撤销重做测试", "timeout_ms": 5000 },
         { "id": "s2", "action": "hotkey", "keys": ["Ctrl", "Z"], "timeout_ms": 3000 },
@@ -63,6 +65,7 @@
       "platforms": ["WINE", "WINDOWS"],
       "requires": ["window_match", "keyboard", "task_filesystem"],
       "preconditions": ["NEW_DOC_OPENED"],
+      "requirement_ids": ["REQ-WPS-WRITER-003"],
       "steps": [
         { "id": "s1", "action": "export_secondary_format", "format": "pdf", "output_name": "wv_export.pdf", "timeout_ms": 20000 },
         { "id": "s2", "action": "assert_file_nonempty", "filename": "wv_export.pdf", "min_bytes": 128, "timeout_ms": 5000 }
@@ -97,17 +100,22 @@
       "platforms": ["WINE", "WINDOWS"],
       "requires": ["window_match", "keyboard", "process_monitor", "window_ping"],
       "preconditions": ["NEW_DOC_OPENED"],
+      "requirement_ids": ["REQ-WPS-WRITER-004"],
       "stress_profile": {
         "target_scope": "active_document_shortcuts",
         "rate_hz": 15,
         "duration_ms": 3000,
         "cooldown_observe_ms": 5000,
+        "min_load_ratio": 0.5,
         "stop_on_focus_loss": true
       },
       "steps": [
         { "id": "s1", "action": "stress_hotkey_burst", "combos": [["Ctrl", "B"], ["Ctrl", "I"], ["Ctrl", "U"], ["Ctrl", "Z"]], "timeout_ms": 10000 },
         { "id": "s2", "action": "assert_business_process_alive", "timeout_ms": 3000 },
-        { "id": "s3", "action": "assert_window_responsive", "timeout_ms": 5000 }
+        { "id": "s3", "action": "assert_window_responsive", "timeout_ms": 5000 },
+        { "id": "s4", "action": "type_text", "text": "压测后编辑校验", "timeout_ms": 5000 },
+        { "id": "s5", "action": "hotkey", "keys": ["Ctrl", "Z"], "timeout_ms": 3000 },
+        { "id": "s6", "action": "assert_window_responsive", "timeout_ms": 5000 }
       ]
     }
   ]

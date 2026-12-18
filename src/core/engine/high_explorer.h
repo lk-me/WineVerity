@@ -14,10 +14,15 @@ namespace wv {
 
 struct ExplorationSummary {
     bool ran = false;
+    bool deepUiCrawlRan = false;
     int maxDepth = 0;
     int depthReached = 0;
     int controlsDiscovered = 0;
+    int subitemsDiscovered = 0;
+    int tabsExpanded = 0;
+    int dropdownsExpanded = 0;
     int controlsApproved = 0;
+    int authoredUiCasesCount = 0;
     int stepsProposed = 0;
     int stepsExecuted = 0;
     int stepsSkippedOrRejected = 0;
@@ -25,6 +30,12 @@ struct ExplorationSummary {
     bool stoppedEarly = false;
     QString stoppedReason;
     QString exportedProfilePath;
+    QString discoveredTreePath;
+    QString authoredCasesPath;
+    QMap<QString, int> authoredCasesByModule;
+    QStringList sampleUiPaths;
+    QStringList verifiedBusinessEffectCases;
+    QStringList dispatchOnlyUnverifiedCases;
     QList<AiVisualFinding> visualFindings;
 
     QJsonObject toJson() const;

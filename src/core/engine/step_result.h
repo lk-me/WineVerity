@@ -34,6 +34,8 @@ struct StepResult {
     QString expected;
     QString observed;
     qint64 durationMs = 0;
+    qint64 startMonoMs = -1; // CLOCK_MONOTONIC ms at step start (aligns with Wine +timestamp, R7)
+    qint64 endMonoMs = -1;   // CLOCK_MONOTONIC ms at step end
     bool isAssertion = false;
     bool assertionExecuted = false;
     QStringList evidencePaths;

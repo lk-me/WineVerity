@@ -228,7 +228,8 @@ def main() -> int:
                 )
             assert cases["TC-UTL-004"]["status"] == "PASS", cases["TC-UTL-004"]
             assert cases["TC-AI-PLAN-REAL-1"]["status"] == "PASS", cases["TC-AI-PLAN-REAL-1"]
-            assert cases["TC-AI-EXP-001"]["status"] == "PASS", cases["TC-AI-EXP-001"]
+            dyn_clk = [c for c in res["cases"] if c["case_id"].startswith("TC-AI-CLK-")]
+            assert len(dyn_clk) == 1 and dyn_clk[0]["status"] == "PASS", dyn_clk
             assert (rep_dir / "assets" / "screenshots" / "explore_depth1_som.png").is_file()
             assert exp_low.is_file()
             exp_json = json.loads(exp_low.read_text(encoding="utf-8"))

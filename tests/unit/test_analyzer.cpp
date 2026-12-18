@@ -1,11 +1,15 @@
 #include "analyzer/desktop_parser.h"
 #include "analyzer/package_analyzer.h"
 #include "arch/arch_probe.h"
+#include "sandbox/prepared_package.h"
 
 #include <QtTest/QtTest>
 #include <QDir>
 #include <QFileInfo>
 #include <QProcess>
+#include <QTemporaryDir>
+
+#include <atomic>
 
 class TestAnalyzer : public QObject {
     Q_OBJECT
@@ -14,6 +18,7 @@ private slots:
     void testDesktopExecExpansionA02();
     void testDesktopExecRejectsUnknownFieldCode();
     void testAnalyzeExeHarborLayoutsA01A02A03();
+    void testStreamingProgressCancelAndPreparedCache();
     void testArchProbeHost();
 };
 
@@ -142,6 +147,119 @@ void TestAnalyzer::testAnalyzeExeHarborLayoutsA01A02A03() {
         QVERIFY(!m.entries.first().valid);
         QCOMPARE(m.entries.first().reasonCode, QStringLiteral("INVALID_ENTRY_SYMLINK_LOOP"));
     }
+}
+
+void TestAnalyzer::testStreamingProgressCancelAndPreparedCache() {
+    const QString buildDir = QStringLiteral(WV_BUILD_DIR);
+    const QString debPath = buildDir + QStringLiteral("/unit-debs/wv-fixture-gui_default_1.0.0_amd64.deb");
+    QVERIFY2(QFileInfo(debPath).isFile(), qPrintable(debPath));
+
+    // 1. Streaming analysis emits hashing -> control -> scanning -> parsing -> done (100%)
+    QStringList seenStages;
+    int lastPercent = -1;
+    int maxFilesScanned = 0;
+    wv::AppManifest manifest;
+    QString err;
+    std::atomic<bool> cancelFlag{false};
+    QVERIFY2(wv::PackageAnalyzer::analyze(
+                 debPath, &manifest, &err,
+                 [&](const wv::AnalyzeProgress &ap) {
+                     if (seenStages.isEmpty() || seenStages.last() != ap.stage) {
+                         seenStages.append(ap.stage);
+                     }
+                     if (ap.percent >= 0) lastPercent = ap.percent;
+                     if (ap.filesScanned > maxFilesScanned) maxFilesScanned = ap.filesScanned;
+                 },
+                 &cancelFlag),
+             qPrintable(err));
+    QVERIFY(seenStages.contains(QStringLiteral("hashing")));
+    QVERIFY(seenStages.contains(QStringLiteral("control")));
+    QVERIFY(seenStages.contains(QStringLiteral("scanning")));
+    QVERIFY(seenStages.contains(QStringLiteral("done")));
+    QCOMPARE(lastPercent, 100);
+    QVERIFY(maxFilesScanned > 0);
+    QCOMPARE(manifest.entries.size(), 1);
+
+    // 2. Cancellation during streaming analysis aborts cleanly and clears output manifest
+    std::atomic<bool> abortFlag{false};
+    wv::AppManifest abortedManifest = manifest;
+    QString abortErr;
+    QVERIFY(!wv::PackageAnalyzer::analyze(
+        debPath, &abortedManifest, &abortErr,
+        [&](const wv::AnalyzeProgress &ap) {
+            if (ap.stage == QLatin1String("control") || ap.stage == QLatin1String("scanning")) {
+                abortFlag.store(true);
+            }
+        },
+        &abortFlag));
+    QVERIFY(abortedManifest.entries.isEmpty());
+    QVERIFY2(abortErr.contains(QStringLiteral("cancel"), Qt::CaseInsensitive), qPrintable(abortErr));
+
+    // 3. PreparedPackage reuses precomputedManifest, reports unpack progress, and hits cache on second acquire
+    QTemporaryDir cacheTd;
+    QVERIFY(cacheTd.isValid());
+    QStringList prep1Stages;
+    wv::PreparedPackage pkg1;
+    QVERIFY2(wv::PreparedPackage::acquire(
+                 debPath, &pkg1, &err, cacheTd.path(),
+                 [&](const wv::AnalyzeProgress &ap) { prep1Stages.append(ap.stage); },
+                 nullptr, &manifest),
+             qPrintable(err));
+    QVERIFY(!pkg1.fromCache);
+    QVERIFY(QFileInfo(pkg1.readOnlyRootfsDir).isDir());
+    QVERIFY(prep1Stages.contains(QStringLiteral("parse_cached")));
+    QVERIFY(prep1Stages.contains(QStringLiteral("unpacking")));
+
+    QStringList prep2Stages;
+    wv::PreparedPackage pkg2;
+    QVERIFY2(wv::PreparedPackage::acquire(
+                 debPath, &pkg2, &err, cacheTd.path(),
+                 [&](const wv::AnalyzeProgress &ap) { prep2Stages.append(ap.stage); },
+                 nullptr, &manifest),
+             qPrintable(err));
+    QVERIFY(pkg2.fromCache);
+    QCOMPARE(pkg2.readOnlyRootfsDir, pkg1.readOnlyRootfsDir);
+    QVERIFY(prep2Stages.contains(QStringLiteral("unpack_cache")));
+
+    // 4. Detect Wine NTFS reparse-point placeholders stripped of user.WINEREPARSE xattr by dpkg-deb
+    QTemporaryDir reparseTd;
+    QVERIFY(reparseTd.isValid());
+    const QString stage = reparseTd.filePath(QStringLiteral("stage"));
+    QDir().mkpath(stage + QStringLiteral("/DEBIAN"));
+    QDir().mkpath(stage + QStringLiteral("/usr/share/applications"));
+    QDir().mkpath(stage + QStringLiteral("/opt/exeharbor-apps/reparse-demo/bin"));
+    QDir().mkpath(stage + QStringLiteral("/opt/exeharbor-apps/reparse-demo/template/c1/drive_c/Program Files/Office"));
+    {
+        QFile ctrl(stage + QStringLiteral("/DEBIAN/control"));
+        QVERIFY(ctrl.open(QIODevice::WriteOnly));
+        ctrl.write("Package: reparse-demo\nVersion: 1.0\nArchitecture: amd64\nMaintainer: qa@local\nDescription: test\n");
+    }
+    {
+        QFile sh(stage + QStringLiteral("/opt/exeharbor-apps/reparse-demo/bin/run"));
+        QVERIFY(sh.open(QIODevice::WriteOnly));
+        sh.write("#!/bin/sh\necho ok\n");
+        sh.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    }
+    {
+        QFile desk(stage + QStringLiteral("/usr/share/applications/reparse-demo.desktop"));
+        QVERIFY(desk.open(QIODevice::WriteOnly));
+        desk.write("[Desktop Entry]\nType=Application\nName=ReparseDemo\nExec=/opt/exeharbor-apps/reparse-demo/bin/run\n");
+    }
+    {
+        // Zero-byte Wine NTFS reparse placeholder without user.WINEREPARSE xattr
+        QFile rp(stage + QStringLiteral("/opt/exeharbor-apps/reparse-demo/template/c1/drive_c/Program Files/Office/AppvIsvSubsystems32.dll?"));
+        QVERIFY(rp.open(QIODevice::WriteOnly));
+    }
+    const QString rpDeb = reparseTd.filePath(QStringLiteral("reparse_demo.deb"));
+    QProcess dp;
+    dp.start(QStringLiteral("dpkg-deb"), {QStringLiteral("--build"), stage, rpDeb});
+    QVERIFY(dp.waitForFinished(15000) && dp.exitCode() == 0);
+
+    wv::AppManifest rpManifest;
+    QVERIFY2(wv::PackageAnalyzer::analyze(rpDeb, &rpManifest, &err), qPrintable(err));
+    const QString joinedWarn = rpManifest.warnings.join(QLatin1Char('\n'));
+    QVERIFY2(joinedWarn.contains(QStringLiteral("WINE_REPARSE_XATTR_MISSING")), qPrintable(joinedWarn));
+    QVERIFY2(joinedWarn.contains(QStringLiteral("AppvIsvSubsystems32.dll?")), qPrintable(joinedWarn));
 }
 
 void TestAnalyzer::testArchProbeHost() {

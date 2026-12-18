@@ -1,6 +1,8 @@
 #include "engine/document_actions.h"
 
 #include "engine/gui_lifecycle.h"
+#include "parity/image_diff.h"
+#include "util/qt_compat.h"
 
 #include <QCryptographicHash>
 #include <QDir>
@@ -162,7 +164,7 @@ bool extractZipXmlEntries(const QString &filePath,
         return false;
     }
     const QStringList allEntries = QString::fromUtf8(listProc.readAllStandardOutput())
-                                       .split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+                                       .split(QLatin1Char('\n'), wv::kSkipEmptyParts);
     QStringList matched;
     for (const QString &entry : allEntries) {
         const QString trimmed = entry.trimmed();
@@ -292,7 +294,22 @@ StepResult executeSaveDocument(const StepSpec &step,
         return sr;
     }
 
+    QString preCloseTitle = session.mainWindow.title;
+    for (const WindowInfo &w : display->listWindows()) {
+        if (w.windowId == session.mainWindow.windowId) {
+            preCloseTitle = w.title;
+            break;
+        }
+    }
+    const QImage preCloseFrame = display->captureWindow(session.mainWindow.windowId);
     const QSet<quint64> beforeWins = snapshotWindowIds(display);
+
+    ctx.documentClosedObserved = false;
+    ctx.documentReopenedObserved = false;
+    ctx.postCloseFrame = QImage();
+    ctx.postCloseTitle.clear();
+    ctx.postReopenTitle.clear();
+    ctx.reopenFrameDiffRatio = -1.0;
     const KeyComboResult combo = display->sendKeyCombo(
         saveHotkey, session.mainWindow.windowId, session.options().cancelFlag);
     if (!combo.ok) {
@@ -407,7 +424,28 @@ StepResult executeCloseAndReopen(const StepSpec &step,
         return sr;
     }
 
+    QString preCloseTitle = session.mainWindow.title;
+    for (const WindowInfo &w : display->listWindows()) {
+        if (w.windowId == session.mainWindow.windowId) {
+            preCloseTitle = w.title;
+            break;
+        }
+    }
+    const QImage preCloseFrame = display->captureWindow(session.mainWindow.windowId);
     const QSet<quint64> beforeWins = snapshotWindowIds(display);
+
+    ctx.documentClosedObserved = false;
+    ctx.documentReopenedObserved = false;
+    ctx.postCloseFrame = QImage();
+    ctx.postCloseTitle.clear();
+    ctx.postReopenTitle.clear();
+    ctx.reopenFrameDiffRatio = -1.0;
+
+    ctx.closeAndReopenExecuted = true;
+    ctx.documentClosedObserved = false;
+    ctx.closedBufferCleared = false;
+    ctx.documentReopenedObserved = false;
+    ctx.reopenedTargetMismatch = false;
 
     if (reopenMode == QLatin1String("relaunch")) {
         (void)display->closeWindow(session.mainWindow.windowId);
@@ -482,8 +520,11 @@ StepResult executeCloseAndReopen(const StepSpec &step,
             sr.observed = QStringLiteral("Relaunched document window did not become ready within %1 ms").arg(timeoutMs);
             return sr;
         }
+        ctx.documentClosedObserved = true;
+        ctx.documentReopenedObserved = true;
+        ctx.postReopenTitle = session.mainWindow.title;
     } else {
-        // Default hotkey close + open flow
+        // Default hotkey close + open flow with explicit post-close & post-reopen state checks (F4)
         const KeyComboResult closeRes = display->sendKeyCombo(
             closeHotkey, session.mainWindow.windowId, session.options().cancelFlag);
         if (!closeRes.ok) {
@@ -500,6 +541,139 @@ StepResult executeCloseAndReopen(const StepSpec &step,
             return sr;
         }
         QThread::msleep(250);
+
+        // Observe post-close state BEFORE dispatching openHotkey
+        QString afterCloseTitle = preCloseTitle;
+        for (const WindowInfo &w : display->listWindows()) {
+            if (w.windowId == session.mainWindow.windowId) {
+                afterCloseTitle = w.title;
+                break;
+            }
+        }
+        const QImage afterCloseFrame = display->captureWindow(session.mainWindow.windowId);
+        ctx.postCloseFrame = afterCloseFrame;
+        ctx.postCloseTitle = afterCloseTitle;
+        double closeDiffRatio = 0.0;
+        if (!preCloseFrame.isNull() && !afterCloseFrame.isNull()) {
+            const ImageDiffResult cdiff = ImageDiff::compare(preCloseFrame, afterCloseFrame);
+            if (cdiff.comparable) closeDiffRatio = cdiff.pixelDiffRatio;
+        }
+
+        // R4: Actively probe whether the old document token left the editor buffer after closeHotkey.
+        // CRITICAL: An unchanged clipboard sentinel (when Ctrl+C failed/was ignored) MUST NEVER be
+        // treated as proof of document close! Independent close evidence (title/visual change captured
+        // BEFORE probe keys, or clipboard actively replaced with non-token text) is mandatory.
+        QString activeDocToken;
+        if (!ctx.boundStrings.isEmpty()) {
+            activeDocToken = ctx.boundStrings.value(QStringLiteral("doc_token"));
+            if (activeDocToken.isEmpty()) {
+                activeDocToken = ctx.boundStrings.cbegin().value();
+            }
+        }
+        bool staleTokenRemainedInEditor = false;
+        bool clipboardReplacedWithoutToken = false;
+        bool clipboardRemainedSentinel = false;
+        bool closeProbePerformed = false;
+        QString closeProbeStatus = QStringLiteral("not_run");
+        if (display->supportsClipboard() && !activeDocToken.isEmpty()) {
+            const QString closeSentinel = QStringLiteral("__WV_CLOSE_PROBE_%1__").arg(session.result().runId.right(8));
+            if (display->setClipboardText(closeSentinel)) {
+                closeProbePerformed = true;
+                const KeyComboResult selAll = display->sendKeyCombo(
+                    {QStringLiteral("Ctrl"), QStringLiteral("A")}, session.mainWindow.windowId, session.options().cancelFlag);
+                QThread::msleep(60);
+                const KeyComboResult copyRes = selAll.ok
+                    ? display->sendKeyCombo({QStringLiteral("Ctrl"), QStringLiteral("C")},
+                                            session.mainWindow.windowId, session.options().cancelFlag)
+                    : KeyComboResult{};
+                QThread::msleep(120);
+                const QString postCloseClip = copyRes.ok ? display->getClipboardText() : QString();
+                if (!copyRes.ok || postCloseClip.isEmpty() || postCloseClip == closeSentinel) {
+                    // Copy did not update clipboard (empty editor OR ignored/failed Ctrl+C) -> inconclusive on its own!
+                    clipboardRemainedSentinel = true;
+                    closeProbeStatus = !copyRes.ok ? QStringLiteral("copy_failed") : QStringLiteral("sentinel_unchanged");
+                } else if (postCloseClip.contains(activeDocToken)) {
+                    staleTokenRemainedInEditor = true;
+                    ctx.closedBufferCleared = false;
+                    closeProbeStatus = QStringLiteral("stale_token_detected");
+                } else {
+                    clipboardReplacedWithoutToken = true;
+                    ctx.closedBufferCleared = true;
+                    closeProbeStatus = QStringLiteral("replaced_without_token");
+                }
+            }
+        }
+
+        const bool titleChangedAfterClose = (!preCloseTitle.isEmpty() && !afterCloseTitle.isEmpty()
+                                             && afterCloseTitle != preCloseTitle);
+        const bool visualChangedAfterClose = (!preCloseFrame.isNull() && !afterCloseFrame.isNull()
+                                              && closeDiffRatio > 0.001);
+        const bool independentCloseVerified = titleChangedAfterClose || visualChangedAfterClose;
+        const bool titleStillShowsSavedDoc = !afterCloseTitle.isEmpty() && afterCloseTitle == preCloseTitle
+            && (afterCloseTitle.contains(QFileInfo(targetPath).fileName(), Qt::CaseInsensitive)
+                || afterCloseTitle.contains(QStringLiteral("[saved"), Qt::CaseInsensitive));
+
+        ctx.closedBufferCleared = !staleTokenRemainedInEditor
+            && (clipboardReplacedWithoutToken || independentCloseVerified);
+        ctx.documentClosedObserved = !staleTokenRemainedInEditor
+            && (clipboardReplacedWithoutToken || independentCloseVerified);
+
+        if (staleTokenRemainedInEditor || !ctx.documentClosedObserved) {
+            const QString closeFailEv = recorder.saveScreenshot(
+                QStringLiteral("%1_%2_close_not_verified").arg(ctx.caseId, step.id), afterCloseFrame);
+            if (!closeFailEv.isEmpty()) {
+                sr.evidencePaths.append(closeFailEv);
+                ctx.caseEvidence.append(closeFailEv);
+            }
+            sr.extra = QJsonObject{
+                {"target_path", targetPath},
+                {"reopen_mode", reopenMode},
+                {"closed_state_verified", false},
+                {"closed_buffer_cleared", ctx.closedBufferCleared},
+                {"stale_token_remained", staleTokenRemainedInEditor},
+                {"close_probe_status", closeProbeStatus},
+                {"title_changed_after_close", titleChangedAfterClose},
+                {"visual_changed_after_close", visualChangedAfterClose},
+                {"close_diff_ratio", closeDiffRatio},
+                {"pre_close_title", preCloseTitle},
+                {"post_close_title", afterCloseTitle},
+            };
+            const bool explicitUnclosed = staleTokenRemainedInEditor || titleStillShowsSavedDoc;
+            if (!explicitUnclosed) {
+                sr.outcome = StepOutcome::Blocked;
+                sr.reasonCode = QStringLiteral("CLOSE_STATE_UNOBSERVABLE");
+                sr.observed = QStringLiteral("Cannot verify whether '%1' closed (probe=%2, title_changed=%3, diff=%4)")
+                                  .arg(filename, closeProbeStatus,
+                                       titleChangedAfterClose ? QStringLiteral("true") : QStringLiteral("false"))
+                                  .arg(closeDiffRatio, 0, 'f', 4);
+                return sr;
+            }
+            sr.assertionExecuted = true;
+            sr.outcome = StepOutcome::Fail;
+            sr.reasonCode = QStringLiteral("DOCUMENT_CLOSE_NOT_VERIFIED");
+            sr.observed = staleTokenRemainedInEditor
+                ? QStringLiteral("Old document token remained in editor after close hotkey; '%1' did not close (title='%2', diff=%3)")
+                      .arg(filename, afterCloseTitle).arg(closeDiffRatio, 0, 'f', 4)
+                : QStringLiteral("Document '%1' showed no close transition (title remained '%2', diff=%3, probe=%4)")
+                      .arg(filename, afterCloseTitle).arg(closeDiffRatio, 0, 'f', 4).arg(closeProbeStatus);
+            return sr;
+        }
+
+        // R4: Re-capture comparable post-probe baseline frame & title AFTER close probe keys (Ctrl+A/Ctrl+C)
+        // so selection highlight artifacts from Ctrl+A can NEVER be mistaken for a reopen visual change!
+        if (closeProbePerformed) {
+            const QImage postProbeFrame = display->captureWindow(session.mainWindow.windowId);
+            if (!postProbeFrame.isNull()) {
+                ctx.postCloseFrame = postProbeFrame;
+            }
+            for (const WindowInfo &w : display->listWindows()) {
+                if (w.windowId == session.mainWindow.windowId) {
+                    ctx.postCloseTitle = w.title;
+                    break;
+                }
+            }
+        }
+        Q_UNUSED(clipboardRemainedSentinel);
 
         const KeyComboResult openRes = display->sendKeyCombo(
             openHotkey, session.mainWindow.windowId, session.options().cancelFlag);
@@ -532,7 +706,7 @@ StepResult executeCloseAndReopen(const StepSpec &step,
     const QImage frame = display->captureWindow(session.mainWindow.windowId);
     const FrameBlankAnalysis blank = IDisplayDriver::analyzeBlankness(frame);
     const QString ev = recorder.saveScreenshot(
-        QStringLiteral("%1_%2_reopened.png").arg(ctx.caseId, step.id), frame);
+        QStringLiteral("%1_%2_reopened").arg(ctx.caseId, step.id), frame);
     if (!ev.isEmpty()) {
         sr.evidencePaths.append(ev);
         ctx.caseEvidence.append(ev);
@@ -545,15 +719,72 @@ StepResult executeCloseAndReopen(const StepSpec &step,
         return sr;
     }
 
+    if (reopenMode != QLatin1String("relaunch")) {
+        QString afterReopenTitle = ctx.postCloseTitle;
+        for (const WindowInfo &w : display->listWindows()) {
+            if (w.windowId == session.mainWindow.windowId) {
+                afterReopenTitle = w.title;
+                break;
+            }
+        }
+        ctx.postReopenTitle = afterReopenTitle;
+        if (!ctx.postCloseFrame.isNull() && !frame.isNull()) {
+            const ImageDiffResult rdiff = ImageDiff::compare(ctx.postCloseFrame, frame);
+            if (rdiff.comparable) ctx.reopenFrameDiffRatio = rdiff.pixelDiffRatio;
+        }
+        ctx.documentReopenedObserved = (afterReopenTitle != ctx.postCloseTitle
+                                        || ctx.reopenFrameDiffRatio > 0.001);
+
+        // R4: Detect reopening a wrong document filename if window title explicitly displays another document name
+        static const QRegularExpression kDocTitleRe(
+            QStringLiteral("([A-Za-z0-9_\\-\\x{4e00}-\\x{9fff}]+\\.(?:docx|doc|wps|rtf|txt|odt|pdf))"),
+            QRegularExpression::CaseInsensitiveOption);
+        const QRegularExpressionMatch tm = kDocTitleRe.match(afterReopenTitle);
+        if (tm.hasMatch()) {
+            const QString titleFile = tm.captured(1);
+            const QString expectedBase = QFileInfo(targetPath).fileName();
+            if (titleFile.compare(expectedBase, Qt::CaseInsensitive) != 0) {
+                ctx.reopenedTargetMismatch = true;
+                sr.assertionExecuted = true;
+                sr.outcome = StepOutcome::Fail;
+                sr.reasonCode = QStringLiteral("WRONG_DOCUMENT_REOPENED");
+                sr.observed = QStringLiteral("Reopened window title '%1' indicates '%2' instead of expected '%3'")
+                                  .arg(afterReopenTitle, titleFile, expectedBase);
+                sr.extra = QJsonObject{
+                    {"target_path", targetPath},
+                    {"expected_filename", expectedBase},
+                    {"observed_title_filename", titleFile},
+                    {"closed_state_verified", ctx.documentClosedObserved},
+                    {"reopen_state_changed", ctx.documentReopenedObserved},
+                };
+                return sr;
+            }
+        }
+    }
+
     ctx.activeDocumentPath = targetPath;
     ctx.lastDocumentFilename = filename;
-    session.satisfiedPreconditions.insert(QStringLiteral("NEW_DOC_OPENED"));
+    if (ctx.documentReopenedObserved) {
+        session.satisfiedPreconditions.insert(QStringLiteral("NEW_DOC_OPENED"));
+    }
 
+    sr.extra = QJsonObject{
+        {"target_path", targetPath},
+        {"reopen_mode", reopenMode},
+        {"closed_state_verified", ctx.documentClosedObserved},
+        {"reopen_state_changed", ctx.documentReopenedObserved},
+        {"reopen_diff_ratio", ctx.reopenFrameDiffRatio},
+        {"post_close_title", ctx.postCloseTitle},
+        {"post_reopen_title", ctx.postReopenTitle},
+    };
     sr.outcome = StepOutcome::Pass;
-    sr.observed = QStringLiteral("Closed and reopened '%1' (mode=%2, frame=%3x%4)")
+    sr.observed = QStringLiteral("Closed and reopened '%1' (mode=%2, frame=%3x%4, closed_changed=%5, reopen_changed=%6, diff=%7)")
                       .arg(filename, reopenMode)
                       .arg(frame.width())
-                      .arg(frame.height());
+                      .arg(frame.height())
+                      .arg(ctx.documentClosedObserved ? QStringLiteral("true") : QStringLiteral("false"))
+                      .arg(ctx.documentReopenedObserved ? QStringLiteral("true") : QStringLiteral("false"))
+                      .arg(ctx.reopenFrameDiffRatio, 0, 'f', 4);
     return sr;
 }
 
@@ -564,7 +795,10 @@ StepResult executeAssertDocumentContainsToken(const StepSpec &step,
     StepResult sr;
     const QString tokenRef = step.params.value(QLatin1String("token_ref")).toString().trimmed();
     const QString explicitFilename = step.params.value(QLatin1String("filename")).toString().trimmed();
-    const bool verifyUiReadback = step.params.value(QLatin1String("verify_ui_readback")).toBool(false);
+    // F4: Default verify_ui_readback to TRUE so a broken reopen (Ctrl+O no-op) can NEVER falsely pass on disk file alone!
+    const bool verifyUiReadback = step.params.contains(QLatin1String("verify_ui_readback"))
+        ? step.params.value(QLatin1String("verify_ui_readback")).toBool(true)
+        : true;
 
     if (!ctx.boundStrings.contains(tokenRef) || ctx.boundStrings.value(tokenRef).isEmpty()) {
         sr.outcome = StepOutcome::Blocked;
@@ -630,36 +864,89 @@ StepResult executeAssertDocumentContainsToken(const StepSpec &step,
 
     QString uiReadbackNote = QStringLiteral("not_requested");
     if (verifyUiReadback) {
-        IDisplayDriver *display = session.display();
-        if (!display || !session.mainWindowReady || session.mainWindow.windowId == 0) {
-            sr.outcome = StepOutcome::Blocked;
-            sr.reasonCode = QStringLiteral("UI_READBACK_UNAVAILABLE");
-            sr.observed = QStringLiteral("UI readback requested but main window is unavailable");
+        if (ctx.closeAndReopenExecuted && !ctx.documentClosedObserved) {
+            sr.outcome = StepOutcome::Fail;
+            sr.reasonCode = QStringLiteral("DOCUMENT_CLOSE_NOT_VERIFIED");
+            sr.observed = QStringLiteral("Refusing UI readback pass because document close was never verified");
             return sr;
         }
-        (void)display->setClipboardText(QString());
+        if (ctx.closeAndReopenExecuted && ctx.reopenedTargetMismatch) {
+            sr.outcome = StepOutcome::Fail;
+            sr.reasonCode = QStringLiteral("WRONG_DOCUMENT_REOPENED");
+            sr.observed = QStringLiteral("Reopened window title did not match target document '%1'")
+                              .arg(QFileInfo(targetPath).fileName());
+            return sr;
+        }
+        if (ctx.closeAndReopenExecuted && !ctx.documentReopenedObserved) {
+            sr.outcome = StepOutcome::Fail;
+            sr.reasonCode = QStringLiteral("DOCUMENT_NOT_REOPENED_IN_UI");
+            sr.observed = QStringLiteral("Refusing UI readback pass because post-close -> post-reopen showed no reopen transition (title='%1', diff=%2)")
+                              .arg(ctx.postReopenTitle)
+                              .arg(ctx.reopenFrameDiffRatio, 0, 'f', 4);
+            return sr;
+        }
+        IDisplayDriver *display = session.display();
+        (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
+        if (!display || !session.mainWindowReady || session.mainWindow.windowId == 0
+            || !display->supportsClipboard()) {
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = QStringLiteral("UI_READBACK_UNAVAILABLE");
+            sr.observed = QStringLiteral("Disk file verified, but in-app UI clipboard readback is unavailable on this display driver");
+            return sr;
+        }
+
+        const QString sentinel = QStringLiteral("__WV_CLIP_SENTINEL_%1__").arg(session.result().runId.right(8));
+        if (!display->setClipboardText(sentinel)) {
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = QStringLiteral("UI_READBACK_UNAVAILABLE");
+            sr.observed = QStringLiteral("Disk file verified, but failed to initialize clipboard sentinel for UI readback");
+            return sr;
+        }
         const KeyComboResult selAll = display->sendKeyCombo(
             {QStringLiteral("Ctrl"), QStringLiteral("A")}, session.mainWindow.windowId, session.options().cancelFlag);
-        QThread::msleep(60);
+        QThread::msleep(80);
         const KeyComboResult copyRes = selAll.ok
             ? display->sendKeyCombo({QStringLiteral("Ctrl"), QStringLiteral("C")},
                                     session.mainWindow.windowId, session.options().cancelFlag)
             : KeyComboResult{};
-        QThread::msleep(100);
+        QThread::msleep(180);
         const QString clip = copyRes.ok ? display->getClipboardText() : QString();
-        if (clip.isEmpty()) {
+
+        if (clip.contains(expectedToken)) {
+            uiReadbackNote = QStringLiteral("verified");
+            session.satisfiedPreconditions.insert(QStringLiteral("NEW_DOC_OPENED"));
+        } else {
+            const QString ev = recorder.saveScreenshot(
+                QStringLiteral("%1_%2_ui_readback_failed").arg(ctx.caseId, step.id),
+                display->captureWindow(session.mainWindow.windowId));
+            if (!ev.isEmpty()) {
+                sr.evidencePaths.append(ev);
+                ctx.caseEvidence.append(ev);
+            }
+
+            if (!clip.isEmpty() && clip != sentinel) {
+                // App actively copied text to clipboard that does NOT contain expectedToken -> confirmed FAIL
+                sr.outcome = StepOutcome::Fail;
+                sr.reasonCode = QStringLiteral("UI_READBACK_TOKEN_MISMATCH");
+                sr.observed = QStringLiteral("Disk file contained token, but reopened UI buffer held mismatched text (len=%1)")
+                                  .arg(clip.size());
+                return sr;
+            }
+            if (!ctx.documentReopenedObserved) {
+                // Positive proof of broken reopen: post-close -> post-reopen frame/title never changed AND UI copy yielded nothing
+                sr.outcome = StepOutcome::Fail;
+                sr.reasonCode = QStringLiteral("DOCUMENT_NOT_REOPENED_IN_UI");
+                sr.observed = QStringLiteral("Disk file contained token, but reopened window did not load document into UI (reopen_changed=false, diff=%1, title='%2')")
+                                  .arg(ctx.reopenFrameDiffRatio, 0, 'f', 4)
+                                  .arg(ctx.postReopenTitle);
+                return sr;
+            }
+            // Frame/title changed visually, yet Ctrl+A/Ctrl+C did not populate clipboard (e.g., custom canvas)
             sr.outcome = StepOutcome::Blocked;
             sr.reasonCode = QStringLiteral("UI_READBACK_UNAVAILABLE");
-            sr.observed = QStringLiteral("File readback passed, but reopened UI clipboard readback returned empty text");
+            sr.observed = QStringLiteral("Disk file verified and UI changed visually, but clipboard readback could not read in-app text");
             return sr;
         }
-        if (!clip.contains(expectedToken)) {
-            sr.outcome = StepOutcome::Fail;
-            sr.reasonCode = QStringLiteral("UI_READBACK_TOKEN_MISMATCH");
-            sr.observed = QStringLiteral("File contained token, but reopened UI buffer did not contain '%1'").arg(expectedToken);
-            return sr;
-        }
-        uiReadbackNote = QStringLiteral("verified");
     }
 
     sr.outcome = StepOutcome::Pass;
@@ -701,7 +988,22 @@ StepResult executeExportSecondaryFormat(const StepSpec &step,
         return sr;
     }
 
+    QString preCloseTitle = session.mainWindow.title;
+    for (const WindowInfo &w : display->listWindows()) {
+        if (w.windowId == session.mainWindow.windowId) {
+            preCloseTitle = w.title;
+            break;
+        }
+    }
+    const QImage preCloseFrame = display->captureWindow(session.mainWindow.windowId);
     const QSet<quint64> beforeWins = snapshotWindowIds(display);
+
+    ctx.documentClosedObserved = false;
+    ctx.documentReopenedObserved = false;
+    ctx.postCloseFrame = QImage();
+    ctx.postCloseTitle.clear();
+    ctx.postReopenTitle.clear();
+    ctx.reopenFrameDiffRatio = -1.0;
     const KeyComboResult combo = display->sendKeyCombo(
         exportHotkey, session.mainWindow.windowId, session.options().cancelFlag);
     if (!combo.ok) {

@@ -116,6 +116,18 @@ def validate_step_against_registry(path: Path, cid: str, sid: str, step: dict,
                     if not isinstance(s, str) or not s.strip():
                         errors.append(f"{path}/{cid}/{sid}/steps.{pname}[{idx}]: entry must be non-empty string")
                         ok = False
+        elif ptype == "object_array":
+            if not isinstance(val, list):
+                errors.append(f"{path}/{cid}/{sid}/steps.{pname}: must be array of objects")
+                ok = False
+            elif ps.get("non_empty") and not val:
+                errors.append(f"{path}/{cid}/{sid}/steps.{pname}: must not be empty")
+                ok = False
+            else:
+                for idx, obj in enumerate(val):
+                    if not isinstance(obj, dict) or not obj:
+                        errors.append(f"{path}/{cid}/{sid}/steps.{pname}[{idx}]: entry must be non-empty object")
+                        ok = False
         elif ptype == "key_array":
             if not isinstance(val, list):
                 errors.append(f"{path}/{cid}/{sid}/steps.{pname}: must be array of key names")
@@ -168,8 +180,20 @@ def validate_all(profiles_dir: Path) -> int:
     valid_keys = set(registry.get("valid_keys", []))
     actions = registry["actions"]
 
-    root_paths = sorted(p for p in profiles_dir.glob("*.json") if p.name != "action_registry.json")
-    app_paths = sorted((profiles_dir / "apps").rglob("*.json")) if (profiles_dir / "apps").is_dir() else []
+    non_profile_meta = {
+        "action_registry.json",
+        "requirements.json",
+        "regression_manifest.json",
+        "stress_recipe.json",
+        "stress_result.json",
+        "wine_tests.json",
+    }
+    root_paths = sorted(p for p in profiles_dir.glob("*.json") if p.name not in non_profile_meta)
+    app_paths = (
+        sorted(p for p in (profiles_dir / "apps").rglob("*.json") if p.name not in non_profile_meta)
+        if (profiles_dir / "apps").is_dir()
+        else []
+    )
     paths = root_paths + app_paths
     if not paths:
         print("ERROR: no profile json files found", file=sys.stderr)

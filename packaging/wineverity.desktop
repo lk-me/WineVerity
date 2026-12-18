@@ -1,0 +1,18 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=WineVerity
+Name[zh_CN]=WineVerity 自动化验证工作台
+GenericName=Wine Application Verification Workbench
+GenericName[zh_CN]=Wine 应用自动化验证工作台
+Comment=Automated verification, fixed stress replay, and cross-environment parity diff for Wine applications
+Comment[zh_CN]=面向 Wine 下 Windows 应用的自动化验证、离线固定压测与跨环境对比工作台
+Exec=/usr/bin/wineverity %F
+Icon=wineverity
+Terminal=false
+Categories=Development;Qt;
+Keywords=Wine;Verification;QA;Testing;Automation;Regression;
+Keywords[zh_CN]=Wine;自动化测试;验证;回归;压测;
+MimeType=application/vnd.debian.binary-package;
+StartupNotify=true
+StartupWMClass=wineverity

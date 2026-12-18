@@ -103,8 +103,23 @@ cmake --build build -j"$(nproc)"
   --export-dynamic-profile ./discovered_low_profile.json \
   --login manual_takeover --json
 
-# 5. 对比两次运行记录并生成独立 comparison_report.md 与三联差异热力图
-./build/src/cli/wineverity-cli compare <report_dir_a> <report_dir_b> --out ./cmp_out
+# 5. 对比两次运行记录并生成独立 comparison_report.md 与三联差异热力图（支持 --cases 定向回归门禁）
+./build/src/cli/wineverity-cli compare <report_dir_a> <report_dir_b> --cases TC-UTL-004 --out ./cmp_out --json
+
+# 6. 从产品说明提取需求规格与 P0-P3 草稿用例、同步文档/版本变更，并校验计划覆盖
+./build/src/cli/wineverity-cli spec-extract docs/products/utility_fixture_spec.md --app utility_fixture --entry main --out requirements.json --json
+./build/src/cli/wineverity-cli spec-sync requirements.json --doc docs/products/utility_fixture_spec_v2.md --out requirements.v2.json --json
+./build/src/cli/wineverity-cli spec-check /path/to/app.deb --requirements requirements.json --json
+
+# 7. 按应用版本化归档回归包、显式审批基线（拒绝 FAIL/诊断/损坏压测）与离线固定压力回放（无需 AI）
+./build/src/cli/wineverity-cli archive-regression <report_dir> --repo ./regression_repo --json
+./build/src/cli/wineverity-cli approve-baseline <archived_run_dir> --repo ./regression_repo --note "verified" --json
+./build/src/cli/wineverity-cli replay-stress <archived_run_dir>/replay_bundle/stress_recipe.json /path/to/app.deb --json
+
+# 8. 限量诊断 Wine API 追踪 (+relay + RelayInclude + CLOCK_MONOTONIC_RAW) 与变更驱动快速回归选测
+./build/src/cli/wineverity-cli run /path/to/app.deb --trace-wine-api --trace-modules user32,kernel32 --json
+./build/src/cli/wineverity-cli replay-stress <approved_recipe.json> /path/to/app.deb --trace-wine-api --trace-modules user32 --json
+./build/src/cli/wineverity-cli select-regression --repo ./regression_repo --changed-files dlls/user32/menu.c,dlls/kernel32/file.c --json
 ```
 
 ---
@@ -115,13 +130,20 @@ cmake --build build -j"$(nproc)"
 # 1. 校验全部内置固定框架与应用级继承模板契约（v0.2 Schema）
 python3 scripts/validate_profiles.py
 
-# 2. 运行全部 10 套前后端 QtTest 单元测试（解析 / 计划与报告 / 遥测 / 对比 / M1c G1–T9 / M1b 领域动作 / M2 探针与 AI 接管 / Qt5 GUI 与国际化）
+# 2. 运行全部 18 套前后端 QtTest 单元测试（含第四轮 F1–F5 & T3/T4/T7、第五/六轮 R1–R9 反例套、产品规格、回归包、Wine API 索引与 Qt5 GUI）
 QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure
 
-# 3. 运行 PE32/PE32+ Win32 探针与样本真机冒烟验证
+# 3. 交叉编译并在真实 Wine 上执行原生 Wine 格式 C 单元测试（支持追加具体文件名以仅运行选中的测试）
+./tests/wine_native/build_and_run_wine_tests.sh
+
+# 4. 运行真实 Wine 10.0 第四/五/六轮闭环试点验收（双控件工具样本 + 办公样本；非真实 WPS / 非原生 Windows）
+python3 tests/acceptance/run_round4_phase1_acceptance.py
+python3 tests/acceptance/run_round4_pilot_demo.py
+
+# 5. 运行 PE32/PE32+ Win32 探针与样本真机冒烟验证
 python3 tests/verify_probe_and_fixture.py
 
-# 4. 运行真实 Wine 10.0 端到端验收回归（M1a/M1c + M1b 领域闭环 + M2 高强度 AI 与控件探针）
+# 6. 运行真实 Wine 10.0 端到端验收回归（M1a/M1c + M1b 领域闭环 + M2 高强度 AI 与控件探针）
 python3 tests/acceptance/run_m1a_acceptance.py
 python3 tests/acceptance/run_m1b_domain_acceptance.py
 python3 tests/acceptance/run_m2_acceptance.py

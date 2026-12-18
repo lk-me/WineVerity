@@ -83,9 +83,11 @@ ArchiveValidationResult ArchiveValidator::validateReportDir(const QString &repor
     const QFileInfo markerInfo(markerPath);
     const bool markerExists = markerInfo.exists() || markerInfo.isSymLink();
 
-    QStringList requiredFiles = coreRequiredFiles();
-    QSet<QString> requiredSet;
-    for (const QString &f : requiredFiles) requiredSet.insert(f);
+    QStringList coreFiles = coreRequiredFiles();
+    QSet<QString> coreSet;
+    for (const QString &f : coreFiles) coreSet.insert(f);
+    QStringList extraMarkerFiles;
+    QSet<QString> extraMarkerSet;
 
     if (markerExists) {
         // Never downgrade a present-but-corrupt .published marker to legacy mode!
@@ -127,9 +129,9 @@ ArchiveValidationResult ArchiveValidator::validateReportDir(const QString &repor
                 return res;
             }
             listedSet.insert(rel);
-            if (!requiredSet.contains(rel)) {
-                requiredSet.insert(rel);
-                requiredFiles.append(rel);
+            if (!coreSet.contains(rel) && !extraMarkerSet.contains(rel)) {
+                extraMarkerSet.insert(rel);
+                extraMarkerFiles.append(rel);
             }
         }
         for (const QString &core : coreRequiredFiles()) {
@@ -148,9 +150,9 @@ ArchiveValidationResult ArchiveValidator::validateReportDir(const QString &repor
         res.isLegacyUnmarked = true;
     }
 
-    // Verify every required file exists as a regular non-empty file inside reportDir
+    // Verify core report files exist as regular non-empty files inside reportDir first
     const QString canonicalBase = QFileInfo(reportDir).canonicalFilePath();
-    for (const QString &rel : requiredFiles) {
+    for (const QString &rel : coreFiles) {
         const QString fullPath = baseDir.filePath(rel);
         const QFileInfo fi(fullPath);
         if (!fi.exists() || !fi.isFile() || fi.size() <= 0) {
@@ -279,6 +281,79 @@ ArchiveValidationResult ArchiveValidator::validateReportDir(const QString &repor
         return res;
     }
 
+    // Core report and cross-file metadata are valid & readable (T7)
+    res.reportReadable = true;
+
+    // 4. T7: Verify EVERY declared evidence artifact in .published / result.json / baseline_metrics.json exists & is non-empty!
+    QStringList declaredEvidence;
+    QSet<QString> declaredSet;
+    auto addDeclared = [&](const QString &raw) {
+        const QString p = raw.trimmed();
+        if (p.isEmpty() || declaredSet.contains(p)) return;
+        declaredSet.insert(p);
+        declaredEvidence.append(p);
+    };
+
+    for (const QString &rel : extraMarkerFiles) {
+        addDeclared(rel);
+    }
+
+    const QJsonObject evIndex = res.resultJson.value(QLatin1String("evidence_index")).toObject();
+    for (auto it = evIndex.constBegin(); it != evIndex.constEnd(); ++it) {
+        if (it.value().isString()) addDeclared(it.value().toString());
+    }
+    for (const QJsonValue &cv : res.resultJson.value(QLatin1String("cases")).toArray()) {
+        for (const QJsonValue &ev : cv.toObject().value(QLatin1String("evidence_paths")).toArray()) {
+            if (ev.isString()) addDeclared(ev.toString());
+        }
+    }
+    for (const QJsonValue &dv : res.resultJson.value(QLatin1String("defects")).toArray()) {
+        for (const QJsonValue &ev : dv.toObject().value(QLatin1String("evidence_paths")).toArray()) {
+            if (ev.isString()) addDeclared(ev.toString());
+        }
+    }
+    const QString dynExportPath = res.resultJson.value(QLatin1String("ai_exploration")).toObject()
+                                      .value(QLatin1String("exported_profile_path")).toString();
+    if (!dynExportPath.isEmpty()) addDeclared(dynExportPath);
+
+    const QString baselineCsv = baselineObj.value(QLatin1String("telemetry_csv")).toString();
+    if (!baselineCsv.isEmpty()) addDeclared(baselineCsv);
+
+    for (const QString &rel : declaredEvidence) {
+        if (!isSafeRelativeArtifactPath(rel)) {
+            res.missingEvidenceFiles.append(rel);
+            res.missingFiles.append(rel);
+            continue;
+        }
+        const QString fullPath = baseDir.filePath(rel);
+        const QFileInfo fi(fullPath);
+        if (!fi.exists() || !fi.isFile() || fi.size() <= 0) {
+            res.missingEvidenceFiles.append(rel);
+            res.missingFiles.append(rel);
+            continue;
+        }
+        if (!canonicalBase.isEmpty()) {
+            const QString canonicalFile = fi.canonicalFilePath();
+            if (!canonicalFile.startsWith(canonicalBase + QLatin1Char('/'))) {
+                res.missingEvidenceFiles.append(rel);
+                res.missingFiles.append(rel);
+            }
+        }
+    }
+
+    if (!res.missingEvidenceFiles.isEmpty()) {
+        res.evidenceComplete = false;
+        res.comparable = false;
+        res.ok = false;
+        res.reasonCode = QStringLiteral("ARCHIVE_EVIDENCE_MISSING");
+        res.message = QStringLiteral("Report is readable, but declared evidence files are missing or empty (%1): %2")
+                          .arg(res.missingEvidenceFiles.size())
+                          .arg(res.missingEvidenceFiles.join(QStringLiteral(", ")));
+        return res;
+    }
+
+    res.evidenceComplete = true;
+    res.comparable = true;
     res.ok = true;
     res.reasonCode = QStringLiteral("OK");
     res.message = res.isLegacyUnmarked

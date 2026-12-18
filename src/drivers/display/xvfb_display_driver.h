@@ -37,6 +37,7 @@ public:
     bool sendKeyDown(quint32 keysym) override;
     bool sendKeyUp(quint32 keysym) override;
     bool sendAsciiChar(QChar ch) override;
+    bool supportsClipboard() const override;
     bool setClipboardText(const QString &text) override;
     QString getClipboardText() override;
     bool sendClick(int x, int y, int button = 1) override;

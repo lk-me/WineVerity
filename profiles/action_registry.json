@@ -199,9 +199,17 @@
       "required_capabilities": ["pointer"],
       "params": {
         "target_ref": { "type": "string", "required": false, "non_empty": true },
+        "target_name": { "type": "string", "required": false },
+        "target_role": { "type": "string", "required": false },
+        "target_class": { "type": "string", "required": false },
+        "target_path": { "type": "string", "required": false },
         "x": { "type": "int", "required": false, "min": 0, "max": 16384 },
         "y": { "type": "int", "required": false, "min": 0, "max": 16384 },
         "button": { "type": "int", "required": false, "min": 1, "max": 5 },
+        "expect_title_change": { "type": "bool", "required": false },
+        "expected_title_regex": { "type": "string", "required": false, "non_empty": true },
+        "require_observable_effect": { "type": "bool", "required": false },
+        "min_visual_diff_ratio": { "type": "double", "required": false, "min": 0, "max": 1 },
         "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 60000 }
       }
     },
@@ -371,6 +379,11 @@
       "implemented": true,
       "required_capabilities": ["pointer"],
       "params": {
+        "target_name": { "type": "string", "required": false },
+        "target_role": { "type": "string", "required": false },
+        "target_class": { "type": "string", "required": false },
+        "target_path": { "type": "string", "required": false },
+        "target_descriptors": { "type": "object_array", "required": false, "non_empty": true },
         "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 120000 }
       }
     },

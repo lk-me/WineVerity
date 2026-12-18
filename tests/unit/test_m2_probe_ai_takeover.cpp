@@ -17,9 +17,12 @@
 #include <QJsonObject>
 #include <QPainter>
 #include <QProcess>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -319,6 +322,7 @@ private slots:
     void testHighExplorationStopsOnBudgetExhaustedAndSensitiveUi();
     void testIp3PopupClassifierAndIp6FailureDiagnostics();
     void testVncManualLoginTakeoverCompletedAndSkipped();
+    void testDeepSeekApiKeyRealHttpAndTextOnlyExploration();
 };
 
 void TestM2ProbeAiTakeover::testPrivacyGuardRedactionAndSensitiveDetection() {
@@ -470,8 +474,15 @@ void TestM2ProbeAiTakeover::testHighModeFullPipelineIp1Ip2Ip4StressAndLowExport(
     QCOMPARE(wv::toString(byId.value(QStringLiteral("TC-AI-PLAN-001")).status), QStringLiteral("PASS"));
     QVERIFY(!byId.contains(QStringLiteral("TC-AI-BOGUS")));
     QCOMPARE(wv::toString(byId.value(QStringLiteral("TC-UTL-004")).status), QStringLiteral("PASS"));
-    QVERIFY(byId.contains(QStringLiteral("TC-AI-EXP-001")));
-    QCOMPARE(wv::toString(byId.value(QStringLiteral("TC-AI-EXP-001")).status), QStringLiteral("PASS"));
+    QString dynClickId;
+    for (const auto &c : out.result.cases) {
+        if (c.source == wv::CaseSource::AiRuntimeExpanded && c.caseId.startsWith(QLatin1String("TC-AI-CLK-"))) {
+            dynClickId = c.caseId;
+            break;
+        }
+    }
+    QVERIFY2(!dynClickId.isEmpty(), "Expected deterministic semantic dynamic click case TC-AI-CLK-*");
+    QCOMPARE(wv::toString(byId.value(dynClickId).status), QStringLiteral("PASS"));
     QCOMPARE(out.result.summary.dynamicTotal.pass, 1);
 
     // Verify Destructive button at x=300 was NEVER clicked; ONLY safe button at x=130 was clicked!
@@ -681,6 +692,263 @@ void TestM2ProbeAiTakeover::testVncManualLoginTakeoverCompletedAndSkipped() {
         QCOMPARE(wv::toString(byId.value(QStringLiteral("TC-IM-001")).status), QStringLiteral("PASS"));
         QCOMPARE(wv::toString(byId.value(QStringLiteral("TC-IM-002")).status), QStringLiteral("SKIP"));
         QCOMPARE(byId.value(QStringLiteral("TC-IM-002")).reasonCode, QStringLiteral("LOGIN_REQUIRED"));
+    }
+}
+
+void TestM2ProbeAiTakeover::testDeepSeekApiKeyRealHttpAndTextOnlyExploration() {
+    // 1. DeepSeek preset, URL normalization, key priority & masking
+    const wv::AiConfig preset = wv::AiConfig::fromProviderPreset(QStringLiteral("deepseek"));
+    QCOMPARE(preset.providerId, QStringLiteral("deepseek"));
+    QCOMPARE(preset.endpoint, QStringLiteral("https://api.deepseek.com/v1"));
+    QCOMPARE(preset.model, QStringLiteral("deepseek-chat"));
+    QCOMPARE(preset.apiKeyEnvVar, QStringLiteral("DEEPSEEK_API_KEY"));
+    QVERIFY(!preset.shouldSendVisionImage());
+    QCOMPARE(wv::AiConfig::normalizeEndpointUrl(QStringLiteral("https://api.deepseek.com/v1/chat/completions/")),
+             QStringLiteral("https://api.deepseek.com/v1"));
+    QVERIFY(wv::AiConfig::isLikelyTextOnlyModel(QStringLiteral("deepseek-chat")));
+    QVERIFY(wv::AiConfig::isReasoningModel(QStringLiteral("deepseek-reasoner")));
+    QVERIFY(!wv::AiConfig::isLikelyTextOnlyModel(QStringLiteral("gpt-4o-mini")));
+
+    QTemporaryDir td;
+    QVERIFY(td.isValid());
+    const QString secretKey = QStringLiteral("sk-deepseektest1234567890abcdef9012");
+    const QString fileKey = QStringLiteral("sk-fromfile1234567890abcdef5678");
+    const QString keyFile = td.filePath(QStringLiteral("deepseek.key"));
+    {
+        QFile kf(keyFile);
+        QVERIFY(kf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        kf.write("# DeepSeek key\n" + fileKey.toUtf8() + "\n");
+    }
+
+    // Priority: direct apiKey > apiKeyFile > env var
+    wv::AiConfig keyCfg = preset;
+    keyCfg.apiKeyFile = keyFile;
+    QCOMPARE(keyCfg.resolveApiKey(), fileKey);
+    keyCfg.apiKey = secretKey;
+    QCOMPARE(keyCfg.resolveApiKey(), secretKey);
+    QCOMPARE(keyCfg.maskedApiKey(), QStringLiteral("sk-d...9012"));
+    QVERIFY(!keyCfg.maskedApiKey().contains(secretKey));
+
+    // 2. Secure 0600 local persistence round-trip
+    const QString cfgPath = td.filePath(QStringLiteral("cfg/ai_config.json"));
+    QString err;
+    QVERIFY2(wv::AiConfig::saveToFile(cfgPath, keyCfg, &err), qPrintable(err));
+    struct stat st{};
+    QCOMPARE(::stat(cfgPath.toUtf8().constData(), &st), 0);
+    QCOMPARE(static_cast<int>(st.st_mode & 0777), 0600);
+
+    wv::AiConfig loaded;
+    QVERIFY2(wv::AiConfig::loadFromFile(cfgPath, &loaded, &err), qPrintable(err));
+    QCOMPARE(loaded.providerId, QStringLiteral("deepseek"));
+    QCOMPARE(loaded.endpoint, QStringLiteral("https://api.deepseek.com/v1"));
+    QCOMPARE(loaded.model, QStringLiteral("deepseek-chat"));
+    QCOMPARE(loaded.apiKey, secretKey);
+    QVERIFY(!loaded.shouldSendVisionImage());
+
+    // Failure path clears output struct cleanly
+    wv::AiConfig badLoaded = loaded;
+    QVERIFY(!wv::AiConfig::loadFromFile(td.filePath(QStringLiteral("missing.json")), &badLoaded, &err));
+    QVERIFY(badLoaded.apiKey.isEmpty());
+    QVERIFY(!err.isEmpty());
+
+    // 3. Real HttpAiTransport against an in-process localhost HTTP mock enforcing DeepSeek's API contract
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    int modelsCalls = 0;
+    int chatCalls = 0;
+    int imageRejectedCalls = 0;
+    bool reasonerSawTemperature = false;
+
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+        while (QTcpSocket *sock = server.nextPendingConnection()) {
+            auto buf = std::make_shared<QByteArray>();
+            QObject::connect(sock, &QTcpSocket::readyRead, sock, [&, sock, buf]() {
+                buf->append(sock->readAll());
+                const int hdrEnd = buf->indexOf("\r\n\r\n");
+                if (hdrEnd < 0) return;
+                const QByteArray hdrBytes = buf->left(hdrEnd);
+                int contentLen = 0;
+                QString authHeader;
+                const QList<QByteArray> lines = hdrBytes.split('\n');
+                const QString reqLine = QString::fromUtf8(lines.value(0)).trimmed();
+                for (int i = 1; i < lines.size(); ++i) {
+                    const QString l = QString::fromUtf8(lines[i]).trimmed();
+                    if (l.startsWith(QLatin1String("Content-Length:"), Qt::CaseInsensitive)) {
+                        contentLen = l.mid(15).trimmed().toInt();
+                    } else if (l.startsWith(QLatin1String("Authorization:"), Qt::CaseInsensitive)) {
+                        authHeader = l.mid(14).trimmed();
+                    }
+                }
+                const int bodyStart = hdrEnd + 4;
+                if (buf->size() < bodyStart + contentLen) return;
+                const QByteArray body = buf->mid(bodyStart, contentLen);
+
+                auto sendResp = [&](int code, const QByteArray &statusText, const QByteArray &json) {
+                    const QByteArray resp =
+                        "HTTP/1.1 " + QByteArray::number(code) + " " + statusText + "\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Content-Length: " + QByteArray::number(json.size()) + "\r\n"
+                        "Connection: close\r\n\r\n" + json;
+                    sock->write(resp);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                };
+
+                if (authHeader != QStringLiteral("Bearer %1").arg(secretKey)) {
+                    sendResp(401, "Unauthorized",
+                             R"({"error":{"message":"Authentication Fails, Your api key is invalid","code":"invalid_api_key"}})");
+                    return;
+                }
+
+                if (reqLine.startsWith(QLatin1String("GET /v1/models "))) {
+                    ++modelsCalls;
+                    sendResp(200, "OK",
+                             R"({"object":"list","data":[{"id":"deepseek-chat"},{"id":"deepseek-reasoner"}]})");
+                    return;
+                }
+
+                if (reqLine.startsWith(QLatin1String("POST /v1/chat/completions "))) {
+                    ++chatCalls;
+                    const QJsonObject payload = QJsonDocument::fromJson(body).object();
+                    const QString model = payload.value(QLatin1String("model")).toString();
+                    if (model == QLatin1String("deepseek-reasoner") && payload.contains(QLatin1String("temperature"))) {
+                        reasonerSawTemperature = true;
+                    }
+                    // Simulate DeepSeek rejecting image_url payloads with HTTP 400
+                    if (body.contains("image_url")) {
+                        ++imageRejectedCalls;
+                        sendResp(400, "Bad Request",
+                                 R"({"error":{"message":"Failed to deserialize: unknown variant `image_url`, expected `text`","type":"invalid_request_error"}})");
+                        return;
+                    }
+                    sendResp(200, "OK",
+                             R"({"choices":[{"message":{"role":"assistant","content":"{\"done\":false,\"case_name\":\"DeepSeek Text Click\",\"action\":\"click\",\"mark_id\":1,\"severity\":\"P2\"}"}}]})");
+                    return;
+                }
+                sendResp(404, "Not Found", R"({"error":{"message":"not found"}})");
+            });
+            QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+        }
+    });
+
+    const QString mockEp = QStringLiteral("http://127.0.0.1:%1/v1").arg(server.serverPort());
+
+    // 3a. Bad API key -> clean 401 with API error message and zero key leak
+    {
+        wv::AiConfig badCfg = wv::AiConfig::fromProviderPreset(QStringLiteral("deepseek"));
+        badCfg.enabled = true;
+        badCfg.endpoint = mockEp;
+        badCfg.apiKey = QStringLiteral("sk-wrongkey1234567890abcdef0000");
+        wv::AiGateway gw(badCfg);
+        QString detail;
+        QVERIFY(!gw.checkHealth(&detail));
+        QVERIFY2(detail.contains(QStringLiteral("http=401")), qPrintable(detail));
+        QVERIFY2(detail.contains(QStringLiteral("Authentication Fails")), qPrintable(detail));
+        QVERIFY(!detail.contains(badCfg.apiKey));
+    }
+
+    // 3b. Valid DeepSeek key -> listModels + text-only IP-2 exploration (zero image_url sent!)
+    {
+        wv::AiConfig dsCfg = wv::AiConfig::fromProviderPreset(QStringLiteral("deepseek"));
+        dsCfg.enabled = true;
+        dsCfg.endpoint = mockEp;
+        dsCfg.apiKey = secretKey;
+        wv::AiGateway gw(dsCfg);
+
+        QStringList models;
+        QString detail;
+        QVERIFY2(gw.listModels(&models, &detail), qPrintable(detail));
+        QCOMPARE(models, QStringList({QStringLiteral("deepseek-chat"), QStringLiteral("deepseek-reasoner")}));
+        QVERIFY(modelsCalls >= 1);
+
+        const wv::ControlTreeSnapshot tree = buildSampleControlTree(false);
+        const QImage frame = makeNonBlankImage();
+        const wv::SomAnnotationResult som = wv::SomAnnotator::annotate(frame, tree, QPoint(40, 40));
+        const wv::AiExploreProposal prop = gw.proposeExplorationStep(
+            som.annotatedImage, QStringLiteral("WineVerity M2 Demo App"), tree, som.markToControl, {}, 1, QStringLiteral("ds-test"));
+        QVERIFY2(prop.ok, qPrintable(prop.detail));
+        QCOMPARE(prop.action, QStringLiteral("click"));
+        QCOMPARE(prop.targetMarkId, 1);
+        QCOMPARE(imageRejectedCalls, 0); // DeepSeek text-only skipped image_url proactively!
+        QCOMPARE(gw.visionCallsUsed(), 0);
+        QCOMPARE(gw.textCallsUsed(), 1);
+
+        // IP-4 visual keyframe review skips cleanly on text-only model without wasting an HTTP call
+        const int callsBefore = chatCalls;
+        const wv::AiVisualReview vr = gw.reviewVisualKeyframe(frame, QStringLiteral("Main"), &tree, QStringLiteral("after"));
+        QVERIFY(!vr.ok);
+        QCOMPARE(vr.reasonCode, QStringLiteral("AI_VISION_MODEL_NOT_CONFIGURED"));
+        QCOMPARE(chatCalls, callsBefore);
+    }
+
+    // 3c. Custom proxy model that initially sends vision -> receives HTTP 400 image_url -> auto-falls back to text-only!
+    {
+        wv::AiConfig proxyCfg;
+        proxyCfg.enabled = true;
+        proxyCfg.providerId = QStringLiteral("custom");
+        proxyCfg.endpoint = mockEp;
+        proxyCfg.model = QStringLiteral("my-custom-deepseek-alias");
+        proxyCfg.apiKey = secretKey;
+        proxyCfg.allowVisionInput = true;
+        wv::AiGateway gw(proxyCfg);
+
+        const wv::ControlTreeSnapshot tree = buildSampleControlTree(false);
+        const QImage frame = makeNonBlankImage();
+        const wv::SomAnnotationResult som = wv::SomAnnotator::annotate(frame, tree, QPoint(40, 40));
+        const wv::AiExploreProposal prop = gw.proposeExplorationStep(
+            som.annotatedImage, QStringLiteral("WineVerity M2 Demo App"), tree, som.markToControl, {}, 1, QStringLiteral("proxy-fb"));
+        QVERIFY2(prop.ok, qPrintable(prop.detail));
+        QCOMPARE(prop.action, QStringLiteral("click"));
+        QCOMPARE(imageRejectedCalls, 1); // Tried once, got 400 image_url, auto-fell back and succeeded!
+    }
+
+    // 3d. deepseek-reasoner omits temperature field
+    {
+        wv::HttpAiTransport http;
+        wv::AiConfig rCfg = wv::AiConfig::fromProviderPreset(QStringLiteral("deepseek"));
+        rCfg.enabled = true;
+        rCfg.endpoint = mockEp;
+        rCfg.model = QStringLiteral("deepseek-reasoner");
+        rCfg.apiKey = secretKey;
+        const wv::AiRawResponse resp = http.chatCompletion(rCfg, rCfg.model, QStringLiteral("sys"), QStringLiteral("usr"), {});
+        QVERIFY2(resp.ok, qPrintable(resp.errorDetail));
+        QVERIFY(!reasonerSawTemperature);
+    }
+
+    // 4. End-to-end HIGH run with DeepSeek API key: raw API key must NEVER appear in report/result/events!
+    {
+        const QString debPath = buildM2MockDeb(td, QStringLiteral("wv-m2-deepseek"));
+        QVERIFY(!debPath.isEmpty());
+        wv::TestRunner runner([](const QString &wd) -> wv::IDisplayDriver * { return new M2MockDisplay(wd); });
+        wv::RunOptions opts;
+        opts.inputPath = debPath;
+        opts.explicitProfileId = QStringLiteral("PROFILE_UTILITY_TOOL");
+        opts.profilesDir = QStringLiteral(WV_SOURCE_DIR) + QStringLiteral("/profiles");
+        opts.reportBaseDir = td.filePath(QStringLiteral("rep-m2-deepseek"));
+        opts.intensity = wv::Intensity::High;
+        opts.aiEnabled = true;
+        opts.aiConfig = wv::AiConfig::fromProviderPreset(QStringLiteral("deepseek"));
+        opts.aiConfig.enabled = true;
+        opts.aiConfig.endpoint = mockEp;
+        opts.aiConfig.apiKey = secretKey;
+        opts.aiConfig.maxExploreDepth = 1;
+        opts.steadySampleMsOverride = 1000;
+        opts.gracefulExitTimeoutMsOverride = 4000;
+        opts.controlProbeFactory = []() -> wv::IControlProbe * {
+            auto *p = new MockControlProbe();
+            p->snapshot = buildSampleControlTree(false);
+            return p;
+        };
+        const wv::RunOutcome out = runner.run(opts);
+        QVERIFY(out.published);
+        QVERIFY(out.result.aiExploration.value(QLatin1String("ran")).toBool());
+        QVERIFY(out.result.aiExploration.value(QLatin1String("steps_executed")).toInt() >= 1);
+        for (const QString &fname : {QStringLiteral("result.json"), QStringLiteral("events.jsonl"), QStringLiteral("report.md")}) {
+            QFile f(out.reportDir + QLatin1Char('/') + fname);
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            const QString content = QString::fromUtf8(f.readAll());
+            QVERIFY2(!content.contains(secretKey), qPrintable(QStringLiteral("API key leaked into ") + fname));
+        }
     }
 }
 

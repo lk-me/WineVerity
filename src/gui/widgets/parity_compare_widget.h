@@ -32,8 +32,10 @@ private slots:
 private:
     QLabel *m_lblA = nullptr;
     QLabel *m_lblB = nullptr;
+    QLabel *m_lblCases = nullptr;
     QLineEdit *m_editA = nullptr;
     QLineEdit *m_editB = nullptr;
+    QLineEdit *m_editCases = nullptr;
     QPushButton *m_btnBrowseA = nullptr;
     QPushButton *m_btnBrowseB = nullptr;
     QPushButton *m_btnCompare = nullptr;

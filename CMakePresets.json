@@ -1,0 +1,59 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 20,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "debian10-release",
+      "displayName": "Debian 10 Compatible Release (Default, glibc <= 2.28, Qt 5.11)",
+      "description": "Default amd64 release build targeting Debian 10 (buster) ABI for Debian 10/11/12/13 compatibility.",
+      "binaryDir": "${sourceDir}/build/debian10-release",
+      "toolchainFile": "${sourceDir}/packaging/debian10_toolchain.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_INSTALL_PREFIX": "/usr",
+        "WINEVERITY_BUILD_GUI": "ON",
+        "WINEVERITY_ENABLE_XCB": "ON",
+        "BUILD_TESTING": "OFF"
+      }
+    },
+    {
+      "name": "debian10-test",
+      "displayName": "Debian 10 Compatible with Unit/GUI Tests",
+      "inherits": "debian10-release",
+      "binaryDir": "${sourceDir}/build/debian10-test",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "host-debug",
+      "displayName": "Native Host Build (Debug + Tests)",
+      "binaryDir": "${sourceDir}/build/host-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "WINEVERITY_BUILD_GUI": "ON",
+        "WINEVERITY_ENABLE_XCB": "ON",
+        "BUILD_TESTING": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "debian10-release",
+      "configurePreset": "debian10-release"
+    },
+    {
+      "name": "debian10-test",
+      "configurePreset": "debian10-test"
+    },
+    {
+      "name": "host-debug",
+      "configurePreset": "host-debug"
+    }
+  ]
+}

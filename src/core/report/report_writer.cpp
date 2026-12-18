@@ -1,18 +1,30 @@
 #include "report/report_writer.h"
 
 #include "arch/arch_probe.h"
+#include "regression/regression_pack.h"
 #include "report/archive_validator.h"
 
+#include <QAbstractTextDocumentLayout>
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
+#include <QFontDatabase>
+#include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QMarginsF>
+#include <QPageLayout>
+#include <QPageSize>
+#include <QPdfWriter>
 #include <QRegularExpression>
+#include <QTextDocument>
 #include <QUuid>
 
 #include <cstdio>
+#include <unistd.h>
 
 namespace wv {
 
@@ -242,6 +254,37 @@ QString ReportWriter::renderMarkdown(const RunResult &run) {
     md += QStringLiteral("| 用例与数据 | 分类 `%1` (`%2`) · 生命周期 `%3` · 模板版本 `%4` |\n\n")
               .arg(run.plan.appProfile, run.plan.profileDisplayName, toString(run.plan.lifecycle), run.plan.templateVersion);
 
+    if (!run.plan.requirementsCoverage.isEmpty()) {
+        const QJsonObject rc = run.plan.requirementsCoverage;
+        md += QStringLiteral("### 产品说明与验收覆盖\n\n");
+        if (rc.value(QLatin1String("spec_loaded")).toBool()) {
+            md += QStringLiteral("- 规格文件：`%1` (SHA-256 `%2` · 版本核对=`%3`)\n")
+                      .arg(rc.value(QLatin1String("spec_path")).toString(),
+                           rc.value(QLatin1String("spec_sha256")).toString().left(16),
+                           rc.value(QLatin1String("product_version_matched")).toBool()
+                               ? QStringLiteral("匹配")
+                               : QStringLiteral("不匹配: ") + rc.value(QLatin1String("version_mismatch_reason")).toString());
+            md += QStringLiteral("- 计划关联：`%1` 项 · 已确认覆盖：`%2` 项 · 已执行通过：`%3` 项 · 已确认未覆盖：`%4` 项 · 待核实：`%5` 项 · 冲突：`%6` 项 · 推测待确认：`%7` 项\n")
+                      .arg(rc.value(QLatin1String("planned_linked_ids")).toArray().size())
+                      .arg(rc.value(QLatin1String("confirmed_covered_ids")).toArray().size())
+                      .arg(rc.value(QLatin1String("executed_passed_ids")).toArray().size())
+                      .arg(rc.value(QLatin1String("confirmed_uncovered_ids")).toArray().size())
+                      .arg(rc.value(QLatin1String("pending_review_ids")).toArray().size())
+                      .arg(rc.value(QLatin1String("conflict_ids")).toArray().size())
+                      .arg(rc.value(QLatin1String("inferred_unconfirmed_ids")).toArray().size());
+        } else {
+            md += QStringLiteral("- 规格文件：未挂载已审核 `requirements.json`，本轮仅执行通用基线/领域模板。\n");
+        }
+        const QJsonArray uncov = rc.value(QLatin1String("uncovered_business_scope")).toArray();
+        if (!uncov.isEmpty()) {
+            md += QStringLiteral("- 未覆盖/待确认业务范围：\n");
+            for (const QJsonValue &uv : uncov) {
+                md += QStringLiteral("  - %1\n").arg(uv.toString());
+            }
+        }
+        md += QStringLiteral("\n");
+    }
+
     auto appendSummaryTables = [&](const QString &heading,
                                    const QMap<CategoryId, BucketCounts> &byCat,
                                    const QMap<Severity, BucketCounts> &bySev,
@@ -312,9 +355,47 @@ QString ReportWriter::renderMarkdown(const RunResult &run) {
               .arg(toString(run.cleanupStatus));
 
     md += QStringLiteral("## 5. 用例明细\n\n");
+    if (!run.aiDocAuthoring.isEmpty()) {
+        const QJsonObject recObj = run.aiDocAuthoring.value(QLatin1String("recognition")).toObject();
+        const bool isKnown = recObj.value(QLatin1String("is_known_major_app")).toBool();
+        const int authoredCnt = run.aiDocAuthoring.value(QLatin1String("authored_cases_count")).toInt();
+        md += QStringLiteral("### 第一步：软件识别、产品使用文档与全量用例编排\n");
+        md += QStringLiteral("- **目标识别**：%1（`%2` · `%3`） · **模式**：%4 · **自动生成用例**：%5 条\n")
+                  .arg(recObj.value(QLatin1String("canonical_name")).toString(),
+                       recObj.value(QLatin1String("software_family")).toString(),
+                       recObj.value(QLatin1String("detected_version")).toString(),
+                       isKnown ? QStringLiteral("已知大型软件 · 内置 AI 文档全量驱动") : QStringLiteral("未知软件 · 通用化测试框架"))
+                  .arg(authoredCnt);
+        const QString docRel = run.evidenceIndex.value(QLatin1String("ai_product_doc")).toString();
+        const QString planCasesRel = run.evidenceIndex.value(QLatin1String("ai_planned_cases")).toString();
+        if (!docRel.isEmpty() || !planCasesRel.isEmpty()) {
+            md += QStringLiteral("- **文档与用例归档**：使用文档 `%1` · 全量规划用例 `%2`\n")
+                      .arg(docRel.isEmpty() ? QStringLiteral("-") : docRel,
+                           planCasesRel.isEmpty() ? QStringLiteral("-") : planCasesRel);
+        }
+        const QJsonObject byMod = run.aiDocAuthoring.value(QLatin1String("cases_by_module")).toObject();
+        if (!byMod.isEmpty()) {
+            QStringList parts;
+            for (auto it = byMod.constBegin(); it != byMod.constEnd(); ++it) {
+                parts.append(QStringLiteral("%1 (%2)").arg(it.key()).arg(it.value().toInt()));
+            }
+            md += QStringLiteral("- **模块分布**：%1\n").arg(parts.join(QStringLiteral(" · ")));
+        }
+        md += QLatin1Char('\n');
+    }
+
     md += QStringLiteral("| 用例 ID / 名称 | 分类 | 预设等级 | 必测 | 来源 | 耗时 | 结果及原因 | 证据 |\n");
     md += QStringLiteral("| --- | --- | :---: | :---: | --- | ---: | --- | --- |\n");
+    const int kInlineRowCap = 300;
+    int emittedRows = 0;
+    int omittedPassRows = 0;
     for (const auto &cr : run.cases) {
+        const bool mustShow = (cr.status == CaseStatus::Fail || cr.status == CaseStatus::Blocked || cr.required || emittedRows < kInlineRowCap);
+        if (!mustShow) {
+            ++omittedPassRows;
+            continue;
+        }
+        ++emittedRows;
         const QString resCell = cr.reasonCode.isEmpty()
             ? toString(cr.status)
             : QStringLiteral("%1 (%2)").arg(toString(cr.status), cr.reasonCode);
@@ -328,9 +409,28 @@ QString ReportWriter::renderMarkdown(const RunResult &run) {
                   .arg(cr.durationMs)
                   .arg(resCell, evCell);
     }
+    if (omittedPassRows > 0) {
+        md += QStringLiteral("\n> 注：其余 %1 条非失败/非必测执行明细已归档至 `result.json`（总计 %2 条），以保持 HTML/PDF 报告轻量可读。\n")
+                  .arg(omittedPassRows).arg(run.cases.size());
+    }
     md += QLatin1Char('\n');
 
-    md += QStringLiteral("## 6. 确认缺陷与待复核项\n");
+    bool hasFailedOrBlockedDetail = false;
+    for (const auto &cr : run.cases) {
+        if ((cr.status == CaseStatus::Fail || cr.status == CaseStatus::Blocked) && !cr.detail.trimmed().isEmpty()) {
+            if (!hasFailedOrBlockedDetail) {
+                md += QStringLiteral("### 失败 / 阻塞用例详情\n");
+                hasFailedOrBlockedDetail = true;
+            }
+            const QString rc = cr.reasonCode.isEmpty() ? toString(cr.status) : cr.reasonCode;
+            md += QStringLiteral("- **`%1`** (`%2`): %3\n").arg(cr.caseId, rc, cr.detail.trimmed());
+        }
+    }
+    if (hasFailedOrBlockedDetail) {
+        md += QLatin1Char('\n');
+    }
+
+    md += QStringLiteral("## 6. 确认缺陷、报错日志与待复核项\n");
     md += QStringLiteral("- 去重缺陷：%1 · P0=%2 · P1=%3 · P2=%4 · P3=%5\n")
               .arg(run.summary.totalUniqueDefects)
               .arg(run.summary.defectsBySeverity.value(Severity::P0, 0))
@@ -340,6 +440,25 @@ QString ReportWriter::renderMarkdown(const RunResult &run) {
     for (const auto &d : run.defects) {
         md += QStringLiteral("- **%1** (`%2`) · 关联用例：`%3` · 影响：%4\n")
                   .arg(d.defectId, toString(d.defectSeverity), d.caseIds.join(QStringLiteral(", ")), d.impact);
+        if (!d.observed.trimmed().isEmpty() && d.observed.trimmed() != d.impact.trimmed()) {
+            md += QStringLiteral("  - 观测现象：%1\n").arg(d.observed.trimmed());
+        }
+    }
+    if (!run.startupErrorLogExcerpt.trimmed().isEmpty()) {
+        QString safeLog = run.startupErrorLogExcerpt.trimmed();
+        safeLog.replace(QStringLiteral("```"), QStringLiteral("` ` `"));
+        const QString srcRel = run.evidenceIndex.value(QLatin1String("wine_error_excerpt")).toString();
+        md += QStringLiteral("\n### 启动与运行报错日志摘录（Wine / 启动脚本 stderr）\n");
+        if (!srcRel.isEmpty()) {
+            md += QStringLiteral("> 完整日志归档：`%1`（以下为自动提取并脱敏的关键报错日志）\n\n").arg(srcRel);
+        }
+        md += QStringLiteral("```log\n%1\n```\n").arg(safeLog);
+    }
+    if (!run.appStdoutExcerpt.trimmed().isEmpty()) {
+        QString safeOut = run.appStdoutExcerpt.trimmed();
+        safeOut.replace(QStringLiteral("```"), QStringLiteral("` ` `"));
+        md += QStringLiteral("\n### 应用标准输出摘录（stdout）\n");
+        md += QStringLiteral("```log\n%1\n```\n").arg(safeOut);
     }
     if (!run.warnings.isEmpty()) {
         md += QStringLiteral("\n### 告警与待复核项\n");
@@ -350,7 +469,7 @@ QString ReportWriter::renderMarkdown(const RunResult &run) {
     md += QLatin1Char('\n');
 
     if (!run.aiExploration.isEmpty()) {
-        md += QStringLiteral("## 7. AI 高强度探索与动态沉淀摘要（M2）\n");
+        md += QStringLiteral("## 7. AI 高强度探索、登录后深度控件发现与动态沉淀摘要（M2）\n");
         md += QStringLiteral("- 探索深度：%1 / %2 · 发现控件：%3（安全获准 %4） · 执行步骤：%5（拒绝/跳过 %6） · 视觉调用：%7\n")
                   .arg(run.aiExploration.value(QLatin1String("depth_reached")).toInt())
                   .arg(run.aiExploration.value(QLatin1String("max_depth")).toInt())
@@ -359,6 +478,35 @@ QString ReportWriter::renderMarkdown(const RunResult &run) {
                   .arg(run.aiExploration.value(QLatin1String("steps_executed")).toInt())
                   .arg(run.aiExploration.value(QLatin1String("steps_skipped_or_rejected")).toInt())
                   .arg(run.aiExploration.value(QLatin1String("vision_calls_used")).toInt());
+        if (run.aiExploration.value(QLatin1String("deep_ui_crawl_ran")).toBool()) {
+            md += QStringLiteral("- **登录后多级 UI 递归发现**：展开选项卡 %1 个 · 展开下拉/子菜单 %2 个 · 发现嵌套子项 %3 个 · **自动编写全量用例 %4 条**（本次实机执行抽样 %5 条；其余已编录为可回放目录，未伪造 PASS）\n")
+                      .arg(run.aiExploration.value(QLatin1String("tabs_expanded")).toInt())
+                      .arg(run.aiExploration.value(QLatin1String("dropdowns_expanded")).toInt())
+                      .arg(run.aiExploration.value(QLatin1String("subitems_discovered")).toInt())
+                      .arg(run.aiExploration.value(QLatin1String("authored_ui_cases_count")).toInt())
+                      .arg(run.aiExploration.value(QLatin1String("steps_executed")).toInt());
+            const QString treeRel = run.aiExploration.value(QLatin1String("discovered_tree_path")).toString();
+            const QString catRel = run.aiExploration.value(QLatin1String("authored_cases_path")).toString();
+            if (!treeRel.isEmpty() || !catRel.isEmpty()) {
+                md += QStringLiteral("- **登录后控件树与全量用例目录归档**：控件树 `%1` · 全量用例库 `%2`\n")
+                          .arg(treeRel.isEmpty() ? QStringLiteral("-") : treeRel,
+                               catRel.isEmpty() ? QStringLiteral("-") : catRel);
+            }
+            const QJsonArray samplePaths = run.aiExploration.value(QLatin1String("sample_ui_paths")).toArray();
+            if (!samplePaths.isEmpty()) {
+                QStringList sp;
+                for (int i = 0; i < samplePaths.size() && i < 12; ++i) sp.append(samplePaths[i].toString());
+                md += QStringLiteral("- **已发现子菜单与按钮路径示例**：%1\n").arg(sp.join(QStringLiteral(" | ")));
+            }
+            const QJsonObject byMod = run.aiExploration.value(QLatin1String("authored_cases_by_module")).toObject();
+            if (!byMod.isEmpty()) {
+                md += QStringLiteral("\n| 功能区 / 菜单模块 | 自动编排用例数 |\n| --- | ---: |\n");
+                for (auto it = byMod.constBegin(); it != byMod.constEnd(); ++it) {
+                    md += QStringLiteral("| %1 | %2 |\n").arg(it.key()).arg(it.value().toInt());
+                }
+                md += QLatin1Char('\n');
+            }
+        }
         if (run.aiExploration.value(QLatin1String("stopped_early")).toBool()) {
             md += QStringLiteral("- 提前停止原因：`%1`\n")
                       .arg(run.aiExploration.value(QLatin1String("stopped_reason")).toString());
@@ -404,6 +552,554 @@ QString ReportWriter::renderMarkdown(const RunResult &run) {
     return md;
 }
 
+namespace {
+
+QString escapeHtmlText(const QString &s) {
+    QString out;
+    out.reserve(s.size() + 16);
+    for (const QChar ch : s) {
+        switch (ch.unicode()) {
+        case '&': out += QStringLiteral("&amp;"); break;
+        case '<': out += QStringLiteral("&lt;"); break;
+        case '>': out += QStringLiteral("&gt;"); break;
+        case '"': out += QStringLiteral("&quot;"); break;
+        default: out += ch; break;
+        }
+    }
+    return out;
+}
+
+bool isSafeLinkUrl(const QString &url) {
+    const QString u = url.trimmed().toLower();
+    if (u.isEmpty()) return false;
+    if (u.startsWith(QLatin1String("javascript:")) || u.startsWith(QLatin1String("data:"))) {
+        return false;
+    }
+    return true;
+}
+
+QString renderInlineMarkdown(const QString &raw) {
+    // Process inline code spans first so markers inside `...` stay literal
+    QString out;
+    int i = 0;
+    const int n = raw.size();
+    while (i < n) {
+        if (raw[i] == QLatin1Char('`')) {
+            const int end = raw.indexOf(QLatin1Char('`'), i + 1);
+            if (end > i) {
+                out += QStringLiteral("<code>") + escapeHtmlText(raw.mid(i + 1, end - i - 1)) + QStringLiteral("</code>");
+                i = end + 1;
+                continue;
+            }
+        }
+        // Markdown link [text](url)
+        if (raw[i] == QLatin1Char('[')) {
+            const int closeBracket = raw.indexOf(QLatin1Char(']'), i + 1);
+            if (closeBracket > i && closeBracket + 1 < n && raw[closeBracket + 1] == QLatin1Char('(')) {
+                const int closeParen = raw.indexOf(QLatin1Char(')'), closeBracket + 2);
+                if (closeParen > closeBracket + 2) {
+                    const QString label = raw.mid(i + 1, closeBracket - i - 1);
+                    const QString url = raw.mid(closeBracket + 2, closeParen - closeBracket - 2).trimmed();
+                    if (isSafeLinkUrl(url)) {
+                        out += QStringLiteral("<a href=\"%1\">%2</a>")
+                                   .arg(escapeHtmlText(url), escapeHtmlText(label));
+                        i = closeParen + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        // Strong **...**
+        if (i + 1 < n && raw[i] == QLatin1Char('*') && raw[i + 1] == QLatin1Char('*')) {
+            const int end = raw.indexOf(QLatin1String("**"), i + 2);
+            if (end > i + 2) {
+                out += QStringLiteral("<strong>") + renderInlineMarkdown(raw.mid(i + 2, end - i - 2)) + QStringLiteral("</strong>");
+                i = end + 2;
+                continue;
+            }
+        }
+        // Emphasis *...*
+        if (raw[i] == QLatin1Char('*') && (i + 1 < n && raw[i + 1] != QLatin1Char(' '))) {
+            const int end = raw.indexOf(QLatin1Char('*'), i + 1);
+            if (end > i + 1) {
+                out += QStringLiteral("<em>") + escapeHtmlText(raw.mid(i + 1, end - i - 1)) + QStringLiteral("</em>");
+                i = end + 1;
+                continue;
+            }
+        }
+        out += escapeHtmlText(QString(raw[i]));
+        ++i;
+    }
+    return out;
+}
+
+QString decorateTableCellHtml(const QString &rawCell) {
+    const QString t = rawCell.trimmed();
+    if (t == QLatin1String("PASS")) {
+        return QStringLiteral("<span style=\"color:#15803D;font-weight:700;\">PASS</span>");
+    }
+    if (t == QLatin1String("FAIL")) {
+        return QStringLiteral("<span style=\"color:#B91C1C;font-weight:700;\">FAIL</span>");
+    }
+    if (t == QLatin1String("BLOCKED") || t == QLatin1String("CONDITIONAL_PASS")) {
+        return QStringLiteral("<span style=\"color:#B45309;font-weight:700;\">%1</span>").arg(escapeHtmlText(t));
+    }
+    if (t == QLatin1String("SKIP") || t == QLatin1String("NOT_EXECUTED")) {
+        return QStringLiteral("<span style=\"color:#64748B;font-weight:600;\">%1</span>").arg(escapeHtmlText(t));
+    }
+    return renderInlineMarkdown(t);
+}
+
+QStringList splitPipeRow(const QString &line) {
+    QString s = line.trimmed();
+    if (s.startsWith(QLatin1Char('|'))) s = s.mid(1);
+    if (s.endsWith(QLatin1Char('|'))) s.chop(1);
+    QStringList cols;
+    QString cur;
+    for (int i = 0; i < s.size(); ++i) {
+        if (s[i] == QLatin1Char('\\') && i + 1 < s.size() && s[i + 1] == QLatin1Char('|')) {
+            cur += QLatin1Char('|');
+            ++i;
+        } else if (s[i] == QLatin1Char('|')) {
+            cols.append(cur.trimmed());
+            cur.clear();
+        } else {
+            cur += s[i];
+        }
+    }
+    cols.append(cur.trimmed());
+    return cols;
+}
+
+bool isTableSeparatorLine(const QString &line) {
+    const QString t = line.trimmed();
+    if (!t.contains(QLatin1Char('|')) || !t.contains(QLatin1Char('-'))) return false;
+    const QStringList cols = splitPipeRow(t);
+    if (cols.isEmpty()) return false;
+    static const QRegularExpression sepRx(QStringLiteral(R"(^:?-{2,}:?$)"));
+    for (const QString &c : cols) {
+        if (!sepRx.match(c.trimmed()).hasMatch()) return false;
+    }
+    return true;
+}
+
+QString pickBestCjkFontFamily() {
+    QFontDatabase db;
+    const QStringList families = db.families();
+    static const QStringList kPreferred = {
+        QStringLiteral("Noto Sans CJK SC"),
+        QStringLiteral("WenQuanYi Micro Hei"),
+        QStringLiteral("WenQuanYi Zen Hei"),
+        QStringLiteral("Droid Sans Fallback"),
+        QStringLiteral("Source Han Sans SC"),
+        QStringLiteral("PingFang SC"),
+        QStringLiteral("Microsoft YaHei"),
+        QStringLiteral("DejaVu Sans"),
+    };
+    for (const QString &want : kPreferred) {
+        for (const QString &avail : families) {
+            if (avail.compare(want, Qt::CaseInsensitive) == 0) {
+                return avail;
+            }
+        }
+    }
+    return {};
+}
+
+} // namespace
+
+QString ReportWriter::markdownToHtml(const QString &markdown, const QString &title) {
+    QString docTitle = title.trimmed();
+    const QStringList lines = markdown.split(QRegularExpression(QStringLiteral("\r?\n")));
+    if (docTitle.isEmpty()) {
+        for (const QString &l : lines) {
+            const QString t = l.trimmed();
+            if (t.startsWith(QLatin1String("# "))) {
+                docTitle = t.mid(2).trimmed();
+                break;
+            }
+        }
+    }
+    if (docTitle.isEmpty()) {
+        docTitle = QStringLiteral("WineVerity Verification Report");
+    }
+
+    QString body;
+    bool inCode = false;
+    QString codeBuf;
+    bool inUl = false;
+    bool inOl = false;
+    bool inQuote = false;
+    QStringList quoteLines;
+
+    auto closeLists = [&]() {
+        if (inUl) { body += QStringLiteral("</ul>\n"); inUl = false; }
+        if (inOl) { body += QStringLiteral("</ol>\n"); inOl = false; }
+    };
+    auto flushQuote = [&]() {
+        if (!inQuote) return;
+        body += QStringLiteral("<blockquote>");
+        for (int qi = 0; qi < quoteLines.size(); ++qi) {
+            if (qi > 0) body += QStringLiteral("<br/>");
+            body += renderInlineMarkdown(quoteLines[qi]);
+        }
+        body += QStringLiteral("</blockquote>\n");
+        quoteLines.clear();
+        inQuote = false;
+    };
+
+    static const QRegularExpression headingRx(QStringLiteral(R"(^(#{1,6})\s+(.+)$)"));
+    static const QRegularExpression hrRx(QStringLiteral(R"(^\s*(?:---+|\*\*\*+|___+)\s*$)"));
+    static const QRegularExpression ulRx(QStringLiteral(R"(^(\s*)[-*+]\s+(.+)$)"));
+    static const QRegularExpression olRx(QStringLiteral(R"(^(\s*)\d+\.\s+(.+)$)"));
+
+    for (int idx = 0; idx < lines.size(); ++idx) {
+        const QString &line = lines[idx];
+        const QString trimmed = line.trimmed();
+
+        // Fenced code blocks ```
+        if (trimmed.startsWith(QLatin1String("```"))) {
+            flushQuote();
+            closeLists();
+            if (!inCode) {
+                inCode = true;
+                codeBuf.clear();
+            } else {
+                body += QStringLiteral("<pre><code>") + escapeHtmlText(codeBuf) + QStringLiteral("</code></pre>\n");
+                codeBuf.clear();
+                inCode = false;
+            }
+            continue;
+        }
+        if (inCode) {
+            codeBuf += line + QLatin1Char('\n');
+            continue;
+        }
+
+        if (trimmed.isEmpty()) {
+            flushQuote();
+            closeLists();
+            continue;
+        }
+
+        // Blockquotes > ...
+        if (trimmed.startsWith(QLatin1Char('>'))) {
+            closeLists();
+            inQuote = true;
+            QString q = trimmed.mid(1);
+            if (q.startsWith(QLatin1Char(' '))) q = q.mid(1);
+            quoteLines.append(q);
+            continue;
+        } else {
+            flushQuote();
+        }
+
+        // Headings # .. ######
+        const auto hm = headingRx.match(trimmed);
+        if (hm.hasMatch()) {
+            closeLists();
+            const int level = hm.captured(1).size();
+            body += QStringLiteral("<h%1>%2</h%1>\n").arg(level).arg(renderInlineMarkdown(hm.captured(2).trimmed()));
+            continue;
+        }
+
+        // Horizontal rule
+        if (hrRx.match(trimmed).hasMatch()) {
+            closeLists();
+            body += QStringLiteral("<hr/>\n");
+            continue;
+        }
+
+        // GFM Pipe Table (header row + separator row)
+        if (trimmed.contains(QLatin1Char('|'))
+            && idx + 1 < lines.size()
+            && isTableSeparatorLine(lines[idx + 1])) {
+            closeLists();
+            const QStringList headers = splitPipeRow(trimmed);
+            body += QStringLiteral("<table cellspacing=\"0\" cellpadding=\"6\" width=\"100%\">\n<thead><tr>");
+            for (const QString &h : headers) {
+                body += QStringLiteral("<th>%1</th>").arg(renderInlineMarkdown(h));
+            }
+            body += QStringLiteral("</tr></thead>\n<tbody>\n");
+            idx += 2;
+            int rowNum = 0;
+            while (idx < lines.size() && lines[idx].trimmed().contains(QLatin1Char('|'))
+                   && !lines[idx].trimmed().isEmpty()) {
+                const QStringList cells = splitPipeRow(lines[idx]);
+                const QString rowBg = (rowNum % 2 == 1)
+                                          ? QStringLiteral(" style=\"background-color:#F8FAFC;\"")
+                                          : QString();
+                body += QStringLiteral("<tr%1>").arg(rowBg);
+                for (int c = 0; c < headers.size(); ++c) {
+                    const QString val = (c < cells.size()) ? cells[c] : QString();
+                    body += QStringLiteral("<td>%1</td>").arg(decorateTableCellHtml(val));
+                }
+                body += QStringLiteral("</tr>\n");
+                ++rowNum;
+                ++idx;
+            }
+            --idx; // compensate loop increment
+            body += QStringLiteral("</tbody></table>\n");
+            continue;
+        }
+
+        // Unordered list
+        const auto um = ulRx.match(line);
+        if (um.hasMatch()) {
+            if (inOl) { body += QStringLiteral("</ol>\n"); inOl = false; }
+            if (!inUl) { body += QStringLiteral("<ul>\n"); inUl = true; }
+            const int indent = um.captured(1).size();
+            const QString padStyle = (indent >= 2) ? QStringLiteral(" style=\"margin-left:16px;\"") : QString();
+            body += QStringLiteral("<li%1>%2</li>\n").arg(padStyle, renderInlineMarkdown(um.captured(2).trimmed()));
+            continue;
+        }
+
+        // Ordered list
+        const auto om = olRx.match(line);
+        if (om.hasMatch()) {
+            if (inUl) { body += QStringLiteral("</ul>\n"); inUl = false; }
+            if (!inOl) { body += QStringLiteral("<ol>\n"); inOl = true; }
+            body += QStringLiteral("<li>%1</li>\n").arg(renderInlineMarkdown(om.captured(2).trimmed()));
+            continue;
+        }
+
+        closeLists();
+        body += QStringLiteral("<p>%1</p>\n").arg(renderInlineMarkdown(trimmed));
+    }
+
+    if (inCode) {
+        body += QStringLiteral("<pre><code>") + escapeHtmlText(codeBuf) + QStringLiteral("</code></pre>\n");
+    }
+    flushQuote();
+    closeLists();
+
+    const QString html = QStringLiteral(R"(<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>%1</title>
+<style>
+  body {
+    font-family: "Noto Sans CJK SC", "WenQuanYi Micro Hei", "Droid Sans Fallback", "PingFang SC", "Microsoft YaHei", "DejaVu Sans", sans-serif;
+    font-size: 13px;
+    line-height: 1.65;
+    color: #1D1D1F;
+    background-color: #F5F5F7;
+    margin: 0;
+    padding: 24px;
+  }
+  .wv-doc {
+    max-width: 980px;
+    margin: 0 auto;
+    background-color: #FFFFFF;
+    border: 1px solid #E5E7EB;
+    border-radius: 14px;
+    padding: 28px 34px;
+  }
+  h1 {
+    font-size: 22px;
+    font-weight: 700;
+    color: #0F172A;
+    margin-top: 0;
+    margin-bottom: 14px;
+    padding-bottom: 10px;
+    border-bottom: 2px solid #007AFF;
+  }
+  h2 {
+    font-size: 16px;
+    font-weight: 700;
+    color: #1E293B;
+    margin-top: 22px;
+    margin-bottom: 10px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid #E2E8F0;
+  }
+  h3, h4 {
+    font-size: 14px;
+    font-weight: 600;
+    color: #334155;
+    margin-top: 16px;
+    margin-bottom: 8px;
+  }
+  p { margin: 8px 0; }
+  ul, ol { margin: 8px 0 12px 22px; padding: 0; }
+  li { margin: 4px 0; }
+  blockquote {
+    margin: 12px 0;
+    padding: 10px 14px;
+    background-color: #FFF7ED;
+    border-left: 4px solid #F59E0B;
+    color: #78350F;
+  }
+  code {
+    font-family: "Noto Sans Mono", "DejaVu Sans Mono", monospace;
+    font-size: 12px;
+    background-color: #F1F5F9;
+    color: #0F172A;
+    padding: 1px 4px;
+  }
+  pre {
+    background-color: #F8FAFC;
+    border: 1px solid #E2E8F0;
+    padding: 10px 12px;
+    overflow-x: auto;
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 12px 0 16px 0;
+    font-size: 12px;
+  }
+  th {
+    background-color: #EEF2FF;
+    color: #1E293B;
+    font-weight: 700;
+    text-align: left;
+    border: 1px solid #CBD5E1;
+    padding: 7px 8px;
+  }
+  td {
+    border: 1px solid #E2E8F0;
+    padding: 6px 8px;
+    vertical-align: top;
+    word-break: break-word;
+  }
+  hr {
+    border: none;
+    border-top: 1px solid #E2E8F0;
+    margin: 16px 0;
+  }
+  a { color: #007AFF; text-decoration: none; }
+  @media print {
+    body { background-color: #FFFFFF; padding: 0; }
+    .wv-doc { border: none; padding: 0; max-width: none; }
+    tr, blockquote, pre { page-break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<div class="wv-doc">
+%2
+</div>
+</body>
+</html>
+)").arg(escapeHtmlText(docTitle), body);
+
+    return html;
+}
+
+QString ReportWriter::renderHtml(const RunResult &run) {
+    const QString title = QStringLiteral("WineVerity 测试报告 - %1 (%2)")
+                              .arg(run.appName.isEmpty() ? QStringLiteral("Application") : run.appName,
+                                   run.runId);
+    return markdownToHtml(renderMarkdown(run), title);
+}
+
+bool ReportWriter::exportHtml(const QString &markdown,
+                              const QString &destHtmlPath,
+                              const QString &title,
+                              QString *errorOut) {
+    if (errorOut) errorOut->clear();
+    if (destHtmlPath.trimmed().isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("Destination HTML path is empty");
+        return false;
+    }
+    const QFileInfo fi(destHtmlPath);
+    if (!QDir().mkpath(fi.absolutePath())) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to create output directory: %1").arg(fi.absolutePath());
+        return false;
+    }
+    const QByteArray bytes = markdownToHtml(markdown, title).toUtf8();
+    return defaultStorage().writeAtomic(destHtmlPath, bytes, errorOut);
+}
+
+bool ReportWriter::markdownToPdf(const QString &markdown,
+                                 const QString &destPdfPath,
+                                 const QString &title,
+                                 QString *errorOut) {
+    if (errorOut) errorOut->clear();
+    if (destPdfPath.trimmed().isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("Destination PDF path is empty");
+        return false;
+    }
+    if (!qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("PDF export requires an initialized QGuiApplication (use QT_QPA_PLATFORM=offscreen in headless CLI)");
+        }
+        return false;
+    }
+
+    const QFileInfo fi(destPdfPath);
+    if (!QDir().mkpath(fi.absolutePath())) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to create output directory: %1").arg(fi.absolutePath());
+        return false;
+    }
+
+    const QString tmpPdf = destPdfPath + QStringLiteral(".tmp.%1").arg(::getpid());
+    QFile::remove(tmpPdf);
+
+    const QString html = markdownToHtml(markdown, title);
+    {
+        QPdfWriter writer(tmpPdf);
+        writer.setCreator(QStringLiteral("WineVerity 0.2.0"));
+        writer.setTitle(title.trimmed().isEmpty() ? QStringLiteral("WineVerity Report") : title.trimmed());
+        writer.setPageSize(QPageSize(QPageSize::A4));
+        writer.setPageMargins(QMarginsF(12.0, 12.0, 12.0, 12.0), QPageLayout::Millimeter);
+        writer.setResolution(150);
+
+        QTextDocument doc;
+        const QString cjkFont = pickBestCjkFontFamily();
+        if (!cjkFont.isEmpty()) {
+            doc.setDefaultFont(QFont(cjkFont, 9));
+        } else {
+            doc.setDefaultFont(QFont(QStringLiteral("Sans Serif"), 9));
+        }
+        doc.setHtml(html);
+        doc.documentLayout()->setPaintDevice(&writer);
+        doc.setPageSize(QSizeF(writer.width(), writer.height()));
+        doc.print(&writer);
+    }
+
+    // Verify generated PDF is non-empty and starts with %PDF- magic
+    QFile verify(tmpPdf);
+    if (!verify.exists() || verify.size() < 128 || !verify.open(QIODevice::ReadOnly)) {
+        QFile::remove(tmpPdf);
+        if (errorOut) *errorOut = QStringLiteral("Generated PDF file is empty or unreadable: %1").arg(destPdfPath);
+        return false;
+    }
+    const QByteArray magic = verify.read(5);
+    verify.close();
+    if (magic != "%PDF-") {
+        QFile::remove(tmpPdf);
+        if (errorOut) *errorOut = QStringLiteral("Generated file is not a valid PDF document");
+        return false;
+    }
+
+    if (QFile::exists(destPdfPath) && !QFile::remove(destPdfPath)) {
+        QFile::remove(tmpPdf);
+        if (errorOut) *errorOut = QStringLiteral("Cannot overwrite existing PDF file: %1").arg(destPdfPath);
+        return false;
+    }
+    if (!QFile::rename(tmpPdf, destPdfPath)) {
+        QFile::remove(tmpPdf);
+        if (errorOut) *errorOut = QStringLiteral("Failed to move PDF into destination: %1").arg(destPdfPath);
+        return false;
+    }
+    return true;
+}
+
+bool ReportWriter::exportPdf(const RunResult &run,
+                             const QString &destPdfPath,
+                             QString *errorOut) {
+    const QString title = QStringLiteral("WineVerity 测试报告 - %1 (%2)")
+                              .arg(run.appName.isEmpty() ? QStringLiteral("Application") : run.appName,
+                                   run.runId);
+    return markdownToPdf(renderMarkdown(run), destPdfPath, title, errorOut);
+}
+
 bool ReportWriter::publish(const QString &reportDir,
                            const RunResult &run,
                            QString *errorOut,
@@ -433,6 +1129,7 @@ bool ReportWriter::publish(const QString &reportDir,
         (void)st.removeFile(markerPath);
         (void)st.removeFile(reportDir + QStringLiteral("/result.json"));
         (void)st.removeFile(reportDir + QStringLiteral("/report.md"));
+        (void)st.removeFile(reportDir + QStringLiteral("/report.html"));
     };
 
     QJsonObject recipe{
@@ -464,30 +1161,76 @@ bool ReportWriter::publish(const QString &reportDir,
         {"payload_availability", run.manifest.inputSha256.isEmpty() ? QStringLiteral("missing") : QStringLiteral("source_referenced")},
     };
 
+    const QString recordedTelemetryCsv = run.evidenceIndex.value(QLatin1String("telemetry_csv")).toString();
     QJsonObject baselineMetrics{
         {"schema_version", QStringLiteral("0.2")},
         {"run_id", run.runId},
         {"telemetry", run.telemetry.toJson()},
-        {"telemetry_csv", QStringLiteral("assets/telemetry.csv")},
+        {"telemetry_csv", recordedTelemetryCsv},
     };
 
     const QByteArray recipeBytes = QJsonDocument(recipe).toJson(QJsonDocument::Indented);
     const QByteArray locatorBytes = QJsonDocument(locator).toJson(QJsonDocument::Indented);
     const QByteArray baselineBytes = QJsonDocument(baselineMetrics).toJson(QJsonDocument::Indented);
+    const QByteArray regManifestBytes = QJsonDocument(RegressionPack::buildRegressionManifest(run)).toJson(QJsonDocument::Indented);
+
+    StressRecipe builtStressRecipe;
+    const bool hasStressRecipe = RegressionPack::buildStressRecipe(run, &builtStressRecipe);
+    const QByteArray stressRecipeBytes = hasStressRecipe
+        ? QJsonDocument(builtStressRecipe.toJson()).toJson(QJsonDocument::Indented)
+        : QByteArray();
+    const bool hasStressResult = !run.stressStepResults.isEmpty();
+    const QByteArray stressResultBytes = hasStressResult
+        ? QJsonDocument(RegressionPack::buildStressResult(run)).toJson(QJsonDocument::Indented)
+        : QByteArray();
+
     const QByteArray resJsonBytes = QJsonDocument(run.toJson()).toJson(QJsonDocument::Indented);
-    const QByteArray mdBytes = renderMarkdown(run).toUtf8();
+    const QString mdText = renderMarkdown(run);
+    const QByteArray mdBytes = mdText.toUtf8();
+    const QString htmlTitle = QStringLiteral("WineVerity 测试报告 - %1 (%2)")
+                                  .arg(run.appName.isEmpty() ? QStringLiteral("Application") : run.appName,
+                                       run.runId);
+    const QByteArray htmlBytes = markdownToHtml(mdText, htmlTitle).toUtf8();
 
     struct ArtifactItem {
         QString relPath;
         QByteArray bytes;
     };
-    const QList<ArtifactItem> artifacts = {
+    QList<ArtifactItem> artifacts = {
         {QStringLiteral("replay_bundle/replay_recipe.json"), recipeBytes},
         {QStringLiteral("replay_bundle/payload_locator.json"), locatorBytes},
         {QStringLiteral("replay_bundle/baseline_metrics.json"), baselineBytes},
-        {QStringLiteral("result.json"), resJsonBytes},
-        {QStringLiteral("report.md"), mdBytes},
+        {QStringLiteral("replay_bundle/regression_manifest.json"), regManifestBytes},
     };
+    if (hasStressRecipe) {
+        artifacts.append({QStringLiteral("replay_bundle/stress_recipe.json"), stressRecipeBytes});
+    }
+    if (hasStressResult) {
+        artifacts.append({QStringLiteral("replay_bundle/stress_result.json"), stressResultBytes});
+    }
+    if (!run.wineCallsJsonlBytes.isEmpty()) {
+        artifacts.append({QStringLiteral("replay_bundle/wine_calls.jsonl"), run.wineCallsJsonlBytes});
+    }
+    if (!run.wineTestsDocument.isEmpty()) {
+        artifacts.append({QStringLiteral("replay_bundle/wine_tests.json"),
+                          QJsonDocument(run.wineTestsDocument).toJson(QJsonDocument::Indented)});
+    }
+    if (!run.executedDynamicCases.isEmpty()) {
+        const QJsonObject dynDoc{
+            {"schema_version", QStringLiteral("0.2")},
+            {"profile_id", run.plan.appProfile + QStringLiteral("_DYNAMIC_EXPORT")},
+            {"extends", run.plan.appProfile},
+            {"display_name", QStringLiteral("AI 探索沉淀用例（LOW 安全回放）")},
+            {"default_lifecycle", toString(run.plan.lifecycle)},
+            {"run_id", run.runId},
+            {"cases", run.executedDynamicCases},
+        };
+        artifacts.append({QStringLiteral("replay_bundle/dynamic_cases.json"),
+                          QJsonDocument(dynDoc).toJson(QJsonDocument::Indented)});
+    }
+    artifacts.append({QStringLiteral("report.md"), mdBytes});
+    artifacts.append({QStringLiteral("report.html"), htmlBytes});
+    artifacts.append({QStringLiteral("result.json"), resJsonBytes});
 
     // 2. Write every artifact into staging directory and verify non-empty
     for (const auto &art : artifacts) {
@@ -503,13 +1246,10 @@ bool ReportWriter::publish(const QString &reportDir,
     }
 
     // 3. Publish staged artifacts atomically into final reportDir (report.md before result.json)
-    const QStringList publishOrder = {
-        QStringLiteral("replay_bundle/replay_recipe.json"),
-        QStringLiteral("replay_bundle/payload_locator.json"),
-        QStringLiteral("replay_bundle/baseline_metrics.json"),
-        QStringLiteral("report.md"),
-        QStringLiteral("result.json"),
-    };
+    QStringList publishOrder;
+    for (const auto &art : artifacts) {
+        publishOrder.append(art.relPath);
+    }
     for (const QString &rel : publishOrder) {
         const QString src = stageDir + QLatin1Char('/') + rel;
         const QString dst = reportDir + QLatin1Char('/') + rel;
@@ -519,9 +1259,45 @@ bool ReportWriter::publish(const QString &reportDir,
         }
     }
 
-    // 4. Write completion marker LAST so readers can distinguish a complete publish from partial state
+    // 4. Write completion marker LAST so readers can distinguish a complete publish from partial state (T7)
     QJsonArray fileList;
-    for (const QString &rel : publishOrder) fileList.append(rel);
+    QSet<QString> listedSet;
+    auto addMarkerFile = [&](const QString &rel) {
+        if (!rel.isEmpty() && !listedSet.contains(rel)) {
+            listedSet.insert(rel);
+            fileList.append(rel);
+        }
+    };
+    for (const QString &rel : publishOrder) addMarkerFile(rel);
+
+    // Record events.jsonl & all actually generated evidence artifacts into .published so tampering/deletion is caught
+    const QFileInfo evFi(reportDir + QStringLiteral("/events.jsonl"));
+    if (evFi.isFile() && evFi.size() > 0) {
+        addMarkerFile(QStringLiteral("events.jsonl"));
+    }
+    for (auto it = run.evidenceIndex.constBegin(); it != run.evidenceIndex.constEnd(); ++it) {
+        const QString rel = it.value().toString();
+        const QFileInfo efi(reportDir + QLatin1Char('/') + rel);
+        if (!rel.isEmpty() && efi.isFile() && efi.size() > 0) addMarkerFile(rel);
+    }
+    for (const auto &c : run.cases) {
+        for (const QString &rel : c.evidencePaths) {
+            const QFileInfo efi(reportDir + QLatin1Char('/') + rel);
+            if (!rel.isEmpty() && efi.isFile() && efi.size() > 0) addMarkerFile(rel);
+        }
+    }
+    for (const auto &d : run.defects) {
+        for (const QString &rel : d.evidencePaths) {
+            const QFileInfo efi(reportDir + QLatin1Char('/') + rel);
+            if (!rel.isEmpty() && efi.isFile() && efi.size() > 0) addMarkerFile(rel);
+        }
+    }
+    const QString dynExp = run.aiExploration.value(QLatin1String("exported_profile_path")).toString();
+    if (!dynExp.isEmpty()) {
+        const QFileInfo efi(reportDir + QLatin1Char('/') + dynExp);
+        if (efi.isFile() && efi.size() > 0) addMarkerFile(dynExp);
+    }
+
     const QJsonObject markerObj{
         {"schema_version", QStringLiteral("0.2")},
         {"run_id", run.runId},

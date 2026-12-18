@@ -29,12 +29,13 @@
       "platforms": ["WINE", "WINDOWS"],
       "requires": ["window_match", "keyboard", "task_filesystem"],
       "preconditions": ["APP_BUSINESS_READY", "OFFLINE_OR_LOGGED_IN"],
+      "requirement_ids": ["REQ-WPS-WRITER-001"],
       "steps": [
         { "id": "s1", "action": "hotkey", "keys": ["Ctrl", "N"], "timeout_ms": 8000 },
         { "id": "s2", "action": "type_unique_token", "prefix": "WineVerityWPS中文-", "bind": "doc_token", "timeout_ms": 8000 },
         { "id": "s3", "action": "save_document_to_task_dir", "filename": "wv_wps_roundtrip.docx", "use_save_dialog": true, "timeout_ms": 20000 },
         { "id": "s4", "action": "close_and_reopen_document", "filename": "wv_wps_roundtrip.docx", "reopen_mode": "hotkey", "timeout_ms": 20000 },
-        { "id": "s5", "action": "assert_document_contains_token", "token_ref": "doc_token", "filename": "wv_wps_roundtrip.docx", "timeout_ms": 15000 }
+        { "id": "s5", "action": "assert_document_contains_token", "token_ref": "doc_token", "filename": "wv_wps_roundtrip.docx", "verify_ui_readback": true, "timeout_ms": 15000 }
       ]
     }
   ]

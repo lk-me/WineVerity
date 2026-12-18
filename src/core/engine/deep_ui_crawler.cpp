@@ -1,0 +1,1316 @@
+#include "engine/deep_ui_crawler.h"
+
+#include "ai/privacy_guard.h"
+#include "parity/image_diff.h"
+#include "util/qt_compat.h"
+
+#include <QCryptographicHash>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QQueue>
+#include <QSet>
+#include <QThread>
+
+#include <algorithm>
+
+namespace wv {
+
+namespace {
+
+bool isExpandableRoleName(const QString &role) {
+    return role == QLatin1String("tab_item")
+        || role == QLatin1String("tab_bar")
+        || role == QLatin1String("menu")
+        || role == QLatin1String("dropdown_button")
+        || role == QLatin1String("split_button")
+        || role == QLatin1String("combo_box");
+}
+
+bool isRibbonOrMenuTab(const QString &role) {
+    return role == QLatin1String("tab_item") || role == QLatin1String("menu");
+}
+
+bool isBackstageTabName(const QString &name) {
+    const QString t = name.trimmed();
+    return t.compare(QStringLiteral("文件"), Qt::CaseInsensitive) == 0
+        || t.compare(QStringLiteral("File"), Qt::CaseInsensitive) == 0;
+}
+
+QString normalizeSig(const QString &winTitle, const QString &parentPath, const QString &role, const QString &name) {
+    return QStringLiteral("%1|%2|%3|%4")
+        .arg(winTitle.trimmed().toLower(),
+             parentPath.trimmed().toLower(),
+             role.trimmed().toLower(),
+             name.trimmed().toLower());
+}
+
+QString moduleNameForElement(const DiscoveredUiElement &el) {
+    if (el.role == QLatin1String("tab_item") || el.role == QLatin1String("menu")) {
+        return el.name.trimmed().isEmpty() ? QStringLiteral("顶层菜单") : el.name.trimmed();
+    }
+    if (!el.parentPath.trimmed().isEmpty()) {
+        const QStringList segs = el.parentPath.split(QStringLiteral(">"), wv::kSkipEmptyParts);
+        for (const QString &seg : segs) {
+            const QString t = seg.trimmed();
+            if (!t.isEmpty() && t != QLatin1String("顶部选项卡") && t != QLatin1String("功能区")) {
+                return t;
+            }
+        }
+        if (!segs.isEmpty()) {
+            return segs.first().trimmed();
+        }
+    }
+    return QStringLiteral("主界面控件");
+}
+
+CategoryId categoryForElement(const DiscoveredUiElement &el) {
+    const QString low = (el.fullPath + QLatin1Char(' ') + el.name).toLower();
+    if (low.contains(QLatin1String("视图")) || low.contains(QLatin1String("缩放"))
+        || low.contains(QLatin1String("view")) || low.contains(QLatin1String("zoom"))
+        || low.contains(QLatin1String("主题")) || low.contains(QLatin1String("样式"))
+        || low.contains(QLatin1String("颜色")) || low.contains(QLatin1String("图表"))
+        || low.contains(QLatin1String("布局")) || low.contains(QLatin1String("打印"))) {
+        return CategoryId::Render;
+    }
+    if (low.contains(QLatin1String("网络")) || low.contains(QLatin1String("云"))
+        || low.contains(QLatin1String("同步")) || low.contains(QLatin1String("更新"))
+        || low.contains(QLatin1String("链接")) || low.contains(QLatin1String("network"))
+        || low.contains(QLatin1String("http")) || low.contains(QLatin1String("share"))) {
+        return CategoryId::Network;
+    }
+    return CategoryId::Interaction;
+}
+
+QString stableHash8(const QString &key) {
+    return QString::fromLatin1(QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Sha256).toHex().left(8)).toUpper();
+}
+
+QString allocCaseId(const QString &prefix, const QString &seed, QSet<QString> &usedIds) {
+    const QString base = QStringLiteral("TC-UI-%1-%2").arg(prefix, stableHash8(seed));
+    if (!usedIds.contains(base)) {
+        usedIds.insert(base);
+        return base;
+    }
+    for (int i = 2; i < 10000; ++i) {
+        const QString cand = QStringLiteral("%1-%2").arg(base).arg(i);
+        if (!usedIds.contains(cand)) {
+            usedIds.insert(cand);
+            return cand;
+        }
+    }
+    return base;
+}
+
+QStringList parseShortcutTokens(const QString &hint) {
+    QStringList out;
+    if (hint.trimmed().isEmpty()) return out;
+    static const QSet<QString> kAllowed = {
+        QStringLiteral("Alt"), QStringLiteral("Ctrl"), QStringLiteral("Shift"), QStringLiteral("Super"),
+        QStringLiteral("Escape"), QStringLiteral("Return"), QStringLiteral("Tab"), QStringLiteral("Space"),
+        QStringLiteral("F1"), QStringLiteral("F2"), QStringLiteral("F3"), QStringLiteral("F4"),
+        QStringLiteral("F5"), QStringLiteral("F6"), QStringLiteral("F7"), QStringLiteral("F8"),
+        QStringLiteral("F9"), QStringLiteral("F10"), QStringLiteral("F11"), QStringLiteral("F12"),
+    };
+    for (QString tok : hint.split(QLatin1Char('+'), wv::kSkipEmptyParts)) {
+        tok = tok.trimmed();
+        if (tok.compare(QLatin1String("Ctrl"), Qt::CaseInsensitive) == 0) { out.append(QStringLiteral("Ctrl")); continue; }
+        if (tok.compare(QLatin1String("Alt"), Qt::CaseInsensitive) == 0) { out.append(QStringLiteral("Alt")); continue; }
+        if (tok.compare(QLatin1String("Shift"), Qt::CaseInsensitive) == 0) { out.append(QStringLiteral("Shift")); continue; }
+        if (tok.size() == 1 && tok[0].isLetterOrNumber()) { out.append(tok.toUpper()); continue; }
+        for (const QString &k : kAllowed) {
+            if (tok.compare(k, Qt::CaseInsensitive) == 0) {
+                out.append(k);
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+StepSpec makeClickStep(const QString &id, const UiNavStep &nav) {
+    StepSpec s;
+    s.id = id;
+    s.action = QStringLiteral("click");
+    QJsonObject p{
+        {"id", id},
+        {"action", s.action},
+        {"button", 1},
+        {"target_name", nav.name},
+        {"timeout_ms", 4000},
+    };
+    if (!nav.role.trimmed().isEmpty()) p.insert(QStringLiteral("target_role"), nav.role);
+    if (!nav.className.trimmed().isEmpty()) p.insert(QStringLiteral("target_class"), nav.className);
+    if (!nav.fullPath.trimmed().isEmpty()) p.insert(QStringLiteral("target_path"), nav.fullPath);
+    s.params = p;
+    return s;
+}
+
+StepSpec makeHotkeyStep(const QString &id, const QStringList &keys) {
+    QJsonArray kArr;
+    for (const QString &k : keys) kArr.append(k);
+    StepSpec s;
+    s.id = id;
+    s.action = QStringLiteral("hotkey");
+    s.params = QJsonObject{
+        {"id", id},
+        {"action", s.action},
+        {"target_window", QStringLiteral("main")},
+        {"keys", kArr},
+        {"timeout_ms", 3000},
+    };
+    return s;
+}
+
+StepSpec makeAssertNotBlankStep(const QString &id) {
+    StepSpec s;
+    s.id = id;
+    s.action = QStringLiteral("assert_frame_not_blank");
+    s.params = QJsonObject{
+        {"id", id},
+        {"action", s.action},
+        {"timeout_ms", 3000},
+    };
+    return s;
+}
+
+StepSpec makeAssertAliveStep(const QString &id) {
+    StepSpec s;
+    s.id = id;
+    s.action = QStringLiteral("assert_business_process_alive");
+    s.params = QJsonObject{
+        {"id", id},
+        {"action", s.action},
+        {"timeout_ms", 3000},
+    };
+    return s;
+}
+
+StepSpec makeAssertResponsiveStep(const QString &id) {
+    StepSpec s;
+    s.id = id;
+    s.action = QStringLiteral("assert_window_responsive");
+    s.params = QJsonObject{
+        {"id", id},
+        {"action", s.action},
+        {"target_window", QStringLiteral("main")},
+        {"timeout_ms", 5000},
+    };
+    return s;
+}
+
+StepSpec makeCaptureStep(const QString &id, const QString &tag) {
+    StepSpec s;
+    s.id = id;
+    s.action = QStringLiteral("capture_frame");
+    s.params = QJsonObject{
+        {"id", id},
+        {"action", s.action},
+        {"tag", tag},
+        {"timeout_ms", 4000},
+    };
+    return s;
+}
+
+StepSpec makeTypeTextStep(const QString &id, const QString &text) {
+    StepSpec s;
+    s.id = id;
+    s.action = QStringLiteral("type_text");
+    s.params = QJsonObject{
+        {"id", id},
+        {"action", s.action},
+        {"text", text},
+        {"timeout_ms", 3000},
+    };
+    return s;
+}
+
+StepSpec makeResizeStep(const QString &id, int width, int height) {
+    StepSpec s;
+    s.id = id;
+    s.action = QStringLiteral("resize_window");
+    s.params = QJsonObject{
+        {"id", id},
+        {"action", s.action},
+        {"width", width},
+        {"height", height},
+        {"timeout_ms", 4000},
+    };
+    return s;
+}
+
+QList<UiNavStep> ensureNavChain(const DiscoveredUiElement &el) {
+    if (!el.navigationChain.isEmpty()) return el.navigationChain;
+    UiNavStep leaf;
+    leaf.name = el.name;
+    leaf.role = el.role;
+    leaf.className = el.className;
+    leaf.fullPath = el.fullPath;
+    leaf.lastRect = el.rect;
+    return {leaf};
+}
+
+bool locateNodeInSnapshot(const ControlTreeSnapshot &snap, const UiNavStep &nav, ControlNode *out) {
+    for (const auto &w : snap.windows) {
+        for (const auto &c : w.controls) {
+            if (!c.isSafeInteractive()) continue;
+            if (!nav.fullPath.isEmpty() && c.fullUiPath().compare(nav.fullPath, Qt::CaseInsensitive) == 0) {
+                if (out) *out = c;
+                return true;
+            }
+        }
+    }
+    for (const auto &w : snap.windows) {
+        for (const auto &c : w.controls) {
+            if (!c.isSafeInteractive()) continue;
+            if (c.name.trimmed().compare(nav.name.trimmed(), Qt::CaseInsensitive) == 0
+                && (nav.role.isEmpty() || c.role.compare(nav.role, Qt::CaseInsensitive) == 0)) {
+                if (out) *out = c;
+                return true;
+            }
+        }
+    }
+    // 3rd fallback for OCR nodes whose inferred role band can shift slightly between frames
+    const ControlNode *uniqueByName = nullptr;
+    int nameHits = 0;
+    for (const auto &w : snap.windows) {
+        for (const auto &c : w.controls) {
+            if (!c.isSafeInteractive()) continue;
+            if (c.name.trimmed().compare(nav.name.trimmed(), Qt::CaseInsensitive) == 0) {
+                uniqueByName = &c;
+                ++nameHits;
+            }
+        }
+    }
+    if (nameHits == 1 && uniqueByName) {
+        if (out) *out = *uniqueByName;
+        return true;
+    }
+    return false;
+}
+
+bool appendValidatedCase(const TestCaseSpec &spec,
+                         const ActionRegistry &registry,
+                         QList<TestCaseSpec> &out,
+                         QMap<QString, int> *byModuleOut,
+                         const QString &modName,
+                         int maxCases) {
+    if (out.size() >= maxCases) return false;
+    TestCaseSpec validated;
+    QList<ValidationError> errs;
+    if (!PlanCompiler::parseCaseJson(spec.toJson(), &validated, &errs, &registry)) {
+        return false;
+    }
+    out.append(validated);
+    if (byModuleOut) (*byModuleOut)[modName] += 1;
+    return true;
+}
+
+} // namespace
+
+QJsonObject UiNavStep::toJson() const {
+    return QJsonObject{
+        {"name", name},
+        {"role", role},
+        {"class_name", className},
+        {"full_path", fullPath},
+        {"rect", QJsonArray{lastRect.x(), lastRect.y(), lastRect.width(), lastRect.height()}},
+    };
+}
+
+QJsonObject DiscoveredUiElement::toJson() const {
+    QJsonArray chain;
+    for (const auto &s : navigationChain) chain.append(s.toJson());
+    return QJsonObject{
+        {"signature", signature},
+        {"window_title", windowTitle},
+        {"name", name},
+        {"role", role},
+        {"class_name", className},
+        {"source_layer", sourceLayer},
+        {"parent_path", parentPath},
+        {"full_path", fullPath},
+        {"shortcut_hint", shortcutHint},
+        {"rect", QJsonArray{rect.x(), rect.y(), rect.width(), rect.height()}},
+        {"depth", depth},
+        {"expandable", expandable},
+        {"expanded_during_crawl", expandedDuringCrawl},
+        {"navigation_chain", chain},
+    };
+}
+
+QJsonObject DeepCrawlResult::toTreeJson() const {
+    QJsonArray els;
+    for (const auto &e : elements) els.append(e.toJson());
+    QJsonObject byMod;
+    for (auto it = authoredByModule.constBegin(); it != authoredByModule.constEnd(); ++it) {
+        byMod.insert(it.key(), it.value());
+    }
+    return QJsonObject{
+        {"schema_version", QStringLiteral("0.2")},
+        {"ok", ok},
+        {"stopped_early", stoppedEarly},
+        {"stopped_reason", stoppedReason},
+        {"depth_reached", depthReached},
+        {"total_controls_discovered", totalControlsDiscovered},
+        {"subitems_discovered", subitemsDiscovered},
+        {"tabs_expanded", tabsExpanded},
+        {"dropdowns_expanded", dropdownsExpanded},
+        {"authored_cases_count", authoredCases.size()},
+        {"executed_cases_count", executedCases.size()},
+        {"authored_by_module", byMod},
+        {"elements", els},
+    };
+}
+
+QList<TestCaseSpec> DeepUiCrawler::authorCasesFromElements(const QList<DiscoveredUiElement> &elements,
+                                                           const QString &targetPlatform,
+                                                           const ActionRegistry &registry,
+                                                           const QSet<QString> &reservedIds,
+                                                           int maxCases,
+                                                           bool includeMultiDimensionVariants,
+                                                           QMap<QString, int> *byModuleOut) {
+    if (byModuleOut) byModuleOut->clear();
+    QList<TestCaseSpec> out;
+    if (elements.isEmpty() || maxCases <= 0) return out;
+
+    QSet<QString> usedIds = reservedIds;
+    const int cap = std::max(1, maxCases);
+    out.reserve(std::min(cap, elements.size() * 6));
+
+    auto makeBaseCase = [&](const QString &caseId,
+                            const QString &name,
+                            CategoryId cat,
+                            Severity sev,
+                            const QStringList &reqCaps,
+                            const QList<StepSpec> &steps) {
+        TestCaseSpec tc;
+        tc.caseId = caseId;
+        tc.name = name;
+        tc.category = cat;
+        tc.severity = sev;
+        tc.required = false;
+        tc.intensity = Intensity::Low; // Strictly LOW-replayable (Section 9.1)
+        tc.source = CaseSource::AiRuntimeExpanded;
+        tc.parentEventId = 0;
+        tc.dependsOn = QStringList{QStringLiteral("BASE-02")};
+        tc.platforms = QStringList{targetPlatform.isEmpty() ? QStringLiteral("WINE") : targetPlatform};
+        tc.requiresCaps = reqCaps;
+        tc.preconditions = QStringList{QStringLiteral("APP_BUSINESS_READY")};
+        tc.steps = steps;
+        return tc;
+    };
+
+    // Group elements by parent path so we can also synthesize sibling/workflow combinations
+    QMap<QString, QList<int>> siblingGroups;
+    for (int i = 0; i < elements.size(); ++i) {
+        const QString grpKey = elements[i].parentPath.trimmed().isEmpty()
+                                   ? QStringLiteral("<ROOT>")
+                                   : elements[i].parentPath.trimmed();
+        siblingGroups[grpKey].append(i);
+    }
+
+    // Pass 1: Direct functional invocation for EVERY discovered visible button, tab, menu, and nested sub-item
+    for (const DiscoveredUiElement &el : elements) {
+        if (out.size() >= cap) break;
+        const QString mod = moduleNameForElement(el);
+        const CategoryId cat = categoryForElement(el);
+        const QString dispPath = el.fullPath.isEmpty() ? el.name : el.fullPath;
+        const QList<UiNavStep> chain = ensureNavChain(el);
+
+        QList<StepSpec> steps;
+        int sid = 1;
+        for (const auto &nav : chain) {
+            steps.append(makeClickStep(QStringLiteral("s%1").arg(sid++), nav));
+        }
+        steps.append(makeAssertNotBlankStep(QStringLiteral("s%1").arg(sid++)));
+        steps.append(makeHotkeyStep(QStringLiteral("s%1").arg(sid++), {QStringLiteral("Escape")}));
+
+        const QString cid = allocCaseId(QStringLiteral("INV"), QStringLiteral("invoke|%1|%2").arg(dispPath, el.role), usedIds);
+        const Severity sev = (el.depth >= 2 || el.expandable) ? Severity::P1 : Severity::P2;
+        const TestCaseSpec tc = makeBaseCase(
+            cid,
+            QStringLiteral("[%1] 控件直达交互验证：%2 (%3)").arg(mod, dispPath, el.role),
+            cat,
+            sev,
+            {QStringLiteral("pointer"), QStringLiteral("display_capture"), QStringLiteral("keyboard"), QStringLiteral("window_match")},
+            steps);
+        (void)appendValidatedCase(tc, registry, out, byModuleOut, mod, cap);
+    }
+
+    if (!includeMultiDimensionVariants || out.size() >= cap) {
+        return out;
+    }
+
+    // Pass 2: Expand/Dismiss & Visual Rendering roundtrip for expandable controls, tabs, dropdowns, sub-items
+    for (const DiscoveredUiElement &el : elements) {
+        if (out.size() >= cap) break;
+        const QString mod = moduleNameForElement(el);
+        const QString dispPath = el.fullPath.isEmpty() ? el.name : el.fullPath;
+        const QList<UiNavStep> chain = ensureNavChain(el);
+
+        // 2a. Expand/dismiss or focus/restore roundtrip
+        {
+            QList<StepSpec> steps;
+            int sid = 1;
+            for (const auto &nav : chain) {
+                steps.append(makeClickStep(QStringLiteral("s%1").arg(sid++), nav));
+            }
+            steps.append(makeCaptureStep(QStringLiteral("s%1").arg(sid++),
+                                         QStringLiteral("ui_rt_%1").arg(stableHash8(dispPath).toLower())));
+            steps.append(makeHotkeyStep(QStringLiteral("s%1").arg(sid++), {QStringLiteral("Escape")}));
+            steps.append(makeHotkeyStep(QStringLiteral("s%1").arg(sid++), {QStringLiteral("Escape")}));
+            steps.append(makeAssertNotBlankStep(QStringLiteral("s%1").arg(sid++)));
+            steps.append(makeAssertResponsiveStep(QStringLiteral("s%1").arg(sid++)));
+
+            const QString cid = allocCaseId(QStringLiteral("RND"), QStringLiteral("roundtrip|%1|%2").arg(dispPath, el.role), usedIds);
+            const QString label = el.expandable
+                ? QStringLiteral("[%1] 展开与 Esc 收起渲染闭环：%2").arg(mod, dispPath)
+                : QStringLiteral("[%1] 触发后界面重绘与响应闭环：%2").arg(mod, dispPath);
+            const TestCaseSpec tc = makeBaseCase(
+                cid, label, CategoryId::Render, Severity::P2,
+                {QStringLiteral("pointer"), QStringLiteral("display_capture"), QStringLiteral("keyboard"), QStringLiteral("window_match")},
+                steps);
+            (void)appendValidatedCase(tc, registry, out, byModuleOut, mod, cap);
+        }
+
+        if (out.size() >= cap) break;
+
+        // 2b. Undo/Redo state preservation variant (especially valuable for edit/insert/table/column/format sub-items)
+        {
+            QList<StepSpec> steps;
+            int sid = 1;
+            for (const auto &nav : chain) {
+                steps.append(makeClickStep(QStringLiteral("s%1").arg(sid++), nav));
+            }
+            steps.append(makeHotkeyStep(QStringLiteral("s%1").arg(sid++), {QStringLiteral("Escape")}));
+            steps.append(makeHotkeyStep(QStringLiteral("s%1").arg(sid++), {QStringLiteral("Ctrl"), QStringLiteral("Z")}));
+            steps.append(makeHotkeyStep(QStringLiteral("s%1").arg(sid++), {QStringLiteral("Ctrl"), QStringLiteral("Y")}));
+            steps.append(makeAssertNotBlankStep(QStringLiteral("s%1").arg(sid++)));
+            steps.append(makeAssertAliveStep(QStringLiteral("s%1").arg(sid++)));
+
+            const QString cid = allocCaseId(QStringLiteral("UND"), QStringLiteral("undo|%1|%2").arg(dispPath, el.role), usedIds);
+            const TestCaseSpec tc = makeBaseCase(
+                cid,
+                QStringLiteral("[%1] 执行后撤销/重做状态恢复：%2").arg(mod, dispPath),
+                CategoryId::Interaction,
+                Severity::P2,
+                {QStringLiteral("pointer"), QStringLiteral("keyboard"), QStringLiteral("window_match"), QStringLiteral("display_capture"), QStringLiteral("process_monitor")},
+                steps);
+            (void)appendValidatedCase(tc, registry, out, byModuleOut, mod, cap);
+        }
+    }
+
+    if (out.size() >= cap) return out;
+
+    // Pass 3: Keyboard navigation / shortcut & repeated-trigger stability for every discovered element
+    for (const DiscoveredUiElement &el : elements) {
+        if (out.size() >= cap) break;
+        const QString mod = moduleNameForElement(el);
+        const QString dispPath = el.fullPath.isEmpty() ? el.name : el.fullPath;
+        const QList<UiNavStep> chain = ensureNavChain(el);
+
+        // 3a. Repeated double-invoke stability & zero-ANR boundary
+        {
+            QList<StepSpec> steps;
+            int sid = 1;
+            for (int rep = 0; rep < 2; ++rep) {
+                for (const auto &nav : chain) {
+                    steps.append(makeClickStep(QStringLiteral("s%1").arg(sid++), nav));
+                }
+                steps.append(makeHotkeyStep(QStringLiteral("s%1").arg(sid++), {QStringLiteral("Escape")}));
+            }
+            steps.append(makeAssertNotBlankStep(QStringLiteral("s%1").arg(sid++)));
+            steps.append(makeAssertAliveStep(QStringLiteral("s%1").arg(sid++)));
+
+            const QString cid = allocCaseId(QStringLiteral("REP"), QStringLiteral("repeat|%1|%2").arg(dispPath, el.role), usedIds);
+            const TestCaseSpec tc = makeBaseCase(
+                cid,
+                QStringLiteral("[%1] 连续重复触发无异常与存活校验：%2").arg(mod, dispPath),
+                CategoryId::Lifecycle,
+                Severity::P2,
+                {QStringLiteral("pointer"), QStringLiteral("keyboard"), QStringLiteral("window_match"), QStringLiteral("display_capture"), QStringLiteral("process_monitor")},
+                steps);
+            (void)appendValidatedCase(tc, registry, out, byModuleOut, mod, cap);
+        }
+
+        if (out.size() >= cap) break;
+
+        // 3b. Keyboard focus / shortcut activation variant
+        {
+            const QStringList scKeys = parseShortcutTokens(el.shortcutHint);
+            QList<StepSpec> steps;
+            int sid = 1;
+            if (!scKeys.isEmpty()) {
+                steps.append(makeHotkeyStep(QStringLiteral("s%1").arg(sid++), scKeys));
+            } else {
+                for (const auto &nav : chain) {
+                    steps.append(makeClickStep(QStringLiteral("s%1").arg(sid++), nav));
+                }
+                steps.append(makeHotkeyStep(QStringLiteral("s%1").arg(sid++), {QStringLiteral("Tab")}));
+                steps.append(makeHotkeyStep(QStringLiteral("s%1").arg(sid++), {QStringLiteral("Shift"), QStringLiteral("Tab")}));
+            }
+            steps.append(makeHotkeyStep(QStringLiteral("s%1").arg(sid++), {QStringLiteral("Escape")}));
+            steps.append(makeAssertNotBlankStep(QStringLiteral("s%1").arg(sid++)));
+
+            const QString cid = allocCaseId(QStringLiteral("KEY"), QStringLiteral("keynav|%1|%2").arg(dispPath, el.role), usedIds);
+            const QString title = !scKeys.isEmpty()
+                ? QStringLiteral("[%1] 快捷键直达与恢复校验：%2 (%3)").arg(mod, dispPath, el.shortcutHint)
+                : QStringLiteral("[%1] 键盘焦点切换与回退校验：%2").arg(mod, dispPath);
+            QStringList caps{QStringLiteral("keyboard"), QStringLiteral("window_match"), QStringLiteral("display_capture")};
+            if (scKeys.isEmpty()) caps.prepend(QStringLiteral("pointer"));
+            const TestCaseSpec tc = makeBaseCase(cid, title, CategoryId::Interaction, Severity::P3, caps, steps);
+            (void)appendValidatedCase(tc, registry, out, byModuleOut, mod, cap);
+        }
+    }
+
+    if (out.size() >= cap) return out;
+
+    // Pass 4: Data-input + control interaction roundtrip (type sample text -> invoke control -> Escape -> Undo)
+    for (const DiscoveredUiElement &el : elements) {
+        if (out.size() >= cap) break;
+        const QString mod = moduleNameForElement(el);
+        const QString dispPath = el.fullPath.isEmpty() ? el.name : el.fullPath;
+        const QList<UiNavStep> chain = ensureNavChain(el);
+
+        QList<StepSpec> steps;
+        int sid = 1;
+        steps.append(makeTypeTextStep(QStringLiteral("s%1").arg(sid++), QStringLiteral("WV_UI_Test_2026")));
+        for (const auto &nav : chain) {
+            steps.append(makeClickStep(QStringLiteral("s%1").arg(sid++), nav));
+        }
+        steps.append(makeHotkeyStep(QStringLiteral("s%1").arg(sid++), {QStringLiteral("Escape")}));
+        steps.append(makeHotkeyStep(QStringLiteral("s%1").arg(sid++), {QStringLiteral("Ctrl"), QStringLiteral("Z")}));
+        steps.append(makeAssertNotBlankStep(QStringLiteral("s%1").arg(sid++)));
+        steps.append(makeAssertAliveStep(QStringLiteral("s%1").arg(sid++)));
+
+        const QString cid = allocCaseId(QStringLiteral("DAT"), QStringLiteral("datainput|%1|%2").arg(dispPath, el.role), usedIds);
+        const TestCaseSpec tc = makeBaseCase(
+            cid,
+            QStringLiteral("[%1] 文本输入后控件联动与撤销校验：%2").arg(mod, dispPath),
+            CategoryId::Interaction,
+            Severity::P2,
+            {QStringLiteral("pointer"), QStringLiteral("keyboard"), QStringLiteral("window_match"), QStringLiteral("display_capture"), QStringLiteral("process_monitor")},
+            steps);
+        (void)appendValidatedCase(tc, registry, out, byModuleOut, mod, cap);
+    }
+
+    if (out.size() >= cap) return out;
+
+    // Pass 5: Window resize & layout redraw consistency after invoking each discovered control
+    for (const DiscoveredUiElement &el : elements) {
+        if (out.size() >= cap) break;
+        const QString mod = moduleNameForElement(el);
+        const QString dispPath = el.fullPath.isEmpty() ? el.name : el.fullPath;
+        const QList<UiNavStep> chain = ensureNavChain(el);
+
+        QList<StepSpec> steps;
+        int sid = 1;
+        steps.append(makeResizeStep(QStringLiteral("s%1").arg(sid++), 1024, 700));
+        for (const auto &nav : chain) {
+            steps.append(makeClickStep(QStringLiteral("s%1").arg(sid++), nav));
+        }
+        steps.append(makeHotkeyStep(QStringLiteral("s%1").arg(sid++), {QStringLiteral("Escape")}));
+        steps.append(makeResizeStep(QStringLiteral("s%1").arg(sid++), 1280, 800));
+        steps.append(makeAssertNotBlankStep(QStringLiteral("s%1").arg(sid++)));
+        steps.append(makeAssertResponsiveStep(QStringLiteral("s%1").arg(sid++)));
+
+        const QString cid = allocCaseId(QStringLiteral("RSZ"), QStringLiteral("resize|%1|%2").arg(dispPath, el.role), usedIds);
+        const TestCaseSpec tc = makeBaseCase(
+            cid,
+            QStringLiteral("[%1] 窗口缩放自适应与控件重绘校验：%2").arg(mod, dispPath),
+            CategoryId::Render,
+            Severity::P3,
+            {QStringLiteral("window_control"), QStringLiteral("pointer"), QStringLiteral("keyboard"), QStringLiteral("window_match"), QStringLiteral("display_capture")},
+            steps);
+        (void)appendValidatedCase(tc, registry, out, byModuleOut, mod, cap);
+    }
+
+    if (out.size() >= cap) return out;
+
+    auto appendPairCase = [&](const QString &prefix,
+                              const QString &title,
+                              const QString &mod,
+                              const DiscoveredUiElement &a,
+                              const DiscoveredUiElement &b) -> bool {
+        if (out.size() >= cap) return false;
+        const QList<UiNavStep> chainA = ensureNavChain(a);
+        const QList<UiNavStep> chainB = ensureNavChain(b);
+        QList<StepSpec> steps;
+        int sid = 1;
+        for (const auto &nav : chainA) steps.append(makeClickStep(QStringLiteral("s%1").arg(sid++), nav));
+        steps.append(makeHotkeyStep(QStringLiteral("s%1").arg(sid++), {QStringLiteral("Escape")}));
+        for (const auto &nav : chainB) steps.append(makeClickStep(QStringLiteral("s%1").arg(sid++), nav));
+        steps.append(makeHotkeyStep(QStringLiteral("s%1").arg(sid++), {QStringLiteral("Escape")}));
+        steps.append(makeAssertNotBlankStep(QStringLiteral("s%1").arg(sid++)));
+        steps.append(makeAssertAliveStep(QStringLiteral("s%1").arg(sid++)));
+
+        const QString cid = allocCaseId(prefix,
+                                        QStringLiteral("%1|%2|%3").arg(prefix, a.fullPath, b.fullPath),
+                                        usedIds);
+        const TestCaseSpec tc = makeBaseCase(
+            cid,
+            title,
+            CategoryId::Interaction,
+            Severity::P2,
+            {QStringLiteral("pointer"), QStringLiteral("keyboard"), QStringLiteral("window_match"), QStringLiteral("display_capture"), QStringLiteral("process_monitor")},
+            steps);
+        return appendValidatedCase(tc, registry, out, byModuleOut, mod, cap);
+    };
+
+    // Pass 6: Sibling workflow combinations within each submenu / ribbon group (e.g. 插入表格 -> 插入列 -> 合并单元格)
+    for (auto it = siblingGroups.constBegin(); it != siblingGroups.constEnd() && out.size() < cap; ++it) {
+        const QList<int> &idxs = it.value();
+        if (idxs.size() < 2) continue;
+        for (int i = 0; i + 1 < idxs.size() && out.size() < cap; ++i) {
+            const DiscoveredUiElement &a = elements[idxs[i]];
+            const DiscoveredUiElement &b = elements[idxs[i + 1]];
+            const QString mod = moduleNameForElement(a);
+            (void)appendPairCase(QStringLiteral("CMB"),
+                                 QStringLiteral("[%1] 同组联动组合验证：%2 → %3").arg(mod, a.name, b.name),
+                                 mod, a, b);
+        }
+    }
+
+    // Pass 6b: Extended intra-group ordered pairs for complex multi-control suites (>= 25 controls)
+    if (elements.size() >= 25 && out.size() < cap) {
+        for (auto it = siblingGroups.constBegin(); it != siblingGroups.constEnd() && out.size() < cap; ++it) {
+            const QList<int> &idxs = it.value();
+            const int lim = std::min(idxs.size(), 18);
+            if (lim < 3) continue;
+            for (int i = 0; i < lim && out.size() < cap; ++i) {
+                for (int j = i + 2; j < lim && out.size() < cap; ++j) {
+                    const DiscoveredUiElement &a = elements[idxs[i]];
+                    const DiscoveredUiElement &b = elements[idxs[j]];
+                    const QString mod = moduleNameForElement(a);
+                    (void)appendPairCase(QStringLiteral("CMB"),
+                                         QStringLiteral("[%1] 组内交叉联动验证：%2 → %3").arg(mod, a.name, b.name),
+                                         mod, a, b);
+                }
+            }
+        }
+    }
+
+    // Pass 7: Cross-module / cross-tab end-to-end business workflow combinations for large office/productivity suites
+    // (Activates only when >= 30 genuine visible controls are discovered, so compact utilities never get bloated.)
+    if (elements.size() >= 30 && out.size() < cap) {
+        QMap<QString, QList<int>> moduleGroups;
+        for (int i = 0; i < elements.size(); ++i) {
+            moduleGroups[moduleNameForElement(elements[i])].append(i);
+        }
+        const QStringList modKeys = moduleGroups.keys();
+        if (modKeys.size() >= 2) {
+            int maxModLen = 0;
+            for (const QString &mk : modKeys) {
+                maxModLen = std::max(maxModLen, moduleGroups[mk].size());
+            }
+            // Round-robin over (offsetA, offsetB) across all distinct module pairs so coverage stays balanced
+            for (int oa = 0; oa < maxModLen && out.size() < cap; ++oa) {
+                for (int ob = 0; ob < maxModLen && out.size() < cap; ++ob) {
+                    for (int m1 = 0; m1 < modKeys.size() && out.size() < cap; ++m1) {
+                        const QList<int> &g1 = moduleGroups[modKeys[m1]];
+                        if (oa >= g1.size()) continue;
+                        for (int m2 = m1 + 1; m2 < modKeys.size() && out.size() < cap; ++m2) {
+                            const QList<int> &g2 = moduleGroups[modKeys[m2]];
+                            if (ob >= g2.size()) continue;
+                            const DiscoveredUiElement &a = elements[g1[oa]];
+                            const DiscoveredUiElement &b = elements[g2[ob]];
+                            const QString modLabel = QStringLiteral("跨模块流程(%1→%2)").arg(modKeys[m1], modKeys[m2]);
+                            (void)appendPairCase(
+                                QStringLiteral("XMOD"),
+                                QStringLiteral("[跨模块联动] %1:%2 → %3:%4").arg(modKeys[m1], a.name, modKeys[m2], b.name),
+                                modLabel, a, b);
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback when rich UI controls sit inside a single top-level toolbar/module
+        if (out.size() < cap) {
+            const int n = elements.size();
+            for (int stride = 2; stride < n && out.size() < cap; ++stride) {
+                for (int i = 0; i + stride < n && out.size() < cap; ++i) {
+                    const DiscoveredUiElement &a = elements[i];
+                    const DiscoveredUiElement &b = elements[i + stride];
+                    if (a.signature == b.signature) continue;
+                    const QString mod = moduleNameForElement(a);
+                    (void)appendPairCase(
+                        QStringLiteral("XMOD"),
+                        QStringLiteral("[%1] 复合操作流验证：%2 → %3").arg(mod, a.name, b.name),
+                        mod, a, b);
+                }
+            }
+        }
+    }
+
+    return out;
+}
+
+DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
+                                              RunRecorder &recorder,
+                                              const CaseExecutor &caseExecutor,
+                                              AiGateway *aiGateway,
+                                              const DeepCrawlOptions &opts,
+                                              ProgressCallback onProgress) {
+    DeepCrawlResult res;
+    auto notify = [&](int pct, const QString &detail) {
+        if (onProgress) onProgress(pct, detail);
+    };
+
+    IDisplayDriver *display = session.display();
+    if (!display || !session.mainWindowReady || session.mainWindow.windowId == 0) {
+        res.stoppedEarly = true;
+        res.stoppedReason = QStringLiteral("NO_MAIN_WINDOW");
+        return res;
+    }
+
+    IControlProbe *probe = session.controlProbe();
+    if (!probe || !probe->isAvailable()) {
+        res.stoppedEarly = true;
+        res.stoppedReason = QStringLiteral("CONTROL_PROBE_UNAVAILABLE");
+        recorder.recordWarning(QStringLiteral("Deep UI crawl skipped: Win32/MSAA control probe unavailable"));
+        return res;
+    }
+
+    // 1. Probe root UI snapshot (HWND + Win32 HMENU recursive menus + MSAA Ribbon/Toolbar)
+    notify(5, QStringLiteral("正在抓取登录后主窗口完整控件树（HWND / 菜单栏 / MSAA Ribbon）..."));
+    const ControlTreeSnapshot rootTree = probe->probe(session, 8000);
+    if (!rootTree.valid) {
+        res.stoppedEarly = true;
+        res.stoppedReason = QStringLiteral("CONTROL_PROBE_FAILED");
+        recorder.recordWarning(QStringLiteral("Deep UI crawl failed initial probe: %1").arg(rootTree.error));
+        return res;
+    }
+
+    const PrivacyCheckResult rootPriv = PrivacyGuard::checkScreenContext(session.mainWindow.title, &rootTree);
+    if (!rootPriv.safeToSend) {
+        res.stoppedEarly = true;
+        res.stoppedReason = QStringLiteral("PRIVACY_BLOCKED");
+        recorder.recordWarning(QStringLiteral("Deep UI crawl halted on sensitive screen: %1").arg(rootPriv.blockReason));
+        return res;
+    }
+
+    QHash<QString, int> sigToIdx;
+    QQueue<int> tabExpandQueue;
+    QQueue<int> subExpandQueue;
+    QQueue<int> backstageTabQueue;
+    QSet<QString> rootBaselineSigs;
+
+    auto registerSnapshotNodes = [&](const ControlTreeSnapshot &snap,
+                                     const QString &parentPrefix,
+                                     const QList<UiNavStep> &parentChain,
+                                     int baseDepth,
+                                     bool onlyNewlyRevealed) -> int {
+        int addedCount = 0;
+        for (const auto &w : snap.windows) {
+            for (const auto &c : w.controls) {
+                if (!c.isCatalogableUiNode()) continue;
+                // Top-level Ribbon tabs live at depth 1; never nest them under another tab/dropdown
+                if (onlyNewlyRevealed
+                    && (c.role == QLatin1String("tab_item")
+                        || c.parentPath.trimmed() == QLatin1String("顶部选项卡"))) {
+                    continue;
+                }
+                QString effParent = c.parentPath.trimmed();
+                if (effParent.isEmpty()) {
+                    effParent = parentPrefix;
+                } else if (!parentPrefix.isEmpty()
+                           && !effParent.startsWith(parentPrefix, Qt::CaseInsensitive)) {
+                    effParent = parentPrefix + QStringLiteral(" > ") + effParent;
+                }
+                const QString effFull = effParent.isEmpty()
+                                            ? c.name.trimmed()
+                                            : (effParent + QStringLiteral(" > ") + c.name.trimmed());
+                const QString rawSig = normalizeSig(w.title, c.parentPath, c.role, c.name);
+                if (onlyNewlyRevealed && rootBaselineSigs.contains(rawSig)) {
+                    continue;
+                }
+                const QString fullSig = normalizeSig(w.title, effParent, c.role, c.name);
+                if (sigToIdx.contains(fullSig)) {
+                    continue;
+                }
+
+                DiscoveredUiElement el;
+                el.signature = fullSig;
+                el.windowTitle = w.title;
+                el.name = c.name.trimmed();
+                el.role = c.role;
+                el.className = c.className;
+                el.sourceLayer = c.sourceLayer;
+                el.parentPath = effParent;
+                el.fullPath = effFull;
+                el.shortcutHint = c.shortcutHint;
+                el.rect = c.rect;
+                el.depth = std::max(baseDepth, std::max(1, c.depth));
+                el.expandable = c.expandable || isExpandableRoleName(c.role);
+
+                el.navigationChain = parentChain;
+                UiNavStep selfNav;
+                selfNav.name = el.name;
+                selfNav.role = el.role;
+                selfNav.className = el.className;
+                selfNav.fullPath = el.fullPath;
+                selfNav.lastRect = el.rect;
+                el.navigationChain.append(selfNav);
+
+                const int idx = res.elements.size();
+                res.elements.append(el);
+                sigToIdx.insert(fullSig, idx);
+                if (!onlyNewlyRevealed) {
+                    rootBaselineSigs.insert(rawSig);
+                }
+                res.depthReached = std::max(res.depthReached, el.depth);
+                if (el.depth >= 2 || !el.parentPath.isEmpty()) {
+                    res.subitemsDiscovered += 1;
+                }
+                addedCount += 1;
+
+                if (c.isSafeInteractive() && el.expandable && el.depth < opts.maxCrawlDepth) {
+                    if (isRibbonOrMenuTab(el.role) && el.depth == 1) {
+                        if (isBackstageTabName(el.name)) backstageTabQueue.enqueue(idx);
+                        else tabExpandQueue.enqueue(idx);
+                    } else {
+                        subExpandQueue.enqueue(idx);
+                    }
+                }
+            }
+        }
+        return addedCount;
+    };
+
+    (void)registerSnapshotNodes(rootTree, {}, {}, 1, false);
+    res.totalControlsDiscovered = res.elements.size();
+
+    // 2. Recursive prioritized BFS expansion:
+    //    (a) Regular Ribbon/Menu tabs first -> exposes full toolbar commands across all tabs quickly;
+    //    (b) Dropdown/split/combo buttons next (reusing active tab cache to avoid redundant clicks/probes);
+    //    (c) Backstage ("文件"/"File") tab last, cleanly unwound with double-Escape.
+    const int maxExpands = std::max(0, opts.maxExpandClicks);
+    int expandClicks = 0;
+    QElapsedTimer crawlTimer;
+    crawlTimer.start();
+
+    ControlTreeSnapshot currentSnap = rootTree;
+    QHash<QString, ControlTreeSnapshot> tabSnapshots;
+    QString currentActiveTabName;
+    bool popupMightBeOpen = false;
+
+    auto dismissTransientPopups = [&](int presses = 1) {
+        for (int i = 0; i < presses; ++i) {
+            (void)display->sendKeyCombo({QStringLiteral("Escape")}, session.mainWindow.windowId, session.options().cancelFlag);
+            if (opts.postClickSettleMs > 0) {
+                QThread::msleep(static_cast<unsigned long>(std::min(opts.postClickSettleMs / 2, 100)));
+            }
+        }
+        popupMightBeOpen = false;
+    };
+
+    auto dequeueNext = [&]() -> int {
+        if (!tabExpandQueue.isEmpty()) return tabExpandQueue.dequeue();
+        if (!subExpandQueue.isEmpty()) return subExpandQueue.dequeue();
+        if (!backstageTabQueue.isEmpty()) return backstageTabQueue.dequeue();
+        return -1;
+    };
+
+    while (expandClicks < maxExpands) {
+        if (session.isCancelled()) {
+            session.result().runStatus = RunStatus::Cancelled;
+            res.stoppedEarly = true;
+            res.stoppedReason = QStringLiteral("CANCELLED");
+            break;
+        }
+        if (opts.postClickSettleMs > 0 && opts.maxCrawlDurationMs > 0
+            && crawlTimer.elapsed() >= opts.maxCrawlDurationMs) {
+            recorder.recordEvent(QStringLiteral("deep_crawl"), {}, {}, QStringLiteral("CRAWL_TIME_BUDGET_REACHED"), {},
+                                 QStringLiteral("Reached %1 ms live crawl budget with %2 discovered controls; proceeding to case authoring")
+                                     .arg(opts.maxCrawlDurationMs).arg(res.elements.size()));
+            break;
+        }
+
+        const int curIdx = dequeueNext();
+        if (curIdx < 0) break;
+        if (curIdx >= res.elements.size()) continue;
+        // Copy chain because res.elements may reallocate during registration
+        const DiscoveredUiElement curCopy = res.elements[curIdx];
+        if (curCopy.expandedDuringCrawl || curCopy.depth >= opts.maxCrawlDepth) continue;
+        res.elements[curIdx].expandedDuringCrawl = true;
+
+        notify(10 + std::min(55, (expandClicks * 55) / std::max(1, maxExpands)),
+               QStringLiteral("正在展开控件子项 [%1]：%2（已发现 %3 个控件/子项）")
+                   .arg(expandClicks + 1)
+                   .arg(curCopy.fullPath)
+                   .arg(res.elements.size()));
+
+        if (popupMightBeOpen) {
+            dismissTransientPopups(1);
+        }
+        (void)display->activateWindow(session.mainWindow.windowId);
+
+        int startStep = 0;
+        ControlTreeSnapshot liveSnap = currentSnap;
+        if (curCopy.navigationChain.size() >= 2
+            && isRibbonOrMenuTab(curCopy.navigationChain.first().role)
+            && !currentActiveTabName.isEmpty()
+            && curCopy.navigationChain.first().name.compare(currentActiveTabName, Qt::CaseInsensitive) == 0
+            && tabSnapshots.contains(currentActiveTabName)) {
+            const ControlTreeSnapshot &cachedTabSnap = tabSnapshots[currentActiveTabName];
+            ControlNode probeTarget;
+            if (locateNodeInSnapshot(cachedTabSnap, curCopy.navigationChain[1], &probeTarget)) {
+                liveSnap = cachedTabSnap;
+                startStep = 1;
+            }
+        }
+
+        bool chainOk = true;
+        for (int sIdx = startStep; sIdx < curCopy.navigationChain.size(); ++sIdx) {
+            const UiNavStep &step = curCopy.navigationChain[sIdx];
+            if (!liveSnap.valid) {
+                liveSnap = probe->probe(session, 5000);
+            }
+            if (!liveSnap.valid) {
+                chainOk = false;
+                break;
+            }
+            ControlNode target;
+            bool found = locateNodeInSnapshot(liveSnap, step, &target);
+            if (!found && sIdx == 0) {
+                found = locateNodeInSnapshot(rootTree, step, &target);
+            }
+            if (!found) {
+                liveSnap = probe->probe(session, 5000);
+                if (liveSnap.valid) {
+                    found = locateNodeInSnapshot(liveSnap, step, &target);
+                }
+            }
+            if (!found || target.sensitive || target.destructive || !target.rect.isValid()) {
+                chainOk = false;
+                break;
+            }
+            if (!display->sendClick(target.rect.center().x(), target.rect.center().y(), 1)) {
+                chainOk = false;
+                break;
+            }
+            expandClicks += 1;
+            if (opts.postClickSettleMs > 0) {
+                QThread::msleep(static_cast<unsigned long>(opts.postClickSettleMs));
+            }
+            liveSnap = probe->probe(session, 5000);
+            currentSnap = liveSnap;
+            if (sIdx == 0 && isRibbonOrMenuTab(step.role) && !isBackstageTabName(step.name) && liveSnap.valid) {
+                currentActiveTabName = step.name;
+                tabSnapshots.insert(step.name, liveSnap);
+            }
+        }
+
+        if (!chainOk || !liveSnap.valid) {
+            dismissTransientPopups(1);
+            continue;
+        }
+
+        // Guard against stumbling onto a login/sensitive popup
+        const PrivacyCheckResult subPriv = PrivacyGuard::checkScreenContext(session.mainWindow.title, &liveSnap);
+        if (!subPriv.safeToSend) {
+            dismissTransientPopups(2);
+            currentActiveTabName.clear();
+            recorder.recordEvent(QStringLiteral("deep_crawl"), {}, {}, QStringLiteral("SKIP_SENSITIVE"),
+                                 QStringLiteral("PRIVACY_BLOCKED"), curCopy.fullPath);
+            continue;
+        }
+
+        if (isRibbonOrMenuTab(curCopy.role)) res.tabsExpanded += 1;
+        else res.dropdownsExpanded += 1;
+
+        const int newlyFound = registerSnapshotNodes(
+            liveSnap, curCopy.fullPath, curCopy.navigationChain, curCopy.depth + 1, true);
+        res.totalControlsDiscovered = res.elements.size();
+        if (newlyFound > 0) {
+            recorder.recordEvent(QStringLiteral("deep_crawl"), {}, {}, QStringLiteral("DISCOVERED"), {},
+                                 QStringLiteral("Expanded '%1' -> +%2 sub-items (total=%3)")
+                                     .arg(curCopy.fullPath).arg(newlyFound).arg(res.elements.size()));
+        }
+
+        // Only dismiss transient popups/menus or Backstage; keep regular Ribbon tabs active!
+        if (isRibbonOrMenuTab(curCopy.role) && isBackstageTabName(curCopy.name)) {
+            dismissTransientPopups(2);
+            currentActiveTabName.clear();
+        } else if (!isRibbonOrMenuTab(curCopy.role)) {
+            popupMightBeOpen = true;
+            dismissTransientPopups(1);
+        }
+    }
+
+    dismissTransientPopups(1);
+
+    // 3. Author comprehensive hierarchical test cases from all discovered controls & nested sub-items
+    notify(70, QStringLiteral("正在为已发现的 %1 个界面控件与子项自动编写全量测试用例...").arg(res.elements.size()));
+
+    QSet<QString> reservedIds;
+    for (const auto &c : session.result().plan.cases) reservedIds.insert(c.caseId);
+    for (auto it = recorder.caseStatuses().constBegin(); it != recorder.caseStatuses().constEnd(); ++it) {
+        reservedIds.insert(it.key());
+    }
+
+    res.authoredCases = authorCasesFromElements(
+        res.elements,
+        session.targetPlatform,
+        session.actionRegistry(),
+        reservedIds,
+        opts.maxAuthoredCases,
+        opts.includeMultiDimensionVariants,
+        &res.authoredByModule);
+
+    // Optional AI semantic workflow augmentation using the redacted discovered UI tree
+    if (opts.useAiComboAugment
+        && aiGateway
+        && aiGateway->config().enabled
+        && !aiGateway->isTextBudgetExhausted()
+        && !res.elements.isEmpty()
+        && res.authoredCases.size() < opts.maxAuthoredCases
+        && !session.isCancelled()) {
+        QStringList topPaths;
+        for (int i = 0; i < res.elements.size() && topPaths.size() < 80; ++i) {
+            topPaths.append(QStringLiteral("%1 (%2)").arg(res.elements[i].fullPath, res.elements[i].role));
+        }
+        const QString sysPrompt = QStringLiteral(
+            "You are WineVerity Post-Login UI Workflow Author. Output ONLY valid JSON: "
+            "{\"workflows\":[{\"name\":\"中文组合场景名\",\"paths\":[\"路径1\",\"路径2\"]}]}. "
+            "Pick ONLY paths present in the provided discovered UI list.");
+        const QString userPrompt = QStringLiteral(
+            "主窗口：%1\n已真实发现的界面控件与子项（前 80 项）：\n%2\n"
+            "请基于上述真实存在的控件与子项，设计 8-15 条跨模块组合业务流测试场景（如插入表格->插入列->格式调整）。")
+            .arg(PrivacyGuard::redactText(session.mainWindow.title),
+                 PrivacyGuard::redactText(topPaths.join(QLatin1Char('\n'))));
+
+        const AiRawResponse wfResp = aiGateway->invokeTextDialogue(sysPrompt, userPrompt, session.options().cancelFlag);
+        if (wfResp.ok) {
+            QJsonObject wfObj;
+            if (AiGateway::extractJsonObject(wfResp.content, &wfObj)) {
+                QHash<QString, int> pathToEl;
+                for (int i = 0; i < res.elements.size(); ++i) {
+                    pathToEl.insert(res.elements[i].fullPath.toLower(), i);
+                    pathToEl.insert(res.elements[i].name.toLower(), i);
+                }
+                for (const auto &c : res.authoredCases) reservedIds.insert(c.caseId);
+                for (const QJsonValue &wv : wfObj.value(QLatin1String("workflows")).toArray()) {
+                    if (res.authoredCases.size() >= opts.maxAuthoredCases) break;
+                    if (!wv.isObject()) continue;
+                    const QJsonObject wo = wv.toObject();
+                    const QString wname = wo.value(QLatin1String("name")).toString().trimmed();
+                    const QJsonArray paths = wo.value(QLatin1String("paths")).toArray();
+                    if (wname.isEmpty() || paths.isEmpty()) continue;
+
+                    QList<StepSpec> steps;
+                    int sid = 1;
+                    int matchedNodes = 0;
+                    for (const QJsonValue &pv : paths) {
+                        const QString pstr = pv.toString().trimmed().toLower();
+                        if (!pathToEl.contains(pstr)) continue;
+                        const DiscoveredUiElement &el = res.elements[pathToEl.value(pstr)];
+                        for (const auto &nav : ensureNavChain(el)) {
+                            steps.append(makeClickStep(QStringLiteral("s%1").arg(sid++), nav));
+                        }
+                        steps.append(makeHotkeyStep(QStringLiteral("s%1").arg(sid++), {QStringLiteral("Escape")}));
+                        matchedNodes += 1;
+                    }
+                    if (matchedNodes == 0) continue;
+                    steps.append(makeAssertNotBlankStep(QStringLiteral("s%1").arg(sid++)));
+                    steps.append(makeAssertAliveStep(QStringLiteral("s%1").arg(sid++)));
+
+                    TestCaseSpec tc;
+                    tc.caseId = allocCaseId(QStringLiteral("WFL"), QStringLiteral("wf|%1").arg(wname), reservedIds);
+                    tc.name = QStringLiteral("[AI 业务流] %1").arg(wname);
+                    tc.category = CategoryId::Interaction;
+                    tc.severity = Severity::P1;
+                    tc.required = false;
+                    tc.intensity = Intensity::Low;
+                    tc.source = CaseSource::AiRuntimeExpanded;
+                    tc.parentEventId = 0;
+                    tc.dependsOn = QStringList{QStringLiteral("BASE-02")};
+                    tc.platforms = QStringList{session.targetPlatform};
+                    tc.requiresCaps = QStringList{QStringLiteral("pointer"), QStringLiteral("keyboard"), QStringLiteral("window_match"), QStringLiteral("display_capture"), QStringLiteral("process_monitor")};
+                    tc.preconditions = QStringList{QStringLiteral("APP_BUSINESS_READY")};
+                    tc.steps = steps;
+                    (void)appendValidatedCase(tc, session.actionRegistry(), res.authoredCases,
+                                              &res.authoredByModule, QStringLiteral("AI 组合业务流"), opts.maxAuthoredCases);
+                }
+            }
+        }
+    }
+
+    // 4. Persist full discovered UI tree & full authored 3,000+ catalog BEFORE live execution sampling
+    const QString replayDir = session.outcome().reportDir + QStringLiteral("/replay_bundle");
+    if (!session.outcome().reportDir.isEmpty()) {
+        QString ioErr;
+        const QString treePath = replayDir + QStringLiteral("/discovered_ui_tree.json");
+        if (exportDiscoveredTreeJson(res, treePath, &ioErr)) {
+            res.discoveredTreeRelPath = QStringLiteral("replay_bundle/discovered_ui_tree.json");
+            session.result().evidenceIndex.insert(QStringLiteral("discovered_ui_tree"), res.discoveredTreeRelPath);
+        }
+        const QString catPath = replayDir + QStringLiteral("/authored_ui_cases.json");
+        if (exportAuthoredCatalogJson(res.authoredCases, session.result().plan.appProfile, catPath, &ioErr)) {
+            res.authoredCasesRelPath = QStringLiteral("replay_bundle/authored_ui_cases.json");
+            session.result().evidenceIndex.insert(QStringLiteral("authored_ui_cases"), res.authoredCasesRelPath);
+        }
+    }
+
+    // 5. Execute prioritized live sampling subset (honest real execution; unexecuted cataloged cases are NEVER faked as PASS)
+    const int execBudget = std::min(std::max(0, opts.maxExecuteCases), res.authoredCases.size());
+    if (execBudget > 0 && !session.isCancelled()) {
+        // Select diverse cases prioritizing P1 / direct invoke cases spread evenly across modules
+        QList<int> selectedIdx;
+        selectedIdx.reserve(execBudget);
+        QSet<int> picked;
+        for (int i = 0; i < res.authoredCases.size() && selectedIdx.size() < execBudget; ++i) {
+            if (res.authoredCases[i].severity == Severity::P1) {
+                selectedIdx.append(i);
+                picked.insert(i);
+            }
+        }
+        for (int i = 0; i < res.authoredCases.size() && selectedIdx.size() < execBudget; ++i) {
+            if (!picked.contains(i)) {
+                selectedIdx.append(i);
+                picked.insert(i);
+            }
+        }
+
+        for (int k = 0; k < selectedIdx.size(); ++k) {
+            if (session.isCancelled()) {
+                session.result().runStatus = RunStatus::Cancelled;
+                res.stoppedEarly = true;
+                res.stoppedReason = QStringLiteral("CANCELLED");
+                break;
+            }
+            const TestCaseSpec &tc = res.authoredCases[selectedIdx[k]];
+            notify(75 + (20 * (k + 1)) / std::max(1, selectedIdx.size()),
+                   QStringLiteral("正在实机执行抽样动态用例 [%1/%2]：%3")
+                       .arg(k + 1).arg(selectedIdx.size()).arg(tc.name));
+
+            const QImage beforeFrame = display->captureWindow(session.mainWindow.windowId);
+            const QString beforeTitle = session.mainWindow.title;
+            const CaseStatus st = caseExecutor.executeCase(tc, QStringLiteral("explore"), session, recorder);
+            res.executedCases.append(tc);
+            session.executedDynamicCases.append(tc.toJson());
+
+            if (st == CaseStatus::Pass) {
+                const QImage afterFrame = display->captureWindow(session.mainWindow.windowId);
+                QString afterTitle = beforeTitle;
+                for (const WindowInfo &w : display->listWindows()) {
+                    if (w.windowId == session.mainWindow.windowId) {
+                        afterTitle = w.title;
+                        break;
+                    }
+                }
+                const bool titleChanged = (afterTitle != beforeTitle);
+                bool visualChanged = false;
+                if (!beforeFrame.isNull() && !afterFrame.isNull()) {
+                    const ImageDiffResult diff = ImageDiff::compare(beforeFrame, afterFrame);
+                    visualChanged = (diff.comparable && diff.pixelDiffRatio >= 0.002);
+                }
+                if (titleChanged || visualChanged) {
+                    res.verifiedBusinessEffectIds.append(tc.caseId);
+                } else {
+                    res.dispatchOnlyUnverifiedIds.append(tc.caseId);
+                }
+            }
+        }
+        dismissTransientPopups(2);
+    }
+
+    // Export executed dynamic cases as LOW-constrained replay profile if requested
+    QString exportPath = session.options().exportDynamicProfilePath.trimmed();
+    if (exportPath.isEmpty() && !session.outcome().reportDir.isEmpty() && !res.executedCases.isEmpty()) {
+        exportPath = replayDir + QStringLiteral("/dynamic_low_profile.json");
+    }
+    if (!exportPath.isEmpty() && !res.executedCases.isEmpty()) {
+        QString expErr;
+        if (HighIntensityExplorer::exportDynamicCasesAsLowProfile(
+                res.executedCases, session.result().plan.appProfile, exportPath, &expErr)) {
+            res.exportedLowProfilePath = exportPath;
+        }
+    }
+
+    // Optional advisory IP-4 visual review (when vision model is configured)
+    if (aiGateway && aiGateway->config().shouldSendVisionImage() && !aiGateway->isVisionBudgetExhausted() && !session.isCancelled()) {
+        const QImage finalFrame = display->captureWindow(session.mainWindow.windowId);
+        const ControlTreeSnapshot finalTree = probe->probe(session, 5000);
+        if (!finalFrame.isNull() && finalTree.valid) {
+            const AiVisualReview vr = aiGateway->reviewVisualKeyframe(
+                finalFrame, session.mainWindow.title, &finalTree, QStringLiteral("post_deep_crawl"), session.options().cancelFlag);
+            if (vr.ok) res.visualFindings = vr.findings;
+        }
+    }
+
+    res.ok = true;
+    notify(100, QStringLiteral("登录后深度爬行完成：发现 %1 个控件/子项，自动编写 %2 条用例（本次实机执行 %3 条）")
+                    .arg(res.totalControlsDiscovered)
+                    .arg(res.authoredCases.size())
+                    .arg(res.executedCases.size()));
+    return res;
+}
+
+bool DeepUiCrawler::exportDiscoveredTreeJson(const DeepCrawlResult &result,
+                                             const QString &outputPath,
+                                             QString *errorOut) {
+    if (errorOut) errorOut->clear();
+    if (outputPath.trimmed().isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("Output path is empty");
+        return false;
+    }
+    QDir().mkpath(QFileInfo(outputPath).absolutePath());
+    QFile f(outputPath);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        if (errorOut) *errorOut = QStringLiteral("Cannot open discovered UI tree path: %1").arg(f.errorString());
+        return false;
+    }
+    const QByteArray bytes = QJsonDocument(result.toTreeJson()).toJson(QJsonDocument::Indented);
+    if (f.write(bytes) != bytes.size() || !f.flush()) {
+        if (errorOut) *errorOut = QStringLiteral("Incomplete write to discovered UI tree: %1").arg(f.errorString());
+        return false;
+    }
+    return true;
+}
+
+bool DeepUiCrawler::exportAuthoredCatalogJson(const QList<TestCaseSpec> &cases,
+                                              const QString &baseProfileId,
+                                              const QString &outputPath,
+                                              QString *errorOut) {
+    if (errorOut) errorOut->clear();
+    if (outputPath.trimmed().isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("Output path is empty");
+        return false;
+    }
+    QDir().mkpath(QFileInfo(outputPath).absolutePath());
+    QJsonArray arr;
+    for (const auto &c : cases) {
+        QJsonObject co = c.toJson();
+        co.insert(QStringLiteral("intensity"), QStringLiteral("LOW"));
+        co.remove(QStringLiteral("stress_profile"));
+        arr.append(co);
+    }
+    const QJsonObject root{
+        {"schema_version", QStringLiteral("0.2")},
+        {"profile_id", (baseProfileId.isEmpty() ? QStringLiteral("PROFILE_DYNAMIC") : baseProfileId) + QStringLiteral("_POST_LOGIN_CATALOG")},
+        {"display_name", QStringLiteral("登录后深度控件树全量编排用例库（LOW 约束可回放）")},
+        {"description", QStringLiteral("Automatically discovered & authored from live post-login UI hierarchy (buttons, tabs, menus, dropdown sub-items)")},
+        {"default_lifecycle", QStringLiteral("GUI")},
+        {"login_gate_hint", QStringLiteral("OPTIONAL")},
+        {"authored_cases_count", arr.size()},
+        {"cases", arr},
+    };
+    QFile f(outputPath);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        if (errorOut) *errorOut = QStringLiteral("Cannot open authored catalog path: %1").arg(f.errorString());
+        return false;
+    }
+    const QByteArray bytes = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    if (f.write(bytes) != bytes.size() || !f.flush()) {
+        if (errorOut) *errorOut = QStringLiteral("Incomplete write to authored catalog: %1").arg(f.errorString());
+        return false;
+    }
+    return true;
+}
+
+} // namespace wv

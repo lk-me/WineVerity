@@ -18,28 +18,69 @@
 
 namespace wv {
 
+struct AiProviderPreset {
+    QString id;              // "deepseek", "openai", "dashscope", "zhipu", "moonshot", "siliconflow", "ollama", "custom"
+    QString nameZh;
+    QString nameEn;
+    QString endpoint;
+    QString defaultModel;
+    QString defaultVisionModel;
+    QStringList suggestedModels;
+    QString defaultApiKeyEnvVar;
+    bool requiresApiKey = true;
+    bool supportsVisionByDefault = false;
+};
+
 struct AiConfig {
     bool enabled = false;
-    QString endpoint = QStringLiteral("http://127.0.0.1:11434/v1"); // OpenAI-compatible / Ollama / vLLM
+    QString providerId = QStringLiteral("custom");
+    QString endpoint = QStringLiteral("http://127.0.0.1:11434/v1"); // OpenAI-compatible / DeepSeek / Ollama / vLLM
     QString model = QStringLiteral("qwen2.5:7b");
-    QString visionModel; // defaults to `model` when empty
+    QString visionModel; // defaults to `model` when empty & multimodal; leave empty for text-only DeepSeek
+    QString apiKey;      // Direct API key (e.g. sk-...), never serialized into reports/logs
+    QString apiKeyFile;  // Optional local file holding API key (e.g. for CLI --ai-api-key-file)
     QString apiKeyEnvVar = QStringLiteral("WINEVERITY_AI_API_KEY");
+    bool allowVisionInput = true; // Set false (or use text-only model like deepseek-chat) to skip image_url
     int maxVisionCalls = 80;
-    int maxTextCalls = 40;
-    int maxExploreDepth = 4;
+    int maxTextCalls = 120;
+    int maxExploreDepth = 6;
     int maxDynamicCases = 12;
-    int perRequestTimeoutMs = 20000;
+    int perRequestTimeoutMs = 45000;
+    bool enableDocDrivenAuthoring = true;
+    int minPlannedCasesForKnownApp = 120;
+    bool deepUiCrawl = true;
+    int maxAuthoredUiCases = 3500;
+    int maxExecDynamicCases = 30;
+
+    QString resolveApiKey() const;
+    QString maskedApiKey() const;
+    bool hasApiKey() const;
+    bool shouldSendVisionImage() const;
+
+    static QList<AiProviderPreset> providerPresets();
+    static bool findProviderPreset(const QString &providerId, AiProviderPreset *out);
+    static QString inferProviderId(const QString &endpoint);
+    static QString normalizeEndpointUrl(const QString &endpoint);
+    static bool isLikelyTextOnlyModel(const QString &modelName);
+    static bool isReasoningModel(const QString &modelName);
+
+    // Secure user-local persistence (~/.config/WineVerity/ai_config.json with 0600 permissions)
+    static QString defaultConfigPath();
+    static bool loadFromFile(const QString &filePath, AiConfig *out, QString *errOut = nullptr);
+    static bool saveToFile(const QString &filePath, const AiConfig &cfg, QString *errOut = nullptr);
+    static AiConfig fromProviderPreset(const QString &providerId);
 };
 
 struct AiRawResponse {
     bool ok = false;
     int httpStatus = 0;
+    bool visionUnsupported = false;
     QString content;
     QString errorCode; // "AI_UNAVAILABLE", "AI_TIMEOUT", "AI_HTTP_ERROR", "CANCELLED"
     QString errorDetail;
 };
 
-// Pluggable transport so real OpenAI/Ollama HTTP calls and deterministic offline unit tests
+// Pluggable transport so real OpenAI/DeepSeek/Ollama HTTP calls and deterministic offline unit tests
 // share the exact same PrivacyGuard, JSON schema validation, retry, budget, and cache logic.
 class IAiTransport {
 public:
@@ -48,6 +89,14 @@ public:
     virtual bool checkHealth(const AiConfig &cfg,
                              QString *detailOut,
                              const std::atomic<bool> *cancelFlag = nullptr) = 0;
+
+    virtual bool listModels(const AiConfig &cfg,
+                            QStringList *modelsOut,
+                            QString *detailOut = nullptr,
+                            const std::atomic<bool> *cancelFlag = nullptr) {
+        if (modelsOut) modelsOut->clear();
+        return checkHealth(cfg, detailOut, cancelFlag);
+    }
 
     virtual AiRawResponse chatCompletion(const AiConfig &cfg,
                                          const QString &model,
@@ -63,6 +112,11 @@ public:
     bool checkHealth(const AiConfig &cfg,
                      QString *detailOut,
                      const std::atomic<bool> *cancelFlag = nullptr) override;
+
+    bool listModels(const AiConfig &cfg,
+                    QStringList *modelsOut,
+                    QString *detailOut = nullptr,
+                    const std::atomic<bool> *cancelFlag = nullptr) override;
 
     AiRawResponse chatCompletion(const AiConfig &cfg,
                                  const QString &model,
@@ -146,9 +200,18 @@ public:
     int visionCallsUsed() const { return m_visionCallsUsed; }
     bool isTextBudgetExhausted() const { return m_textCallsUsed >= m_config.maxTextCalls; }
     bool isVisionBudgetExhausted() const { return m_visionCallsUsed >= m_config.maxVisionCalls; }
+    bool isExploreBudgetExhausted() const {
+        return (m_config.shouldSendVisionImage() && !m_sessionVisionUnsupported)
+                   ? isVisionBudgetExhausted()
+                   : isTextBudgetExhausted();
+    }
 
     bool checkHealth(QString *detailOut = nullptr,
                      const std::atomic<bool> *cancelFlag = nullptr);
+
+    bool listModels(QStringList *modelsOut,
+                    QString *detailOut = nullptr,
+                    const std::atomic<bool> *cancelFlag = nullptr);
 
     // IP-1: Propose classification & candidate cases from redacted AppManifest + fixed plan
     AiPlanProposal planCandidates(const AppManifest &manifest,
@@ -184,6 +247,11 @@ public:
                                         const QString &wineLogExcerpt,
                                         const std::atomic<bool> *cancelFlag = nullptr);
 
+    // Budgeted & redacted text dialogue helper used by AppCaseAuthor & DeepUiCrawler
+    AiRawResponse invokeTextDialogue(const QString &systemPrompt,
+                                     const QString &userText,
+                                     const std::atomic<bool> *cancelFlag = nullptr);
+
     static bool extractJsonObject(const QString &modelText, QJsonObject *out);
 
 private:
@@ -197,6 +265,7 @@ private:
     std::shared_ptr<IAiTransport> m_transport;
     int m_textCallsUsed = 0;
     int m_visionCallsUsed = 0;
+    bool m_sessionVisionUnsupported = false;
     QHash<QString, QJsonObject> m_scopedCache;
 };
 

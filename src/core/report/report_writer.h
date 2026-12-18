@@ -52,6 +52,28 @@ public:
 
     static QString renderMarkdown(const RunResult &run);
 
+    // Converts any Markdown document (including GFM tables, lists, code fences, blockquotes)
+    // into a standalone Apple-styled HTML5 report suitable for browsers and PDF printing.
+    static QString markdownToHtml(const QString &markdown, const QString &title = {});
+
+    static QString renderHtml(const RunResult &run);
+
+    static bool exportHtml(const QString &markdown,
+                           const QString &destHtmlPath,
+                           const QString &title = {},
+                           QString *errorOut = nullptr);
+
+    // Converts any Markdown string into a paginated A4 PDF using Qt5::Gui QPdfWriter + QTextDocument
+    // (requires a QGuiApplication, including QT_QPA_PLATFORM=offscreen).
+    static bool markdownToPdf(const QString &markdown,
+                              const QString &destPdfPath,
+                              const QString &title = {},
+                              QString *errorOut = nullptr);
+
+    static bool exportPdf(const RunResult &run,
+                          const QString &destPdfPath,
+                          QString *errorOut = nullptr);
+
     // Validates that archived report and replay bundle remain readable after cleanup,
     // and checks payload source availability & SHA-256 consistency (A08).
     static ReplayCheckResult verifyArchivedReplay(const QString &reportDir,

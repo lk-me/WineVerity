@@ -102,8 +102,23 @@ cmake --build build -j"$(nproc)"
   --export-dynamic-profile ./discovered_low_profile.json \
   --login manual_takeover --json
 
-# 5. Compare two archived runs and generate an independent comparison_report.md + diff heatmaps
-./build/src/cli/wineverity-cli compare <report_dir_a> <report_dir_b> --out ./cmp_out
+# 5. Compare two archived runs (supports --cases scoped regression gate & diff heatmaps)
+./build/src/cli/wineverity-cli compare <report_dir_a> <report_dir_b> --cases TC-UTL-004 --out ./cmp_out --json
+
+# 6. Extract requirements & P0-P3 draft cases, sync doc/version updates, and evaluate plan coverage
+./build/src/cli/wineverity-cli spec-extract docs/products/utility_fixture_spec.md --app utility_fixture --entry main --out requirements.json --json
+./build/src/cli/wineverity-cli spec-sync requirements.json --doc docs/products/utility_fixture_spec_v2.md --out requirements.v2.json --json
+./build/src/cli/wineverity-cli spec-check /path/to/app.deb --requirements requirements.json --json
+
+# 7. Archive per-app versioned regression pack, manually approve baseline, and replay fixed stress offline
+./build/src/cli/wineverity-cli archive-regression <report_dir> --repo ./regression_repo --json
+./build/src/cli/wineverity-cli approve-baseline <archived_run_dir> --repo ./regression_repo --note "verified" --json
+./build/src/cli/wineverity-cli replay-stress <archived_run_dir>/replay_bundle/stress_recipe.json /path/to/app.deb --json
+
+# 8. Bounded diagnostic Wine API trace (+relay + RelayInclude + CLOCK_MONOTONIC_RAW) and change-driven regression selection
+./build/src/cli/wineverity-cli run /path/to/app.deb --trace-wine-api --trace-modules user32,kernel32 --json
+./build/src/cli/wineverity-cli replay-stress <approved_recipe.json> /path/to/app.deb --trace-wine-api --trace-modules user32 --json
+./build/src/cli/wineverity-cli select-regression --repo ./regression_repo --changed-files dlls/user32/menu.c,dlls/kernel32/file.c --json
 ```
 
 ---
@@ -114,16 +129,21 @@ cmake --build build -j"$(nproc)"
 # 1. Validate all built-in and app-specific inherited profile contracts against v0.2 schema
 python3 scripts/validate_profiles.py
 
-# 2. Run all 10 backend & frontend QtTest unit suites
+# 2. Run all 18 backend & frontend QtTest unit suites (including Round 4 F1–F5 and Round 5/6 R1–R9 counter-example suites)
 QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure
 
-# 3. Smoke-test PE32/PE32+ Win32 probes and fixture under isolated Xvfb + Wine
+# 3. Cross-compile and execute upstream-format native Wine C unit tests on real Wine (optionally pass specific .c files)
+./tests/wine_native/build_and_run_wine_tests.sh
+
+# 4. Smoke-test PE32/PE32+ Win32 probes and fixture under isolated Xvfb + Wine
 python3 tests/verify_probe_and_fixture.py
 
-# 4. Run real Wine 10.0 end-to-end acceptance suites (M1a/M1c + M1b domain loop + M2 AI/probe/stress)
+# 5. Run real Wine 10.0 end-to-end acceptance suites (M1a/M1c + M1b + M2 + Round 4 Phase 1 & Pilot Demo)
 python3 tests/acceptance/run_m1a_acceptance.py
 python3 tests/acceptance/run_m1b_domain_acceptance.py
 python3 tests/acceptance/run_m2_acceptance.py
+python3 tests/acceptance/run_round4_phase1_acceptance.py
+python3 tests/acceptance/run_round4_pilot_demo.py
 ```
 
 ---

@@ -12,16 +12,24 @@ class RunSession;
 struct ControlNode {
     QString controlId;
     QString hwndHex;
+    QString sourceLayer; // "hwnd", "menu", "msaa"
     QString className;
-    QString role; // "push_button", "check_box", "radio_button", "text_edit", "password_edit", "tab_bar", ...
+    QString role; // "push_button", "dropdown_button", "split_button", "tab_item", "menu_item", "check_box", ...
     QString name;
+    QString parentPath; // Hierarchical ribbon/menu path e.g. "插入 > 表格"
+    QString shortcutHint; // Optional parsed shortcut e.g. "Ctrl+S"
+    int depth = 0;
+    quint32 menuId = 0;
     QRect rect;
     bool visible = false;
     bool enabled = false;
+    bool expandable = false;
     bool sensitive = false;
     bool destructive = false;
 
+    QString fullUiPath() const;
     bool isSafeInteractive() const;
+    bool isCatalogableUiNode() const;
     QJsonObject toJson() const;
 };
 
@@ -48,6 +56,12 @@ struct ControlTreeSnapshot {
     QJsonObject toJson() const;
 
     static ControlTreeSnapshot parseJson(const QByteArray &rawJson, QString *errorOut = nullptr);
+    static QList<ControlNode> parseTesseractTsv(const QByteArray &tsvBytes,
+                                                const QPoint &windowOrigin,
+                                                const QSize &windowSize,
+                                                const QString &hwndHex = QString(),
+                                                double scaleFactor = 1.0,
+                                                int regionTopUnscaled = 0);
 };
 
 class IControlProbe {
@@ -71,6 +85,8 @@ public:
 
 private:
     QString m_probeExePath;
+    quint64 m_ocrFastPathWindowId = 0;
+    int m_lowYieldWin32Count = 0;
 };
 
 } // namespace wv

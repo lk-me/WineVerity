@@ -8,8 +8,11 @@
 #include "i18n/i18n.h"
 #include "plan/plan_compiler.h"
 #include "report/report_writer.h"
+#include "theme/app_icon.h"
+#include "theme/apple_theme.h"
 
 #include <QApplication>
+#include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -23,11 +26,15 @@
 #include <QHeaderView>
 #include <QJsonDocument>
 #include <QMessageBox>
+#include <QPointer>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStatusBar>
 #include <QThread>
 #include <QVBoxLayout>
 #include <QtConcurrent/QtConcurrent>
+
+#include <algorithm>
 
 namespace wv {
 
@@ -49,16 +56,38 @@ MainWindow::MainWindow(const QString &profilesDir, QWidget *parent)
         }
     }
 
+    if (!qEnvironmentVariableIsSet("WINEVERITY_IGNORE_SAVED_AI_CONFIG")) {
+        AiConfig savedCfg;
+        if (AiConfig::loadFromFile(AiConfig::defaultConfigPath(), &savedCfg)) {
+            m_aiConfig = savedCfg;
+        } else {
+            m_aiConfig = AiConfig::fromProviderPreset(QStringLiteral("deepseek"));
+        }
+    } else {
+        m_aiConfig = AiConfig::fromProviderPreset(QStringLiteral("deepseek"));
+    }
+
+    setWindowIcon(AppIcon::applicationIcon());
     setupUi();
+    onAppearanceChanged(AppleTheme::instance().appearance());
+    connect(&AppleTheme::instance(), &AppleTheme::appearanceChanged, this, &MainWindow::onAppearanceChanged);
     connect(&I18n::instance(), &I18n::languageChanged, this, &MainWindow::retranslateUi);
     connect(&m_runWatcher, &QFutureWatcher<RunOutcome>::finished, this, &MainWindow::onRunFinished);
+    connect(&m_analyzeWatcher, &QFutureWatcher<AnalyzeOutcome>::finished, this, &MainWindow::onAnalyzeFinished);
     retranslateUi();
 }
 
 MainWindow::~MainWindow() {
     m_closing = true;
     ++m_activeRunGen;
+    ++m_analyzeGen;
     m_cancelFlag.store(true);
+    m_analyzeCancelFlag.store(true);
+    m_analyzeWatcher.disconnect();
+    m_runWatcher.disconnect();
+    if (m_analyzeWatcher.isRunning()) {
+        m_analyzeWatcher.waitForFinished();
+    }
     if (m_runWatcher.isRunning()) {
         m_runWatcher.waitForFinished();
     }
@@ -67,10 +96,18 @@ MainWindow::~MainWindow() {
 void MainWindow::closeEvent(QCloseEvent *event) {
     m_closing = true;
     ++m_activeRunGen;
+    ++m_analyzeGen;
     m_cancelFlag.store(true);
+    m_analyzeCancelFlag.store(true);
+    m_analyzeWatcher.disconnect();
+    m_runWatcher.disconnect();
+    if (m_analyzeWatcher.isRunning()) {
+        m_analyzeWatcher.waitForFinished();
+    }
     if (m_runWatcher.isRunning()) {
         m_runWatcher.waitForFinished();
     }
+    setAnalyzingState(false);
     setRunningState(false);
     QMainWindow::closeEvent(event);
 }
@@ -81,6 +118,9 @@ void MainWindow::setDisplayFactoryForTesting(TestRunner::DisplayFactory factory)
 
 void MainWindow::setAiTransportFactoryForTesting(RunOptions::AiTransportFactory factory) {
     m_testAiTransportFactory = std::move(factory);
+    if (m_aiStudioWidget) {
+        m_aiStudioWidget->setAiTransportFactoryForTesting(m_testAiTransportFactory);
+    }
 }
 
 void MainWindow::setControlProbeFactoryForTesting(RunOptions::ControlProbeFactory factory) {
@@ -89,6 +129,14 @@ void MainWindow::setControlProbeFactoryForTesting(RunOptions::ControlProbeFactor
 
 void MainWindow::setTakeoverCallbackForTesting(RunOptions::TakeoverCallback cb) {
     m_testTakeoverCallback = std::move(cb);
+}
+
+void MainWindow::setAiConfig(const AiConfig &cfg) {
+    m_aiConfig = cfg;
+    updateAiConfigButtonSummary();
+    if (m_aiStudioWidget) {
+        m_aiStudioWidget->setAiSettings(m_chkAiEnabled && m_chkAiEnabled->isChecked(), m_aiConfig);
+    }
 }
 
 void MainWindow::setReportBaseDirForTesting(const QString &dir) {
@@ -100,59 +148,141 @@ bool MainWindow::applyCaseUpdateForGeneration(quint64 runGen, const CaseResult &
         return false;
     }
     m_treeModel->upsertCaseResult(cr);
-    m_treeView->expandAll();
+    if (m_treeModel->totalCaseCount() <= 400) {
+        m_treeView->expandAll();
+    }
     return true;
 }
 
 void MainWindow::setupUi() {
-    resize(1240, 820);
+    resize(1340, 860);
+    setMinimumSize(1080, 700);
+    setFont(AppleTheme::preferredFont(10));
+
     auto *central = new QWidget(this);
-    auto *root = new QVBoxLayout(central);
-    root->setContentsMargins(10, 8, 10, 8);
-    root->setSpacing(8);
+    central->setObjectName(QStringLiteral("AppleCentral"));
+    auto *outerVBox = new QVBoxLayout(central);
+    outerVBox->setContentsMargins(0, 0, 0, 0);
+    outerVBox->setSpacing(0);
 
-    // 1. Top title + language switcher bar
-    auto *topBar = new QHBoxLayout();
-    m_lblHeaderTitle = new QLabel(central);
-    m_lblHeaderTitle->setStyleSheet(QStringLiteral("font-size: 16px; font-weight: 700; color: #0f172a;"));
-    topBar->addWidget(m_lblHeaderTitle);
-    topBar->addStretch(1);
+    // 1. macOS Unified Translucent Glass Header Bar
+    m_glassHeader = new AppleGlassHeader(central);
+    auto *headerRow = new QHBoxLayout(m_glassHeader);
+    headerRow->setContentsMargins(84, 10, 18, 10); // Leave room for traffic-light pills on left
+    headerRow->setSpacing(10);
 
-    m_btnHostEnv = new QPushButton(central);
-    m_lblLanguage = new QLabel(central);
-    m_comboLang = new QComboBox(central);
+    m_lblBrandIcon = new QLabel(m_glassHeader);
+    m_lblBrandIcon->setFixedSize(36, 36);
+    m_lblBrandIcon->setPixmap(AppIcon::renderPixmap(36));
+    m_lblBrandIcon->setScaledContents(true);
+    headerRow->addWidget(m_lblBrandIcon);
+
+    auto *titleStack = new QVBoxLayout();
+    titleStack->setContentsMargins(0, 0, 0, 0);
+    titleStack->setSpacing(1);
+    auto *titleLine = new QHBoxLayout();
+    titleLine->setContentsMargins(0, 0, 0, 0);
+    titleLine->setSpacing(8);
+    m_lblHeaderTitle = new QLabel(m_glassHeader);
+    m_lblHeaderTitle->setFont(AppleTheme::preferredFont(13, QFont::DemiBold));
+    m_lblVersionPill = new QLabel(QStringLiteral("v0.2.0"), m_glassHeader);
+    m_lblVersionPill->setObjectName(QStringLiteral("AppleVersionPill"));
+    titleLine->addWidget(m_lblHeaderTitle);
+    titleLine->addWidget(m_lblVersionPill);
+    titleLine->addStretch(1);
+
+    m_lblHeaderSubtitle = new QLabel(m_glassHeader);
+    m_lblHeaderSubtitle->setObjectName(QStringLiteral("AppleMutedLabel"));
+    titleStack->addLayout(titleLine);
+    titleStack->addWidget(m_lblHeaderSubtitle);
+    headerRow->addLayout(titleStack);
+    headerRow->addStretch(1);
+
+    m_btnHostEnv = new QPushButton(m_glassHeader);
+    m_btnHostEnv->setObjectName(QStringLiteral("AppleToolbarPill"));
+    m_btnHostEnv->setCursor(Qt::PointingHandCursor);
+
+    m_btnThemeToggle = new QPushButton(m_glassHeader);
+    m_btnThemeToggle->setObjectName(QStringLiteral("AppleToolbarPill"));
+    m_btnThemeToggle->setCursor(Qt::PointingHandCursor);
+
+    m_lblLanguage = new QLabel(m_glassHeader);
+    m_lblLanguage->setObjectName(QStringLiteral("AppleMutedLabel"));
+    m_comboLang = new QComboBox(m_glassHeader);
     m_comboLang->addItem(QStringLiteral("简体中文"), QStringLiteral("zh_CN"));
     m_comboLang->addItem(QStringLiteral("English"), QStringLiteral("en_US"));
     m_comboLang->setCurrentIndex(I18n::instance().isChinese() ? 0 : 1);
 
-    topBar->addWidget(m_btnHostEnv);
-    topBar->addSpacing(10);
-    topBar->addWidget(m_lblLanguage);
-    topBar->addWidget(m_comboLang);
-    root->addLayout(topBar);
+    headerRow->addWidget(m_btnHostEnv);
+    headerRow->addWidget(m_btnThemeToggle);
+    headerRow->addSpacing(6);
+    headerRow->addWidget(m_lblLanguage);
+    headerRow->addWidget(m_comboLang);
+    outerVBox->addWidget(m_glassHeader);
 
-    // 2. Task configuration panel
-    auto *cfgBox = new QGroupBox(central);
-    auto *cfgGrid = new QGridLayout(cfgBox);
-    cfgGrid->setHorizontalSpacing(8);
-    cfgGrid->setVerticalSpacing(6);
+    // 2. Main Split Body: Left macOS Vibrancy Sidebar + Right Workspace Canvas
+    auto *bodyRow = new QHBoxLayout();
+    bodyRow->setContentsMargins(0, 0, 0, 0);
+    bodyRow->setSpacing(0);
 
-    m_lblInput = new QLabel(cfgBox);
-    m_editInput = new QLineEdit(cfgBox);
-    m_btnBrowse = new QPushButton(cfgBox);
-    m_btnAnalyze = new QPushButton(cfgBox);
+    auto *sidebar = new QWidget(central);
+    sidebar->setObjectName(QStringLiteral("AppleSidebar"));
+    sidebar->setFixedWidth(218);
+    auto *sideLayout = new QVBoxLayout(sidebar);
+    sideLayout->setContentsMargins(12, 16, 12, 14);
+    sideLayout->setSpacing(6);
+
+    m_lblSidebarSection = new QLabel(sidebar);
+    m_lblSidebarSection->setObjectName(QStringLiteral("AppleMutedLabel"));
+    m_lblSidebarSection->setContentsMargins(10, 0, 0, 4);
+    sideLayout->addWidget(m_lblSidebarSection);
+
+    m_navButtons.clear();
+    for (int i = 0; i < 6; ++i) {
+        auto *nav = new AppleNavButton(sidebar);
+        nav->setActive(i == 0);
+        connect(nav, &QPushButton::clicked, this, [this, i]() { selectWorkspacePage(i, true); });
+        sideLayout->addWidget(nav);
+        m_navButtons.append(nav);
+    }
+    sideLayout->addStretch(1);
+
+    m_lblSidebarStatus = new QLabel(sidebar);
+    m_lblSidebarStatus->setObjectName(QStringLiteral("AppleStatusPill"));
+    m_lblSidebarStatus->setWordWrap(true);
+    sideLayout->addWidget(m_lblSidebarStatus);
+
+    bodyRow->addWidget(sidebar);
+
+    // Right main workspace container
+    auto *contentPane = new QWidget(central);
+    auto *root = new QVBoxLayout(contentPane);
+    root->setContentsMargins(16, 14, 16, 12);
+    root->setSpacing(12);
+
+    // 2a. Elevated Apple Glass Task Configuration Card
+    auto *cfgCard = new AppleCard(contentPane);
+    auto *cfgGrid = new QGridLayout(cfgCard);
+    cfgGrid->setContentsMargins(16, 14, 16, 14);
+    cfgGrid->setHorizontalSpacing(10);
+    cfgGrid->setVerticalSpacing(9);
+
+    m_lblInput = new QLabel(cfgCard);
+    m_editInput = new QLineEdit(cfgCard);
+    m_btnBrowse = new QPushButton(cfgCard);
+    m_btnAnalyze = new QPushButton(cfgCard);
 
     cfgGrid->addWidget(m_lblInput, 0, 0);
     cfgGrid->addWidget(m_editInput, 0, 1, 1, 4);
     cfgGrid->addWidget(m_btnBrowse, 0, 5);
     cfgGrid->addWidget(m_btnAnalyze, 0, 6);
 
-    m_lblEntry = new QLabel(cfgBox);
-    m_comboEntry = new QComboBox(cfgBox);
-    m_lblProfile = new QLabel(cfgBox);
-    m_comboProfile = new QComboBox(cfgBox);
-    m_lblLogin = new QLabel(cfgBox);
-    m_comboLogin = new QComboBox(cfgBox);
+    m_lblEntry = new QLabel(cfgCard);
+    m_comboEntry = new QComboBox(cfgCard);
+    m_lblProfile = new QLabel(cfgCard);
+    m_comboProfile = new QComboBox(cfgCard);
+    m_lblLogin = new QLabel(cfgCard);
+    m_comboLogin = new QComboBox(cfgCard);
 
     cfgGrid->addWidget(m_lblEntry, 1, 0);
     cfgGrid->addWidget(m_comboEntry, 1, 1, 1, 2);
@@ -161,13 +291,13 @@ void MainWindow::setupUi() {
     cfgGrid->addWidget(m_lblLogin, 1, 5);
     cfgGrid->addWidget(m_comboLogin, 1, 6);
 
-    m_lblDisplay = new QLabel(cfgBox);
-    m_comboDisplay = new QComboBox(cfgBox);
-    m_lblIntensity = new QLabel(cfgBox);
-    m_comboIntensity = new QComboBox(cfgBox);
-    m_chkAiEnabled = new QCheckBox(cfgBox);
-    m_btnAiConfig = new QPushButton(cfgBox);
-    m_chkAutoDeleteSandbox = new QCheckBox(cfgBox);
+    m_lblDisplay = new QLabel(cfgCard);
+    m_comboDisplay = new QComboBox(cfgCard);
+    m_lblIntensity = new QLabel(cfgCard);
+    m_comboIntensity = new QComboBox(cfgCard);
+    m_chkAiEnabled = new QCheckBox(cfgCard);
+    m_btnAiConfig = new QPushButton(cfgCard);
+    m_chkAutoDeleteSandbox = new QCheckBox(cfgCard);
     m_chkAutoDeleteSandbox->setChecked(true); // Default delete temp sandbox per spec
 
     cfgGrid->addWidget(m_lblDisplay, 2, 0);
@@ -176,53 +306,106 @@ void MainWindow::setupUi() {
     cfgGrid->addWidget(m_comboIntensity, 2, 3);
     auto *aiRow = new QHBoxLayout();
     aiRow->setContentsMargins(0, 0, 0, 0);
+    aiRow->setSpacing(6);
     aiRow->addWidget(m_chkAiEnabled);
     aiRow->addWidget(m_btnAiConfig);
     cfgGrid->addLayout(aiRow, 2, 4);
     cfgGrid->addWidget(m_chkAutoDeleteSandbox, 2, 5, 1, 2);
 
     auto *actionRow = new QHBoxLayout();
-    m_btnStart = new QPushButton(cfgBox);
-    m_btnStart->setStyleSheet(QStringLiteral("QPushButton { background: #2563eb; color: white; font-weight: 600; padding: 6px 16px; border-radius: 4px; } QPushButton:disabled { background: #94a3b8; }"));
-    m_btnCancel = new QPushButton(cfgBox);
+    actionRow->setSpacing(8);
+    m_btnStart = new QPushButton(cfgCard);
+    m_btnStart->setObjectName(QStringLiteral("ApplePrimaryButton"));
+    m_btnStart->setCursor(Qt::PointingHandCursor);
+    m_btnCancel = new QPushButton(cfgCard);
+    m_btnCancel->setObjectName(QStringLiteral("AppleDangerButton"));
     m_btnCancel->setEnabled(false);
-    m_btnExportMd = new QPushButton(cfgBox);
-    m_btnExportMd->setEnabled(false);
-    m_lblConstraintHint = new QLabel(cfgBox);
-    m_lblConstraintHint->setStyleSheet(QStringLiteral("color: #b45309; font-weight: 600;"));
+    m_btnOpenAiStudio = new QPushButton(cfgCard);
+    m_btnOpenAiStudio->setCursor(Qt::PointingHandCursor);
+    m_btnExportMd = new QPushButton(cfgCard);
+    m_exportMenu = new QMenu(m_btnExportMd);
+    m_actExportMd = m_exportMenu->addAction(QString(), this, &MainWindow::onExportMarkdownClicked);
+    m_actExportHtml = m_exportMenu->addAction(QString(), this, &MainWindow::onExportHtmlClicked);
+    m_actExportPdf = m_exportMenu->addAction(QString(), this, &MainWindow::onExportPdfClicked);
+    m_exportMenu->addSeparator();
+    m_actConvertMdToPdf = m_exportMenu->addAction(QString(), this, &MainWindow::onConvertMarkdownToPdfClicked);
+    m_actExportMd->setEnabled(false);
+    m_actExportHtml->setEnabled(false);
+    m_actExportPdf->setEnabled(false);
+    m_btnExportMd->setMenu(m_exportMenu);
+    m_btnExportMd->setEnabled(true); // Always enabled so local Markdown->PDF conversion is accessible anytime
+    m_lblConstraintHint = new QLabel(cfgCard);
+    m_lblConstraintHint->setObjectName(QStringLiteral("AppleConstraintHint"));
+    m_lblConstraintHint->setWordWrap(true);
 
     actionRow->addWidget(m_btnStart);
     actionRow->addWidget(m_btnCancel);
+    actionRow->addWidget(m_btnOpenAiStudio);
     actionRow->addWidget(m_btnExportMd);
-    actionRow->addSpacing(12);
+    actionRow->addSpacing(10);
     actionRow->addWidget(m_lblConstraintHint, 1);
     cfgGrid->addLayout(actionRow, 3, 0, 1, 7);
 
-    root->addWidget(cfgBox);
+    // Live Apple Activity Progress Strip (shown during async static analysis & test execution)
+    m_progressStrip = new QWidget(cfgCard);
+    m_progressStrip->setObjectName(QStringLiteral("AppleProgressStrip"));
+    auto *progRow = new QHBoxLayout(m_progressStrip);
+    progRow->setContentsMargins(12, 8, 12, 8);
+    progRow->setSpacing(10);
+    auto *progCol = new QVBoxLayout();
+    progCol->setContentsMargins(0, 0, 0, 0);
+    progCol->setSpacing(5);
+    m_progressLabel = new QLabel(m_progressStrip);
+    m_progressLabel->setObjectName(QStringLiteral("AppleProgressLabel"));
+    m_progressLabel->setWordWrap(false);
+    m_progressBar = new QProgressBar(m_progressStrip);
+    m_progressBar->setObjectName(QStringLiteral("AppleProgressBar"));
+    m_progressBar->setRange(0, 100);
+    m_progressBar->setValue(0);
+    m_progressBar->setTextVisible(false);
+    progCol->addWidget(m_progressLabel);
+    progCol->addWidget(m_progressBar);
+    m_btnCancelAnalyze = new QPushButton(m_progressStrip);
+    m_btnCancelAnalyze->setObjectName(QStringLiteral("AppleDangerButton"));
+    m_btnCancelAnalyze->setVisible(false);
+    connect(m_btnCancelAnalyze, &QPushButton::clicked, this, &MainWindow::onCancelAnalyzeClicked);
+    progRow->addLayout(progCol, 1);
+    progRow->addWidget(m_btnCancelAnalyze);
+    m_progressStrip->setVisible(false);
+    cfgGrid->addWidget(m_progressStrip, 4, 0, 1, 7);
 
-    // 3. Immutable summary banner (reflects full plan denominators regardless of view filters)
-    m_summaryLabel = new QLabel(central);
-    m_summaryLabel->setStyleSheet(
-        QStringLiteral("QLabel { background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 4px; padding: 6px 10px; font-weight: 600; color: #1e3a8a; }"));
+    cfgGrid->setColumnStretch(1, 2);
+    cfgGrid->setColumnStretch(4, 2);
+
+    root->addWidget(cfgCard);
+
+    // 2b. Immutable Apple Summary Pill Banner (reflects full plan denominators regardless of view filters)
+    m_summaryLabel = new QLabel(contentPane);
+    m_summaryLabel->setObjectName(QStringLiteral("AppleSummaryBanner"));
+    m_summaryLabel->setWordWrap(true);
     root->addWidget(m_summaryLabel);
 
-    // 4. Main workspace tabs
-    m_tabs = new QTabWidget(central);
+    // 2c. Smoothly Animated Workspace Pages
+    m_stack = new AppleAnimatedStack(contentPane);
 
-    // Tab 1: Test Cases Tree Table + Filter Toolbar
-    auto *casesTab = new QWidget(m_tabs);
-    auto *casesLayout = new QVBoxLayout(casesTab);
-    casesLayout->setContentsMargins(6, 6, 6, 6);
+    // Page 0: Test Cases Tree Table + Apple Filter Card
+    auto *casesPage = new QWidget(m_stack);
+    auto *casesLayout = new QVBoxLayout(casesPage);
+    casesLayout->setContentsMargins(2, 2, 2, 2);
+    casesLayout->setSpacing(10);
 
-    auto *filterRow = new QHBoxLayout();
-    m_lblFilterSev = new QLabel(casesTab);
-    m_comboFilterSev = new QComboBox(casesTab);
-    m_lblFilterCat = new QLabel(casesTab);
-    m_comboFilterCat = new QComboBox(casesTab);
-    m_lblFilterStatus = new QLabel(casesTab);
-    m_comboFilterStatus = new QComboBox(casesTab);
-    m_chkRequiredOnly = new QCheckBox(casesTab);
-    m_editSearch = new QLineEdit(casesTab);
+    auto *filterCard = new AppleCard(casesPage);
+    auto *filterRow = new QHBoxLayout(filterCard);
+    filterRow->setContentsMargins(14, 10, 14, 10);
+    filterRow->setSpacing(8);
+    m_lblFilterSev = new QLabel(filterCard);
+    m_comboFilterSev = new QComboBox(filterCard);
+    m_lblFilterCat = new QLabel(filterCard);
+    m_comboFilterCat = new QComboBox(filterCard);
+    m_lblFilterStatus = new QLabel(filterCard);
+    m_comboFilterStatus = new QComboBox(filterCard);
+    m_chkRequiredOnly = new QCheckBox(filterCard);
+    m_editSearch = new QLineEdit(filterCard);
 
     filterRow->addWidget(m_lblFilterSev);
     filterRow->addWidget(m_comboFilterSev);
@@ -232,43 +415,124 @@ void MainWindow::setupUi() {
     filterRow->addWidget(m_comboFilterStatus);
     filterRow->addWidget(m_chkRequiredOnly);
     filterRow->addWidget(m_editSearch, 1);
-    casesLayout->addLayout(filterRow);
+    casesLayout->addWidget(filterCard);
 
     m_treeModel = new CaseTreeModel(this);
     m_filterProxy = new CaseFilterProxyModel(this);
     m_filterProxy->setSourceModel(m_treeModel);
 
-    m_treeView = new QTreeView(casesTab);
+    auto *treeCard = new AppleCard(casesPage);
+    auto *treeCardLay = new QVBoxLayout(treeCard);
+    treeCardLay->setContentsMargins(10, 10, 10, 10);
+    m_treeView = new QTreeView(treeCard);
     m_treeView->setModel(m_filterProxy);
     m_treeView->setAlternatingRowColors(true);
     m_treeView->setUniformRowHeights(true);
     m_treeView->setSortingEnabled(false);
+    m_treeView->header()->setStretchLastSection(false);
     m_treeView->header()->setSectionResizeMode(CaseTreeModel::ColId, QHeaderView::ResizeToContents);
     m_treeView->header()->setSectionResizeMode(CaseTreeModel::ColName, QHeaderView::Stretch);
     m_treeView->header()->setSectionResizeMode(CaseTreeModel::ColSeverity, QHeaderView::ResizeToContents);
+    m_treeView->header()->setSectionResizeMode(CaseTreeModel::ColRequired, QHeaderView::ResizeToContents);
+    m_treeView->header()->setSectionResizeMode(CaseTreeModel::ColSource, QHeaderView::ResizeToContents);
     m_treeView->header()->setSectionResizeMode(CaseTreeModel::ColStatus, QHeaderView::ResizeToContents);
-    casesLayout->addWidget(m_treeView, 1);
+    m_treeView->header()->setSectionResizeMode(CaseTreeModel::ColDuration, QHeaderView::ResizeToContents);
+    m_treeView->header()->setSectionResizeMode(CaseTreeModel::ColReasonEvidence, QHeaderView::Interactive);
+    m_treeView->setColumnWidth(CaseTreeModel::ColReasonEvidence, 175);
+    treeCardLay->addWidget(m_treeView, 1);
+    casesLayout->addWidget(treeCard, 1);
 
-    // Tab 2: Live HUD Monitor
-    m_hudWidget = new HudPreviewWidget(m_tabs);
+    // Page 1: Live HUD Monitor
+    m_hudWidget = new HudPreviewWidget(m_stack);
 
-    // Tab 3: Standard Markdown Report
-    m_reportView = new QPlainTextEdit(m_tabs);
+    // Page 2: Standard Report Viewer (Rich HTML Preview + Markdown Source + Multi-Format Export)
+    auto *reportPage = new QWidget(m_stack);
+    auto *reportLay = new QVBoxLayout(reportPage);
+    reportLay->setContentsMargins(2, 2, 2, 2);
+    reportLay->setSpacing(10);
+
+    auto *reportBarCard = new AppleCard(reportPage);
+    auto *reportBar = new QHBoxLayout(reportBarCard);
+    reportBar->setContentsMargins(12, 8, 12, 8);
+    reportBar->setSpacing(8);
+    m_btnReportHtmlPreview = new QPushButton(reportBarCard);
+    m_btnReportHtmlPreview->setCheckable(true);
+    m_btnReportHtmlPreview->setChecked(true);
+    m_btnReportMdSource = new QPushButton(reportBarCard);
+    m_btnReportMdSource->setCheckable(true);
+    m_btnReportMdSource->setChecked(false);
+    m_btnReportExportMd = new QPushButton(reportBarCard);
+    m_btnReportExportMd->setEnabled(false);
+    m_btnReportExportHtml = new QPushButton(reportBarCard);
+    m_btnReportExportHtml->setEnabled(false);
+    m_btnReportExportPdf = new QPushButton(reportBarCard);
+    m_btnReportExportPdf->setObjectName(QStringLiteral("ApplePrimaryButton"));
+    m_btnReportExportPdf->setEnabled(false);
+    m_btnReportMd2Pdf = new QPushButton(reportBarCard);
+
+    reportBar->addWidget(m_btnReportHtmlPreview);
+    reportBar->addWidget(m_btnReportMdSource);
+    reportBar->addStretch(1);
+    reportBar->addWidget(m_btnReportExportMd);
+    reportBar->addWidget(m_btnReportExportHtml);
+    reportBar->addWidget(m_btnReportExportPdf);
+    reportBar->addWidget(m_btnReportMd2Pdf);
+    reportLay->addWidget(reportBarCard);
+
+    auto *reportCard = new AppleCard(reportPage);
+    auto *reportCardLay = new QVBoxLayout(reportCard);
+    reportCardLay->setContentsMargins(12, 12, 12, 12);
+    m_reportStack = new QStackedWidget(reportCard);
+    m_reportHtmlView = new QTextBrowser(m_reportStack);
+    m_reportHtmlView->setOpenExternalLinks(false);
+    m_reportView = new QPlainTextEdit(m_reportStack);
     m_reportView->setReadOnly(true);
+    m_reportView->setFont(AppleTheme::preferredMonoFont(10));
+    m_reportStack->addWidget(m_reportHtmlView); // index 0: Rich HTML preview
+    m_reportStack->addWidget(m_reportView);     // index 1: Markdown source
+    m_reportStack->setCurrentIndex(0);
+    reportCardLay->addWidget(m_reportStack);
+    reportLay->addWidget(reportCard, 1);
 
-    // Tab 4: Cross-Environment Parity Compare
-    m_parityWidget = new ParityCompareWidget(m_tabs);
+    connect(m_btnReportHtmlPreview, &QPushButton::clicked, this, [this]() {
+        m_reportStack->setCurrentIndex(0);
+        m_btnReportHtmlPreview->setChecked(true);
+        m_btnReportMdSource->setChecked(false);
+    });
+    connect(m_btnReportMdSource, &QPushButton::clicked, this, [this]() {
+        m_reportStack->setCurrentIndex(1);
+        m_btnReportHtmlPreview->setChecked(false);
+        m_btnReportMdSource->setChecked(true);
+    });
+    connect(m_btnReportExportMd, &QPushButton::clicked, this, &MainWindow::onExportMarkdownClicked);
+    connect(m_btnReportExportHtml, &QPushButton::clicked, this, &MainWindow::onExportHtmlClicked);
+    connect(m_btnReportExportPdf, &QPushButton::clicked, this, &MainWindow::onExportPdfClicked);
+    connect(m_btnReportMd2Pdf, &QPushButton::clicked, this, &MainWindow::onConvertMarkdownToPdfClicked);
 
-    m_tabs->addTab(casesTab, QString());
-    m_tabs->addTab(m_hudWidget, QString());
-    m_tabs->addTab(m_reportView, QString());
-    m_tabs->addTab(m_parityWidget, QString());
-    root->addWidget(m_tabs, 1);
+    // Page 3: Cross-Environment Parity Compare
+    m_parityWidget = new ParityCompareWidget(m_stack);
 
+    // Page 4: Product Specs, Regression Pack, Fixed Stress & Wine Trace
+    m_regSpecWidget = new RegressionSpecWidget(m_stack);
+
+    // Page 5: Built-in AI Product Doc & Full Case Authoring Studio (100+ Step-1 / 3000+ Post-Login)
+    m_aiStudioWidget = new AiCaseStudioWidget(m_stack);
+
+    m_stack->addWidget(casesPage);
+    m_stack->addWidget(m_hudWidget);
+    m_stack->addWidget(reportPage);
+    m_stack->addWidget(m_parityWidget);
+    m_stack->addWidget(m_regSpecWidget);
+    m_stack->addWidget(m_aiStudioWidget);
+    root->addWidget(m_stack, 1);
+
+    bodyRow->addWidget(contentPane, 1);
+    outerVBox->addLayout(bodyRow, 1);
     setCentralWidget(central);
 
     // Wire signals
     connect(m_comboLang, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onLanguageComboChanged);
+    connect(m_btnThemeToggle, &QPushButton::clicked, this, &MainWindow::onToggleThemeClicked);
     connect(m_btnHostEnv, &QPushButton::clicked, this, &MainWindow::onShowHostEnvClicked);
     connect(m_btnBrowse, &QPushButton::clicked, this, &MainWindow::onBrowseInput);
     connect(m_btnAnalyze, &QPushButton::clicked, this, &MainWindow::onAnalyzeClicked);
@@ -281,7 +545,15 @@ void MainWindow::setupUi() {
     connect(m_btnAiConfig, &QPushButton::clicked, this, &MainWindow::onConfigureAiClicked);
     connect(m_btnStart, &QPushButton::clicked, this, &MainWindow::onStartTestClicked);
     connect(m_btnCancel, &QPushButton::clicked, this, &MainWindow::onCancelTestClicked);
-    connect(m_btnExportMd, &QPushButton::clicked, this, &MainWindow::onExportMarkdownClicked);
+    connect(m_btnOpenAiStudio, &QPushButton::clicked, this, [this]() { selectWorkspacePage(5, true); });
+    connect(m_regSpecWidget, &RegressionSpecWidget::replayFixedStressRequested,
+            this, &MainWindow::onReplayFixedStressRequested);
+    connect(m_aiStudioWidget, &AiCaseStudioWidget::casesAppliedToPlan,
+            this, &MainWindow::onAiStudioCasesApplied);
+    connect(m_aiStudioWidget, &AiCaseStudioWidget::statusMessageRequested, this, [this](const QString &msg) {
+        m_lastStatusMessage = msg;
+        statusBar()->showMessage(msg, 8000);
+    });
 
     connect(m_comboFilterSev, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { onFiltersChanged(); });
     connect(m_comboFilterCat, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { onFiltersChanged(); });
@@ -290,11 +562,68 @@ void MainWindow::setupUi() {
     connect(m_editSearch, &QLineEdit::textChanged, this, [this](const QString &) { onFiltersChanged(); });
 }
 
+void MainWindow::selectWorkspacePage(int index, bool animate) {
+    if (!m_stack || index < 0 || index >= m_stack->count()) return;
+    m_stack->switchToIndex(index, animate);
+    for (int i = 0; i < m_navButtons.size(); ++i) {
+        m_navButtons[i]->setActive(i == index);
+    }
+}
+
+void MainWindow::onToggleThemeClicked() {
+    AppleTheme::instance().toggleAppearance();
+}
+
+void MainWindow::onAppearanceChanged(AppleAppearance mode) {
+    setStyleSheet(AppleTheme::buildStyleSheet(mode));
+    if (m_btnThemeToggle) {
+        m_btnThemeToggle->setText(mode == AppleAppearance::Dark
+                                      ? trBi("浅色外观", "Light Mode")
+                                      : trBi("深色外观", "Dark Mode"));
+    }
+}
+
+void MainWindow::syncRegressionSpecContext() {
+    const int idx = m_comboEntry ? m_comboEntry->currentIndex() : -1;
+    const CandidateEntry *entryPtr = (idx >= 0 && idx < m_manifest.entries.size()) ? &m_manifest.entries[idx] : nullptr;
+    const QString repDir = (m_hasOutcome && m_lastOutcome.published) ? m_lastOutcome.reportDir : QString();
+    if (m_regSpecWidget) {
+        m_regSpecWidget->setContext(m_profilesDir,
+                                    m_manifest.entries.isEmpty() ? nullptr : &m_manifest,
+                                    entryPtr,
+                                    m_previewPlan.cases.isEmpty() ? nullptr : &m_previewPlan,
+                                    repDir);
+    }
+    if (m_aiStudioWidget) {
+        m_aiStudioWidget->setTargetContext(
+            m_manifest,
+            entryPtr ? *entryPtr : CandidateEntry{},
+            m_previewPlan,
+            m_profilesDir);
+        m_aiStudioWidget->setAiSettings(m_chkAiEnabled && m_chkAiEnabled->isChecked(), m_aiConfig);
+        m_aiStudioWidget->setAiTransportFactoryForTesting(m_testAiTransportFactory);
+    }
+}
+
 void MainWindow::retranslateUi() {
     setWindowTitle(trBi("WineVerity — Wine 应用自动化验证工作台", "WineVerity — Wine Application Verification Workbench"));
-    m_lblHeaderTitle->setText(trBi("WineVerity 自动化验证与跨环境对比工作台", "WineVerity Automated Verification & Parity Workbench"));
+    m_lblHeaderTitle->setText(trBi("WineVerity", "WineVerity"));
+    m_lblHeaderSubtitle->setText(trBi("Wine 应用自动化验证与跨环境回归工作台", "Automated Wine Verification & Regression Workbench"));
     m_btnHostEnv->setText(trBi("环境指纹", "Host Fingerprint"));
+    m_btnThemeToggle->setText(AppleTheme::instance().isDark()
+                                  ? trBi("浅色外观", "Light Mode")
+                                  : trBi("深色外观", "Dark Mode"));
     m_lblLanguage->setText(trBi("语言:", "Language:"));
+    m_lblSidebarSection->setText(trBi("工作区导航", "WORKSPACE"));
+
+    if (m_navButtons.size() >= 6) {
+        m_navButtons[0]->setText(trBi("  用例与分级树表", "  Cases & Severity Tree"));
+        m_navButtons[1]->setText(trBi("  实时可视监控 (HUD)", "  Live Visual HUD"));
+        m_navButtons[2]->setText(trBi("  报告与 PDF 导出", "  Report & PDF Export"));
+        m_navButtons[3]->setText(trBi("  跨环境对比 Diff", "  Parity Comparison"));
+        m_navButtons[4]->setText(trBi("  规格 · 回归 · 追踪", "  Specs & Regression"));
+        m_navButtons[5]->setText(trBi("  AI 文档与全量用例", "  AI Doc & Case Studio"));
+    }
 
     m_lblInput->setText(trBi("安装包 / 入口:", "Package / Entry:"));
     m_editInput->setPlaceholderText(trBi("选择 .deb、.desktop、.sh 或 .exe 文件...", "Select a .deb, .desktop, .sh, or .exe file..."));
@@ -306,13 +635,31 @@ void MainWindow::retranslateUi() {
     m_lblLogin->setText(trBi("登录策略:", "Login Policy:"));
     m_lblDisplay->setText(trBi("显示模式:", "Display:"));
     m_lblIntensity->setText(trBi("测试强度:", "Intensity:"));
-    m_chkAiEnabled->setText(trBi("启用 AI 网关 (IP-1..IP-6)", "Enable AI Gateway (IP-1..IP-6)"));
-    m_btnAiConfig->setText(trBi("AI 配置...", "AI Config..."));
+    m_chkAiEnabled->setText(trBi("启用 AI 网关", "Enable AI Gateway"));
+    m_chkAiEnabled->setToolTip(trBi("启用 DeepSeek / OpenAI 兼容 / Ollama 网关 (IP-1..IP-6)",
+                                    "Enable DeepSeek / OpenAI-compatible / Ollama gateway (IP-1..IP-6)"));
+    updateAiConfigButtonSummary();
     m_chkAutoDeleteSandbox->setText(trBi("测试后删除临时沙箱（默认）", "Delete temp sandbox after run (default)"));
 
     m_btnStart->setText(trBi("开始测试", "Start Test"));
     m_btnCancel->setText(trBi("取消测试", "Cancel"));
-    m_btnExportMd->setText(trBi("导出 Markdown 报告", "Export Markdown"));
+    if (m_btnOpenAiStudio) {
+        m_btnOpenAiStudio->setText(trBi("AI 生成全量用例 (100+)", "AI Author Full Cases (100+)"));
+    }
+    m_btnExportMd->setText(trBi("导出报告 (MD/HTML/PDF)", "Export Report (MD/HTML/PDF)"));
+    if (m_actExportMd) m_actExportMd->setText(trBi("导出 Markdown (.md)...", "Export Markdown (.md)..."));
+    if (m_actExportHtml) m_actExportHtml->setText(trBi("导出 HTML 报告 (.html)...", "Export HTML Report (.html)..."));
+    if (m_actExportPdf) m_actExportPdf->setText(trBi("导出 PDF 报告 (.pdf)...", "Export PDF Report (.pdf)..."));
+    if (m_actConvertMdToPdf) m_actConvertMdToPdf->setText(trBi("本地 Markdown 转 PDF...", "Convert Markdown File to PDF..."));
+    if (m_btnReportHtmlPreview) m_btnReportHtmlPreview->setText(trBi("排版预览 (HTML)", "Formatted Preview (HTML)"));
+    if (m_btnReportMdSource) m_btnReportMdSource->setText(trBi("Markdown 源码", "Markdown Source"));
+    if (m_btnReportExportMd) m_btnReportExportMd->setText(trBi("导出 MD", "Export MD"));
+    if (m_btnReportExportHtml) m_btnReportExportHtml->setText(trBi("导出 HTML", "Export HTML"));
+    if (m_btnReportExportPdf) m_btnReportExportPdf->setText(trBi("导出 PDF", "Export PDF"));
+    if (m_btnReportMd2Pdf) m_btnReportMd2Pdf->setText(trBi("Markdown 转 PDF...", "Markdown to PDF..."));
+    if (m_btnCancelAnalyze) {
+        m_btnCancelAnalyze->setText(trBi("取消分析", "Cancel Analysis"));
+    }
 
     // Preserve current combobox data values across retranslation
     auto repopulateCombo = [](QComboBox *cb, const QList<QPair<QString, QVariant>> &items) {
@@ -386,11 +733,6 @@ void MainWindow::retranslateUi() {
     m_chkRequiredOnly->setText(trBi("仅看必测", "Required Only"));
     m_editSearch->setPlaceholderText(trBi("搜索用例 ID / 名称 / 原因码...", "Filter by Case ID / name / reason..."));
 
-    m_tabs->setTabText(0, trBi("测试用例与分级树表", "Test Cases & Severity Tree"));
-    m_tabs->setTabText(1, trBi("实时可视监控 (HUD)", "Live Visual Monitor (HUD)"));
-    m_tabs->setTabText(2, trBi("Markdown 报告预览", "Markdown Report"));
-    m_tabs->setTabText(3, trBi("跨环境对比 (Parity Diff)", "Cross-Env Parity Diff"));
-
     onIntensityOrAiChanged();
     updateSummaryBanner();
 }
@@ -401,6 +743,7 @@ void MainWindow::onLanguageComboChanged(int index) {
 }
 
 void MainWindow::onBrowseInput() {
+    if (m_running || m_analyzing || m_closing) return;
     const QString path = QFileDialog::getOpenFileName(
         this,
         trBi("选择被测安装包或入口", "Select Package or Entry"),
@@ -408,31 +751,202 @@ void MainWindow::onBrowseInput() {
         trBi("支持的文件 (*.deb *.desktop *.sh *.exe);;所有文件 (*)", "Supported Files (*.deb *.desktop *.sh *.exe);;All Files (*)"));
     if (!path.isEmpty()) {
         m_editInput->setText(path);
-        QString err;
-        if (!analyzeInputPath(path, &err)) {
-            QMessageBox::warning(this, trBi("静态分析失败", "Static Analysis Failed"), err);
-        }
+        startAnalyzeAsync(path);
     }
 }
 
 void MainWindow::onAnalyzeClicked() {
-    QString err;
-    if (!analyzeInputPath(m_editInput->text().trimmed(), &err)) {
-        QMessageBox::warning(this, trBi("静态分析失败", "Static Analysis Failed"), err);
+    if (m_running || m_analyzing || m_closing) return;
+    const QString trimmed = m_editInput->text().trimmed();
+    if (trimmed.isEmpty()) {
+        QMessageBox::warning(this,
+                             trBi("静态分析失败", "Static Analysis Failed"),
+                             trBi("请先指定被测 .deb 或程序入口路径。", "Please specify a .deb or entry path first."));
+        return;
+    }
+    startAnalyzeAsync(trimmed);
+}
+
+QString MainWindow::formatStageProgressText(bool isAnalyze,
+                                            const QString &stage,
+                                            const QString &detail,
+                                            int percent) const {
+    QString prefix = isAnalyze ? trBi("静态分析", "Analyzing") : trBi("测试执行", "Testing");
+    QString stageLabel;
+    if (stage == QLatin1String("hashing")) {
+        stageLabel = trBi("计算安装包 SHA256 校验和", "Computing SHA-256 checksum");
+    } else if (stage == QLatin1String("control")) {
+        stageLabel = trBi("读取 DEBIAN/control 元数据", "Reading DEBIAN/control metadata");
+    } else if (stage == QLatin1String("scanning")) {
+        stageLabel = trBi("流式扫描安装包结构（不落盘冗余文件）", "Streaming package entries (selective)");
+    } else if (stage == QLatin1String("parsing") || stage == QLatin1String("parse")) {
+        stageLabel = trBi("解析启动入口、PE 与注册表", "Parsing entries, PE & registry");
+    } else if (stage == QLatin1String("parse_cached")) {
+        stageLabel = trBi("复用已完成静态分析清单", "Reusing analyzed manifest");
+    } else if (stage == QLatin1String("unpack_cache")) {
+        stageLabel = trBi("命中本地只读沙箱缓存", "Hit local read-only sandbox cache");
+    } else if (stage == QLatin1String("unpacking")) {
+        stageLabel = trBi("解压只读沙箱镜像到缓存", "Extracting read-only sandbox cache");
+    } else if (stage == QLatin1String("plan")) {
+        stageLabel = trBi("编译与冻结测试计划", "Compiling & freezing test plan");
+    } else if (stage == QLatin1String("ai_plan")) {
+        stageLabel = trBi("AI 文档检索与全量用例编写", "AI doc retrieval & case authoring");
+    } else if (stage == QLatin1String("execute")) {
+        stageLabel = trBi("执行测试用例", "Executing test cases");
+    } else if (stage == QLatin1String("login_takeover")) {
+        stageLabel = trBi("等待人工 VNC 登录接管", "Waiting for VNC login takeover");
+    } else if (stage == QLatin1String("ai_explore")) {
+        stageLabel = trBi("AI 高强度动态探索", "AI runtime exploration");
+    } else if (stage == QLatin1String("finalize")) {
+        stageLabel = trBi("归档证据、清理沙箱并生成报告", "Archiving evidence & publishing report");
+    } else if (stage == QLatin1String("done")) {
+        stageLabel = trBi("完成", "Completed");
+    } else {
+        stageLabel = stage;
+    }
+
+    QString out = QStringLiteral("%1 · %2").arg(prefix, stageLabel);
+    if (!detail.isEmpty()) {
+        out += QStringLiteral(" — %1").arg(detail);
+    }
+    if (percent >= 0) {
+        out += QStringLiteral(" (%1%)").arg(std::clamp(percent, 0, 100));
+    }
+    return out;
+}
+
+void MainWindow::updateProgressDisplay(bool active, int percent, const QString &text, bool showCancelAnalyze) {
+    if (!m_progressStrip || !m_progressBar || !m_progressLabel) return;
+    m_progressStrip->setVisible(active);
+    if (!active) {
+        m_progressBar->setRange(0, 100);
+        m_progressBar->setValue(0);
+        m_progressLabel->clear();
+        if (m_btnCancelAnalyze) m_btnCancelAnalyze->setVisible(false);
+        return;
+    }
+    if (percent < 0) {
+        if (m_progressBar->maximum() != 0) {
+            m_progressBar->setRange(0, 0); // Smooth macOS indeterminate progress animation
+        }
+    } else {
+        if (m_progressBar->maximum() != 100) {
+            m_progressBar->setRange(0, 100);
+        }
+        m_progressBar->setValue(std::clamp(percent, 0, 100));
+    }
+    m_progressLabel->setText(text);
+    if (m_btnCancelAnalyze) {
+        m_btnCancelAnalyze->setVisible(showCancelAnalyze);
+        m_btnCancelAnalyze->setEnabled(showCancelAnalyze && !m_analyzeCancelFlag.load());
     }
 }
 
-bool MainWindow::analyzeInputPath(const QString &path, QString *errorOut) {
-    if (errorOut) errorOut->clear();
+void MainWindow::setAnalyzingState(bool analyzing) {
+    m_analyzing = analyzing;
+    if (m_glassHeader) m_glassHeader->setRunningPulse(m_running || m_analyzing);
+    const bool busy = m_running || m_analyzing;
+    m_btnAnalyze->setEnabled(!busy);
+    m_btnBrowse->setEnabled(!busy);
+    if (!analyzing && !m_running) {
+        updateProgressDisplay(false, 0, QString(), false);
+    }
+    updateStartButtonState();
+}
+
+void MainWindow::startAnalyzeAsync(const QString &path) {
+    if (m_running || m_closing) return;
     const QString trimmed = path.trimmed();
+    if (trimmed.isEmpty()) {
+        AnalyzeOutcome emptyOut;
+        emptyOut.ok = false;
+        emptyOut.error = trBi("请先指定被测 .deb 或程序入口路径。", "Please specify a .deb or entry path first.");
+        applyAnalyzeOutcome(emptyOut, true);
+        return;
+    }
+    if (m_analyzeWatcher.isRunning()) {
+        m_analyzeCancelFlag.store(true);
+        m_analyzeWatcher.disconnect();
+        m_analyzeWatcher.waitForFinished();
+        connect(&m_analyzeWatcher, &QFutureWatcher<AnalyzeOutcome>::finished, this, &MainWindow::onAnalyzeFinished);
+    }
+
+    m_editInput->setText(trimmed);
+    m_analyzeCancelFlag.store(false);
+    const quint64 gen = ++m_analyzeGen;
+    m_watcherAnalyzeGen = gen;
+    setAnalyzingState(true);
+
+    const QString fname = QFileInfo(trimmed).fileName();
+    const QString initText = formatStageProgressText(true, QStringLiteral("hashing"), fname, 0);
+    updateProgressDisplay(true, 0, initText, true);
+    statusBar()->showMessage(initText);
+
+    m_analyzeWatcher.setFuture(QtConcurrent::run([this, gen, trimmed]() -> AnalyzeOutcome {
+        AnalyzeOutcome out;
+        out.inputPath = trimmed;
+        const QFileInfo fi(trimmed);
+        if (fi.exists()) {
+            out.fileSize = fi.size();
+            out.mtimeMs = fi.lastModified().toMSecsSinceEpoch();
+        }
+        auto cb = [this, gen](const AnalyzeProgress &ap) {
+            QMetaObject::invokeMethod(this, [this, gen, ap]() {
+                if (m_closing || gen != m_analyzeGen || !m_analyzing) return;
+                const QString msg = formatStageProgressText(true, ap.stage, ap.detail, ap.percent);
+                updateProgressDisplay(true, ap.percent, msg, true);
+                statusBar()->showMessage(msg);
+            }, Qt::QueuedConnection);
+        };
+        out.ok = PackageAnalyzer::analyze(trimmed, &out.manifest, &out.error, cb, &m_analyzeCancelFlag);
+        out.cancelled = m_analyzeCancelFlag.load();
+        return out;
+    }));
+}
+
+void MainWindow::onCancelAnalyzeClicked() {
+    if (!m_analyzing) return;
+    m_analyzeCancelFlag.store(true);
+    if (m_btnCancelAnalyze) m_btnCancelAnalyze->setEnabled(false);
+    const QString msg = trBi("正在取消静态分析并清理临时文件...", "Cancelling static analysis and cleaning temporary files...");
+    updateProgressDisplay(true, -1, msg, true);
+    statusBar()->showMessage(msg);
+}
+
+void MainWindow::cancelAnalyzeForTesting() {
+    onCancelAnalyzeClicked();
+}
+
+void MainWindow::onAnalyzeFinished() {
+    if (m_closing || m_watcherAnalyzeGen != m_analyzeGen) {
+        setAnalyzingState(false);
+        return;
+    }
+    const AnalyzeOutcome out = m_analyzeWatcher.result();
+    setAnalyzingState(false);
+    applyAnalyzeOutcome(out, !out.cancelled);
+}
+
+void MainWindow::applyAnalyzeOutcome(const AnalyzeOutcome &outcome, bool showErrorDialog) {
+    auto setReportExportEnabled = [&](bool en) {
+        if (m_actExportMd) m_actExportMd->setEnabled(en);
+        if (m_actExportHtml) m_actExportHtml->setEnabled(en);
+        if (m_actExportPdf) m_actExportPdf->setEnabled(en);
+        if (m_btnReportExportMd) m_btnReportExportMd->setEnabled(en);
+        if (m_btnReportExportHtml) m_btnReportExportHtml->setEnabled(en);
+        if (m_btnReportExportPdf) m_btnReportExportPdf->setEnabled(en);
+    };
     auto resetInvalidAnalysis = [&]() {
         m_analyzedInputPath.clear();
+        m_analyzedFileSize = -1;
+        m_analyzedMtimeMs = -1;
         m_manifest = AppManifest{};
         m_previewPlan = TestPlan{};
         m_planValid = false;
         m_planErrorHint.clear();
         m_hasOutcome = false;
-        m_btnExportMd->setEnabled(false);
+        setReportExportEnabled(false);
+        if (m_reportHtmlView) m_reportHtmlView->clear();
         {
             const QSignalBlocker blocker(m_comboEntry);
             m_comboEntry->clear();
@@ -442,28 +956,33 @@ bool MainWindow::analyzeInputPath(const QString &path, QString *errorOut) {
         updateStartButtonState();
     };
 
-    if (trimmed.isEmpty()) {
+    if (outcome.cancelled) {
         resetInvalidAnalysis();
-        if (errorOut) *errorOut = trBi("请先指定被测 .deb 或程序入口路径。", "Please specify a .deb or entry path first.");
-        return false;
+        m_lastStatusMessage = trBi("已取消静态分析。", "Static analysis cancelled.");
+        statusBar()->showMessage(m_lastStatusMessage, 5000);
+        return;
     }
-    m_editInput->setText(trimmed);
 
-    AppManifest manifest;
-    QString err;
-    if (!PackageAnalyzer::analyze(trimmed, &manifest, &err)) {
+    if (!outcome.ok) {
         resetInvalidAnalysis();
-        m_planErrorHint = err;
+        m_planErrorHint = outcome.error;
         updateStartButtonState();
-        if (errorOut) *errorOut = err;
-        return false;
+        m_lastStatusMessage = trBi("静态分析失败：%1", "Static analysis failed: %1").arg(outcome.error);
+        statusBar()->showMessage(m_lastStatusMessage, 8000);
+        if (showErrorDialog) {
+            QMessageBox::warning(this, trBi("静态分析失败", "Static Analysis Failed"), outcome.error);
+        }
+        return;
     }
 
-    m_manifest = manifest;
-    m_analyzedInputPath = trimmed;
+    m_manifest = outcome.manifest;
+    m_analyzedInputPath = outcome.inputPath;
+    m_analyzedFileSize = outcome.fileSize;
+    m_analyzedMtimeMs = outcome.mtimeMs;
     ++m_activeRunGen;
     m_hasOutcome = false;
-    m_btnExportMd->setEnabled(false);
+    setReportExportEnabled(false);
+    if (m_reportHtmlView) m_reportHtmlView->clear();
 
     {
         const QSignalBlocker blocker(m_comboEntry);
@@ -477,11 +996,38 @@ bool MainWindow::analyzeInputPath(const QString &path, QString *errorOut) {
     }
 
     rebuildPlanPreview();
-    statusBar()->showMessage(
-        trBi("已完成静态分析：发现 %1 个候选入口", "Static analysis complete: found %1 candidate entry(s)")
-            .arg(m_manifest.entries.size()),
-        5000);
-    return true;
+    if (!m_manifest.warnings.isEmpty() && m_lblConstraintHint && m_lblConstraintHint->text().isEmpty()) {
+        m_lblConstraintHint->setText(trBi("包结构预警：%1", "Package Warning: %1").arg(m_manifest.warnings.first()));
+    }
+    m_lastStatusMessage = trBi("已完成静态分析：发现 %1 个候选入口", "Static analysis complete: found %1 candidate entry(s)")
+                              .arg(m_manifest.entries.size());
+    statusBar()->showMessage(m_lastStatusMessage, 5000);
+}
+
+bool MainWindow::analyzeInputPath(const QString &path, QString *errorOut) {
+    if (errorOut) errorOut->clear();
+    const QString trimmed = path.trimmed();
+    AnalyzeOutcome out;
+    out.inputPath = trimmed;
+    if (trimmed.isEmpty()) {
+        out.ok = false;
+        out.error = trBi("请先指定被测 .deb 或程序入口路径。", "Please specify a .deb or entry path first.");
+        applyAnalyzeOutcome(out, false);
+        if (errorOut) *errorOut = out.error;
+        return false;
+    }
+    m_editInput->setText(trimmed);
+    const QFileInfo fi(trimmed);
+    if (fi.exists()) {
+        out.fileSize = fi.size();
+        out.mtimeMs = fi.lastModified().toMSecsSinceEpoch();
+    }
+    out.ok = PackageAnalyzer::analyze(trimmed, &out.manifest, &out.error);
+    applyAnalyzeOutcome(out, false);
+    if (!out.ok && errorOut) {
+        *errorOut = out.error;
+    }
+    return out.ok;
 }
 
 void MainWindow::onEntryChanged(int) {
@@ -556,7 +1102,7 @@ void MainWindow::updateStartButtonState() {
     } else {
         m_lblConstraintHint->clear();
     }
-    m_btnStart->setEnabled(!m_running && !m_closing && ok);
+    m_btnStart->setEnabled(!m_running && !m_analyzing && !m_closing && ok);
 }
 
 void MainWindow::onIntensityOrAiChanged() {
@@ -616,6 +1162,34 @@ void MainWindow::rebuildPlanPreview() {
     }
     updateSummaryBanner();
     updateStartButtonState();
+    syncRegressionSpecContext();
+}
+
+void MainWindow::onAiStudioCasesApplied(const AiAuthoringResult &result) {
+    if (result.authoredCases.isEmpty() || m_previewPlan.cases.isEmpty()) return;
+    QSet<QString> existingIds;
+    for (const auto &c : m_previewPlan.cases) existingIds.insert(c.caseId);
+    int merged = 0;
+    for (TestCaseSpec tc : result.authoredCases) {
+        if (existingIds.contains(tc.caseId) || tc.caseId.startsWith(QLatin1String("BASE-"))) continue;
+        if (m_previewPlan.intensity == Intensity::Low && (tc.intensity == Intensity::High || tc.hasStressProfile)) {
+            tc.intensity = Intensity::Low;
+            tc.hasStressProfile = false;
+            tc.stressProfile = QJsonObject{};
+        }
+        existingIds.insert(tc.caseId);
+        m_previewPlan.cases.append(tc);
+        ++merged;
+    }
+    m_treeModel->loadPlan(m_previewPlan);
+    m_treeView->expandAll();
+    updateSummaryBanner();
+    if (merged > 0) {
+        m_lastStatusMessage = trBi("已合并 %1 条 AI 文档用例，当前待测用例共 %2 条。",
+                                   "Merged %1 AI doc-driven cases; total planned cases: %2.")
+                                  .arg(merged).arg(m_previewPlan.cases.size());
+        statusBar()->showMessage(m_lastStatusMessage, 8000);
+    }
 }
 
 void MainWindow::onFiltersChanged() {
@@ -631,12 +1205,16 @@ void MainWindow::onFiltersChanged() {
 void MainWindow::updateSummaryBanner() {
     if (m_hasOutcome) {
         const auto &sum = m_lastOutcome.result.summary;
+        const int authoredUiCnt = m_lastOutcome.result.aiExploration.value(QLatin1String("authored_ui_cases_count")).toInt(0);
+        const QString authoredTag = authoredUiCnt > 0
+            ? trBi(" | 登录后自动编排: %1 条", " | Post-Login Authored: %1").arg(authoredUiCnt)
+            : QString();
         const QString publishTag = m_lastOutcome.published
             ? QString()
             : trBi(" | [报告发布失败]", " | [REPORT UNPUBLISHED]");
         m_summaryLabel->setText(
-            trBi("结论: %1 | 运行: %2 | 清理: %3 | 固定计划通过率: %4 | 覆盖率: %5 | 去重缺陷: %6 (P0:%7 P1:%8 P2:%9 P3:%10)%11",
-                 "Verdict: %1 | Run: %2 | Cleanup: %3 | Fixed Pass Rate: %4 | Coverage: %5 | Unique Defects: %6 (P0:%7 P1:%8 P2:%9 P3:%10)%11")
+            trBi("结论: %1 | 运行: %2 | 清理: %3 | 固定计划通过率: %4 | 覆盖率: %5 | 去重缺陷: %6 (P0:%7 P1:%8 P2:%9 P3:%10)%11%12",
+                 "Verdict: %1 | Run: %2 | Cleanup: %3 | Fixed Pass Rate: %4 | Coverage: %5 | Unique Defects: %6 (P0:%7 P1:%8 P2:%9 P3:%10)%11%12")
                 .arg(I18n::instance().verdictName(sum.verdict),
                      toString(m_lastOutcome.result.runStatus),
                      toString(m_lastOutcome.result.cleanupStatus),
@@ -647,7 +1225,7 @@ void MainWindow::updateSummaryBanner() {
                 .arg(sum.defectsBySeverity.value(Severity::P1, 0))
                 .arg(sum.defectsBySeverity.value(Severity::P2, 0))
                 .arg(sum.defectsBySeverity.value(Severity::P3, 0))
-                .arg(publishTag));
+                .arg(authoredTag, publishTag));
     } else if (!m_previewPlan.cases.isEmpty()) {
         m_summaryLabel->setText(
             trBi("已冻结固定计划预览 · 分类: %1 | 生命周期: %2 | 共 %3 项适用用例（筛选视图不改变统计分母）",
@@ -659,18 +1237,43 @@ void MainWindow::updateSummaryBanner() {
             trBi("就绪：请导入 .deb 安装包或程序入口并点击“静态分析”生成分层测试计划。",
                  "Ready: import a .deb package or application entry and click Analyze to generate the test plan."));
     }
+    if (m_lblSidebarStatus) {
+        const QString modeTxt = m_running
+            ? trBi("状态：执行中", "State: Running")
+            : (m_hasOutcome
+                   ? trBi("上次结论：%1", "Last Verdict: %1").arg(I18n::instance().verdictName(m_lastOutcome.result.summary.verdict))
+                   : trBi("状态：就绪", "State: Ready"));
+        const QString profTxt = m_previewPlan.appProfile.isEmpty()
+            ? trBi("模板：未分析", "Profile: —")
+            : trBi("模板：%1", "Profile: %1").arg(m_previewPlan.appProfile);
+        const QString traceTxt = (m_regSpecWidget && m_regSpecWidget->traceWineApiEnabled())
+            ? trBi("追踪：+relay 诊断", "Trace: +relay ON")
+            : trBi("追踪：正常关闭", "Trace: Normal OFF");
+        m_lblSidebarStatus->setText(QStringLiteral("%1\n%2\n%3").arg(modeTxt, profTxt, traceTxt));
+    }
 }
 
 void MainWindow::setRunningState(bool running) {
     m_running = running;
-    m_btnAnalyze->setEnabled(!running);
-    m_btnBrowse->setEnabled(!running);
+    if (m_glassHeader) m_glassHeader->setRunningPulse(m_running || m_analyzing);
+    const bool busy = m_running || m_analyzing;
+    m_btnAnalyze->setEnabled(!busy);
+    m_btnBrowse->setEnabled(!busy);
     m_btnCancel->setEnabled(running);
+    if (running) {
+        updateProgressDisplay(true,
+                              2,
+                              formatStageProgressText(false, QStringLiteral("parse"), QFileInfo(m_editInput->text().trimmed()).fileName(), 2),
+                              false);
+    } else if (!m_analyzing) {
+        updateProgressDisplay(false, 0, QString(), false);
+    }
     updateStartButtonState();
+    updateSummaryBanner();
 }
 
 void MainWindow::onStartTestClicked() {
-    if (m_running || m_runWatcher.isRunning() || m_closing) {
+    if (m_running || m_analyzing || m_runWatcher.isRunning() || m_closing) {
         return;
     }
     QString reason;
@@ -681,6 +1284,11 @@ void MainWindow::onStartTestClicked() {
 
     RunOptions opts;
     opts.inputPath = m_editInput->text().trimmed();
+    if (m_analyzedInputPath == opts.inputPath && !m_manifest.entries.isEmpty()) {
+        opts.precomputedManifest = m_manifest;
+        opts.precomputedFileSize = m_analyzedFileSize;
+        opts.precomputedMtimeMs = m_analyzedMtimeMs;
+    }
     opts.entryId = m_comboEntry->currentData().toString();
     opts.explicitProfileId = m_comboProfile->currentData().toString();
     opts.profilesDir = m_profilesDir;
@@ -692,8 +1300,64 @@ void MainWindow::onStartTestClicked() {
     opts.aiConfig = m_aiConfig;
     opts.aiConfig.enabled = opts.aiEnabled;
     opts.aiModel = m_aiConfig.model;
+    opts.enableAiDocAuthoring = opts.aiEnabled && m_aiConfig.enableDocDrivenAuthoring;
+    opts.deepUiCrawl = (opts.intensity == Intensity::High) && m_aiConfig.deepUiCrawl;
+    if (m_aiStudioWidget && m_aiStudioWidget->hasAuthoredCasesForCurrentTarget()) {
+        const AiAuthoringResult &ar = m_aiStudioWidget->lastResult();
+        opts.extraPlannedCases = ar.authoredCases;
+        QJsonObject sumObj = ar.toJson();
+        sumObj.remove(QStringLiteral("cases"));
+        sumObj.remove(QStringLiteral("transcript"));
+        opts.precomputedAiAuthoringSummary = sumObj;
+        opts.precomputedProductDocMarkdown = ar.productDoc.markdownDoc;
+    }
     opts.loginStrategy = m_comboLogin->currentData().toString();
     opts.retainSandbox = !m_chkAutoDeleteSandbox->isChecked();
+    if (m_regSpecWidget) {
+        opts.requirementsPath = m_regSpecWidget->requirementsPath();
+        opts.traceWineApi = m_regSpecWidget->traceWineApiEnabled();
+        opts.traceModules = m_regSpecWidget->traceWineModules();
+    }
+    launchRunWithOptions(std::move(opts));
+}
+
+void MainWindow::onReplayFixedStressRequested(const QString &recipePath) {
+    if (m_running || m_analyzing || m_runWatcher.isRunning() || m_closing) {
+        return;
+    }
+    const QString inputPath = m_editInput->text().trimmed();
+    if (inputPath.isEmpty()) {
+        QMessageBox::warning(this, trBi("缺少安装包", "Input Package Required"),
+                             trBi("请先在顶部输入栏选择要回放的目标 .deb 或程序入口。",
+                                  "Please select the target .deb or entry path in the top bar first."));
+        return;
+    }
+    RunOptions opts;
+    opts.inputPath = inputPath;
+    if (m_analyzedInputPath == opts.inputPath && !m_manifest.entries.isEmpty()) {
+        opts.precomputedManifest = m_manifest;
+        opts.precomputedFileSize = m_analyzedFileSize;
+        opts.precomputedMtimeMs = m_analyzedMtimeMs;
+    }
+    opts.entryId = m_comboEntry->currentData().toString();
+    opts.profilesDir = m_profilesDir;
+    if (!m_reportBaseDirOverride.isEmpty()) {
+        opts.reportBaseDir = m_reportBaseDirOverride;
+    }
+    opts.fixedStressReplay = true;
+    opts.stressRecipePath = recipePath;
+    opts.aiEnabled = false;
+    opts.loginStrategy = m_comboLogin->currentData().toString();
+    opts.retainSandbox = !m_chkAutoDeleteSandbox->isChecked();
+    if (m_regSpecWidget) {
+        opts.traceWineApi = m_regSpecWidget->traceWineApiEnabled();
+        opts.traceModules = m_regSpecWidget->traceWineModules();
+    }
+    selectWorkspacePage(1, true);
+    launchRunWithOptions(std::move(opts));
+}
+
+void MainWindow::launchRunWithOptions(RunOptions opts) {
     opts.aiTransportFactory = m_testAiTransportFactory;
     opts.controlProbeFactory = m_testControlProbeFactory;
     m_cancelFlag.store(false);
@@ -764,6 +1428,14 @@ void MainWindow::onStartTestClicked() {
             statusBar()->showMessage(QStringLiteral("[%1] %2").arg(stage, detail));
         }, Qt::QueuedConnection);
     };
+    opts.callbacks.onProgress = [this, runGen](int percent, const QString &stage, const QString &detail) {
+        QMetaObject::invokeMethod(this, [this, runGen, percent, stage, detail]() {
+            if (m_closing || runGen != m_activeRunGen || !m_running) return;
+            const QString msg = formatStageProgressText(false, stage, detail, percent);
+            updateProgressDisplay(true, percent, msg, false);
+            statusBar()->showMessage(msg);
+        }, Qt::QueuedConnection);
+    };
     opts.callbacks.onCaseUpdated = [this, runGen](const CaseResult &cr) {
         QMetaObject::invokeMethod(this, [this, runGen, cr]() {
             (void)applyCaseUpdateForGeneration(runGen, cr);
@@ -812,14 +1484,45 @@ void MainWindow::applyRunOutcome(const RunOutcome &outcome) {
         m_treeModel->loadPlan(m_lastOutcome.result.plan);
     }
     m_treeModel->applyResults(m_lastOutcome.result.cases);
-    m_treeView->expandAll();
+    if (!m_lastOutcome.result.authoredUiCatalog.isEmpty()) {
+        m_treeModel->appendCatalogCases(m_lastOutcome.result.authoredUiCatalog);
+    }
+    if (m_treeModel->totalCaseCount() <= 400) {
+        m_treeView->expandAll();
+    } else {
+        // Expand only top-level category rows for responsive 3,000+ row rendering
+        for (int r = 0; r < m_filterProxy->rowCount(); ++r) {
+            m_treeView->expand(m_filterProxy->index(r, 0));
+        }
+    }
+    if (m_aiStudioWidget && !m_lastOutcome.result.aiExploration.isEmpty()) {
+        const QJsonObject ex = m_lastOutcome.result.aiExploration;
+        QStringList samples;
+        for (const QJsonValue &v : ex.value(QLatin1String("sample_ui_paths")).toArray()) {
+            samples.append(v.toString());
+        }
+        m_aiStudioWidget->setPostLoginCatalogStats(
+            ex.value(QLatin1String("controls_discovered")).toInt(),
+            ex.value(QLatin1String("subitems_discovered")).toInt(),
+            ex.value(QLatin1String("authored_ui_cases_count")).toInt(),
+            samples);
+    }
     m_hudWidget->updateTelemetry(m_lastOutcome.result.telemetry);
-    m_btnExportMd->setEnabled(true);
+    if (m_actExportMd) m_actExportMd->setEnabled(true);
+    if (m_actExportHtml) m_actExportHtml->setEnabled(true);
+    if (m_actExportPdf) m_actExportPdf->setEnabled(true);
+    if (m_btnReportExportMd) m_btnReportExportMd->setEnabled(true);
+    if (m_btnReportExportHtml) m_btnReportExportHtml->setEnabled(true);
+    if (m_btnReportExportPdf) m_btnReportExportPdf->setEnabled(true);
     updateSummaryBanner();
+    syncRegressionSpecContext();
 
     const QString md = ReportWriter::renderMarkdown(m_lastOutcome.result);
     if (m_lastOutcome.published) {
         m_reportView->setPlainText(md);
+        if (m_reportHtmlView) {
+            m_reportHtmlView->setHtml(ReportWriter::renderHtml(m_lastOutcome.result));
+        }
         m_lastStatusMessage =
             trBi("测试结束：%1 · 报告已留存至 %2", "Test finished: %1 · Report saved to %2")
                 .arg(I18n::instance().verdictName(m_lastOutcome.result.summary.verdict), m_lastOutcome.reportDir);
@@ -830,18 +1533,22 @@ void MainWindow::applyRunOutcome(const RunOutcome &outcome) {
             : m_lastOutcome.publishError;
         const bool dirExists = !m_lastOutcome.reportDir.isEmpty() && QFileInfo(m_lastOutcome.reportDir).isDir();
         const QString usablePathHint = dirExists
-            ? trBi("实际目录状态：目录存在但未完成发布（不可作归档读取）：%1；可点击“导出 Markdown 报告”将内存结果另存到其他可写位置。",
-                   "Actual path status: directory exists but publish did not complete (not a valid archive): %1; use Export Markdown Report to save the in-memory report to another writable path.")
+            ? trBi("实际目录状态：目录存在但未完成发布（不可作归档读取）：%1；可点击“导出报告”将内存结果另存为 Markdown / HTML / PDF。",
+                   "Actual path status: directory exists but publish did not complete (not a valid archive): %1; use Export Report to save as Markdown / HTML / PDF.")
                   .arg(m_lastOutcome.reportDir)
-            : trBi("实际目录状态：未生成可用报告目录（原目标：%1）；可点击“导出 Markdown 报告”将内存结果另存到其他可写位置。",
-                   "Actual path status: no usable report directory created (target: %1); use Export Markdown Report to save the in-memory report to another writable path.")
+            : trBi("实际目录状态：未生成可用报告目录（原目标：%1）；可点击“导出报告”将内存结果另存为 Markdown / HTML / PDF。",
+                   "Actual path status: no usable report directory created (target: %1); use Export Report to save as Markdown / HTML / PDF.")
                   .arg(m_lastOutcome.reportDir);
 
         const QString banner =
             trBi("> [警告] 报告发布失败（%1）\n> 失败原因：%2\n> %3\n\n",
                  "> [WARNING] Report publish failed (%1)\n> Reason: %2\n> %3\n\n")
                 .arg(I18n::instance().verdictName(m_lastOutcome.result.summary.verdict), errText, usablePathHint);
-        m_reportView->setPlainText(banner + md);
+        const QString fullMd = banner + md;
+        m_reportView->setPlainText(fullMd);
+        if (m_reportHtmlView) {
+            m_reportHtmlView->setHtml(ReportWriter::markdownToHtml(fullMd));
+        }
 
         m_lastStatusMessage =
             trBi("报告发布失败（结论：%1）· 原因：%2 · %3",
@@ -850,6 +1557,44 @@ void MainWindow::applyRunOutcome(const RunOutcome &outcome) {
         m_hudWidget->appendLog(QStringLiteral("publish_error"), m_lastStatusMessage);
         statusBar()->showMessage(m_lastStatusMessage, 15000);
     }
+}
+
+bool MainWindow::exportLastReportToHtml(const QString &destPath, QString *errorOut) const {
+    if (errorOut) errorOut->clear();
+    if (!m_hasOutcome) {
+        if (errorOut) *errorOut = trBi("尚无已完成的测试报告。", "No completed test report available.");
+        return false;
+    }
+    const QString title = QStringLiteral("WineVerity 测试报告 - %1 (%2)")
+                              .arg(m_lastOutcome.result.appName.isEmpty() ? QStringLiteral("Application") : m_lastOutcome.result.appName,
+                                   m_lastOutcome.result.runId);
+    return ReportWriter::exportHtml(ReportWriter::renderMarkdown(m_lastOutcome.result), destPath, title, errorOut);
+}
+
+bool MainWindow::exportLastReportToPdf(const QString &destPath, QString *errorOut) const {
+    if (errorOut) errorOut->clear();
+    if (!m_hasOutcome) {
+        if (errorOut) *errorOut = trBi("尚无已完成的测试报告。", "No completed test report available.");
+        return false;
+    }
+    return ReportWriter::exportPdf(m_lastOutcome.result, destPath, errorOut);
+}
+
+bool MainWindow::convertMarkdownFileToPdf(const QString &srcMdPath,
+                                          const QString &destPdfPath,
+                                          QString *errorOut) const {
+    if (errorOut) errorOut->clear();
+    QFile f(srcMdPath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (errorOut) {
+            *errorOut = trBi("无法读取 Markdown 文件：%1 (%2)", "Cannot read Markdown file: %1 (%2)")
+                            .arg(srcMdPath, f.errorString());
+        }
+        return false;
+    }
+    const QString md = QString::fromUtf8(f.readAll());
+    const QString title = QFileInfo(srcMdPath).completeBaseName();
+    return ReportWriter::markdownToPdf(md, destPdfPath, title, errorOut);
 }
 
 void MainWindow::onExportMarkdownClicked() {
@@ -867,7 +1612,72 @@ void MainWindow::onExportMarkdownClicked() {
         return;
     }
     f.write(ReportWriter::renderMarkdown(m_lastOutcome.result).toUtf8());
-    statusBar()->showMessage(trBi("已导出报告：%1", "Report exported: %1").arg(dest), 5000);
+    statusBar()->showMessage(trBi("已导出 Markdown 报告：%1", "Markdown report exported: %1").arg(dest), 5000);
+}
+
+void MainWindow::onExportHtmlClicked() {
+    if (!m_hasOutcome) return;
+    QString dest = QFileDialog::getSaveFileName(
+        this,
+        trBi("导出 HTML 测试报告", "Export HTML Test Report"),
+        m_lastOutcome.result.runId + QStringLiteral(".html"),
+        QStringLiteral("HTML (*.html *.htm)"));
+    if (dest.isEmpty()) return;
+    if (!dest.endsWith(QLatin1String(".html"), Qt::CaseInsensitive)
+        && !dest.endsWith(QLatin1String(".htm"), Qt::CaseInsensitive)) {
+        dest += QStringLiteral(".html");
+    }
+    QString err;
+    if (!exportLastReportToHtml(dest, &err)) {
+        QMessageBox::warning(this, trBi("导出 HTML 失败", "HTML Export Failed"), err);
+        return;
+    }
+    statusBar()->showMessage(trBi("已导出 HTML 报告：%1", "HTML report exported: %1").arg(dest), 5000);
+}
+
+void MainWindow::onExportPdfClicked() {
+    if (!m_hasOutcome) return;
+    QString dest = QFileDialog::getSaveFileName(
+        this,
+        trBi("导出 PDF 测试报告 (Markdown 转 PDF)", "Export PDF Test Report (Markdown to PDF)"),
+        m_lastOutcome.result.runId + QStringLiteral(".pdf"),
+        QStringLiteral("PDF (*.pdf)"));
+    if (dest.isEmpty()) return;
+    if (!dest.endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive)) {
+        dest += QStringLiteral(".pdf");
+    }
+    QString err;
+    if (!exportLastReportToPdf(dest, &err)) {
+        QMessageBox::warning(this, trBi("导出 PDF 失败", "PDF Export Failed"), err);
+        return;
+    }
+    statusBar()->showMessage(trBi("已导出 PDF 报告：%1", "PDF report exported: %1").arg(dest), 5000);
+}
+
+void MainWindow::onConvertMarkdownToPdfClicked() {
+    const QString srcMd = QFileDialog::getOpenFileName(
+        this,
+        trBi("选择要转换为 PDF 的 Markdown 文件", "Select Markdown File to Convert to PDF"),
+        (m_hasOutcome && !m_lastOutcome.reportDir.isEmpty()) ? m_lastOutcome.reportDir : QString(),
+        QStringLiteral("Markdown (*.md *.markdown);;All Files (*)"));
+    if (srcMd.isEmpty()) return;
+    const QFileInfo fi(srcMd);
+    const QString suggestedPdf = fi.dir().filePath(fi.completeBaseName() + QStringLiteral(".pdf"));
+    QString destPdf = QFileDialog::getSaveFileName(
+        this,
+        trBi("保存转换后的 PDF 文件", "Save Converted PDF File"),
+        suggestedPdf,
+        QStringLiteral("PDF (*.pdf)"));
+    if (destPdf.isEmpty()) return;
+    if (!destPdf.endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive)) {
+        destPdf += QStringLiteral(".pdf");
+    }
+    QString err;
+    if (!convertMarkdownFileToPdf(srcMd, destPdf, &err)) {
+        QMessageBox::warning(this, trBi("Markdown 转 PDF 失败", "Markdown to PDF Failed"), err);
+        return;
+    }
+    statusBar()->showMessage(trBi("已将 Markdown 转为 PDF：%1", "Converted Markdown to PDF: %1").arg(destPdf), 6000);
 }
 
 void MainWindow::onShowHostEnvClicked() {
@@ -876,42 +1686,366 @@ void MainWindow::onShowHostEnvClicked() {
     QMessageBox::information(this, trBi("宿主机与跨架构环境指纹", "Host & Cross-Arch Environment Fingerprint"), json);
 }
 
+void MainWindow::updateAiConfigButtonSummary() {
+    if (!m_btnAiConfig) return;
+    const QString pid = (m_aiConfig.providerId.isEmpty() || m_aiConfig.providerId == QLatin1String("custom"))
+                            ? AiConfig::inferProviderId(m_aiConfig.endpoint)
+                            : m_aiConfig.providerId.trimmed().toLower();
+    QString shortProvider;
+    if (pid == QLatin1String("deepseek")) shortProvider = QStringLiteral("DeepSeek");
+    else if (pid == QLatin1String("openai")) shortProvider = QStringLiteral("OpenAI");
+    else if (pid == QLatin1String("dashscope")) shortProvider = QStringLiteral("Qwen");
+    else if (pid == QLatin1String("zhipu")) shortProvider = QStringLiteral("GLM");
+    else if (pid == QLatin1String("moonshot")) shortProvider = QStringLiteral("Kimi");
+    else if (pid == QLatin1String("siliconflow")) shortProvider = QStringLiteral("SiliconFlow");
+    else if (pid == QLatin1String("ollama")) shortProvider = QStringLiteral("Ollama");
+    else shortProvider = trBi("自定义", "Custom");
+
+    AiProviderPreset preset;
+    const bool needsKey = AiConfig::findProviderPreset(pid, &preset) && preset.requiresApiKey;
+    const bool hasKey = m_aiConfig.hasApiKey();
+    if (hasKey) {
+        m_btnAiConfig->setText(trBi("AI 配置 (%1 · 已配 Key)", "AI Config (%1 · Key Ready)").arg(shortProvider));
+    } else if (needsKey) {
+        m_btnAiConfig->setText(trBi("AI 配置 (%1 · 未填 Key)", "AI Config (%1 · No Key)").arg(shortProvider));
+    } else {
+        m_btnAiConfig->setText(trBi("AI 配置 (%1)", "AI Config (%1)").arg(shortProvider));
+    }
+
+    const QString masked = m_aiConfig.maskedApiKey();
+    m_btnAiConfig->setToolTip(
+        trBi("服务商: %1\n接口地址: %2\n文本模型: %3\n视觉模式: %4\nAPI Key: %5",
+             "Provider: %1\nEndpoint: %2\nChat Model: %3\nVision Mode: %4\nAPI Key: %5")
+            .arg(shortProvider,
+                 AiConfig::normalizeEndpointUrl(m_aiConfig.endpoint),
+                 m_aiConfig.model,
+                 m_aiConfig.shouldSendVisionImage()
+                     ? trBi("多模态图片+控件树", "Multimodal Image + Controls")
+                     : trBi("纯文本结构化控件树", "Text-Only Control Tree"),
+                 masked.isEmpty() ? trBi("未配置", "Not configured") : masked));
+}
+
 void MainWindow::onConfigureAiClicked() {
     QDialog dlg(this);
-    dlg.setWindowTitle(trBi("AI 网关配置 (OpenAI 兼容 / Ollama)", "AI Gateway Configuration (OpenAI-Compatible / Ollama)"));
-    auto *form = new QFormLayout(&dlg);
+    dlg.setWindowTitle(trBi("AI 模型与 API Key 配置 (DeepSeek / OpenAI 兼容)",
+                            "AI Model & API Key Configuration (DeepSeek / OpenAI-Compatible)"));
+    dlg.setMinimumWidth(590);
 
-    auto *edEndpoint = new QLineEdit(m_aiConfig.endpoint, &dlg);
-    auto *edModel = new QLineEdit(m_aiConfig.model, &dlg);
-    auto *edVision = new QLineEdit(m_aiConfig.visionModel, &dlg);
-    edVision->setPlaceholderText(trBi("留空则复用文本模型", "Leave empty to reuse chat model"));
-    auto *edKeyEnv = new QLineEdit(m_aiConfig.apiKeyEnvVar, &dlg);
-    auto *spVision = new QSpinBox(&dlg);
+    auto *outer = new QVBoxLayout(&dlg);
+    outer->setContentsMargins(16, 16, 16, 16);
+    outer->setSpacing(12);
+
+    // Card 1: Provider, API Key, Endpoint, Models
+    auto *apiCard = new AppleCard(&dlg);
+    auto *apiForm = new QFormLayout(apiCard);
+    apiForm->setContentsMargins(16, 14, 16, 14);
+    apiForm->setSpacing(10);
+    apiForm->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+
+    auto *cbProvider = new QComboBox(apiCard);
+    const QList<AiProviderPreset> presets = AiConfig::providerPresets();
+    const QString initialPid = (m_aiConfig.providerId.isEmpty() || m_aiConfig.providerId == QLatin1String("custom"))
+                                   ? AiConfig::inferProviderId(m_aiConfig.endpoint)
+                                   : m_aiConfig.providerId.trimmed().toLower();
+    int initialIdx = 0;
+    for (int i = 0; i < presets.size(); ++i) {
+        cbProvider->addItem(trBi(presets[i].nameZh.toUtf8().constData(),
+                                 presets[i].nameEn.toUtf8().constData()),
+                            presets[i].id);
+        if (presets[i].id == initialPid) initialIdx = i;
+    }
+    cbProvider->setCurrentIndex(initialIdx);
+
+    auto *edApiKey = new QLineEdit(m_aiConfig.apiKey, apiCard);
+    edApiKey->setEchoMode(QLineEdit::Password);
+    edApiKey->setClearButtonEnabled(true);
+    edApiKey->setPlaceholderText(trBi("直接粘贴 sk-...（留空则自动读取下方环境变量）",
+                                      "Paste sk-... directly (or leave empty to use env var below)"));
+
+    auto *btnToggleKey = new QPushButton(trBi("显示", "Show"), apiCard);
+    btnToggleKey->setCheckable(true);
+    btnToggleKey->setFixedWidth(68);
+    connect(btnToggleKey, &QPushButton::toggled, &dlg, [edApiKey, btnToggleKey](bool show) {
+        edApiKey->setEchoMode(show ? QLineEdit::Normal : QLineEdit::Password);
+        btnToggleKey->setText(show ? trBi("隐藏", "Hide") : trBi("显示", "Show"));
+    });
+    auto *keyRow = new QHBoxLayout();
+    keyRow->setContentsMargins(0, 0, 0, 0);
+    keyRow->setSpacing(6);
+    keyRow->addWidget(edApiKey, 1);
+    keyRow->addWidget(btnToggleKey);
+
+    auto *edEndpoint = new QLineEdit(m_aiConfig.endpoint, apiCard);
+    edEndpoint->setPlaceholderText(QStringLiteral("https://api.deepseek.com/v1"));
+
+    auto *cbModel = new QComboBox(apiCard);
+    cbModel->setEditable(true);
+    cbModel->setInsertPolicy(QComboBox::NoInsert);
+    auto refillModelSuggestions = [cbModel](const QStringList &models, const QString &currentModel) {
+        const QSignalBlocker blocker(cbModel);
+        cbModel->clear();
+        QStringList merged = models;
+        if (!currentModel.trimmed().isEmpty() && !merged.contains(currentModel.trimmed())) {
+            merged.prepend(currentModel.trimmed());
+        }
+        for (const QString &m : merged) cbModel->addItem(m);
+        cbModel->setEditText(currentModel.trimmed());
+    };
+    AiProviderPreset initPreset;
+    if (AiConfig::findProviderPreset(initialPid, &initPreset)) {
+        refillModelSuggestions(initPreset.suggestedModels, m_aiConfig.model);
+    } else {
+        refillModelSuggestions({}, m_aiConfig.model);
+    }
+
+    auto *edVision = new QLineEdit(m_aiConfig.visionModel, apiCard);
+    edVision->setClearButtonEnabled(true);
+    edVision->setPlaceholderText(trBi("DeepSeek 纯文本模型请留空；需视觉审查可填多模态模型",
+                                      "Leave empty for text-only models like DeepSeek; optional VLM"));
+
+    auto *chkTextOnly = new QCheckBox(
+        trBi("纯文本控件树探索模式（不发送 image_url 截图，完美兼容 DeepSeek）",
+             "Text-only control-tree exploration (no image_url, ideal for DeepSeek)"),
+        apiCard);
+    chkTextOnly->setChecked(!m_aiConfig.allowVisionInput || !m_aiConfig.shouldSendVisionImage());
+
+    auto *edKeyEnv = new QLineEdit(m_aiConfig.apiKeyEnvVar, apiCard);
+    edKeyEnv->setPlaceholderText(QStringLiteral("DEEPSEEK_API_KEY"));
+
+    apiForm->addRow(trBi("服务商预设:", "Provider Preset:"), cbProvider);
+    apiForm->addRow(trBi("API Key:", "API Key:"), keyRow);
+    apiForm->addRow(trBi("API 地址:", "Base URL:"), edEndpoint);
+    apiForm->addRow(trBi("文本模型:", "Chat Model:"), cbModel);
+    apiForm->addRow(trBi("视觉模型:", "Vision Model:"), edVision);
+    apiForm->addRow(QString(), chkTextOnly);
+    apiForm->addRow(trBi("备用环境变量:", "Fallback Env Var:"), edKeyEnv);
+    outer->addWidget(apiCard);
+
+    // Card 2: Connection test + budgets + secure persistence
+    auto *ctlCard = new AppleCard(&dlg);
+    auto *ctlVBox = new QVBoxLayout(ctlCard);
+    ctlVBox->setContentsMargins(16, 12, 16, 12);
+    ctlVBox->setSpacing(10);
+
+    auto *testRow = new QHBoxLayout();
+    testRow->setSpacing(8);
+    auto *btnTest = new QPushButton(trBi("测试连接 / 拉取模型", "Test Connection / Fetch Models"), ctlCard);
+    btnTest->setObjectName(QStringLiteral("ApplePrimaryButton"));
+    auto *lblTestStatus = new QLabel(ctlCard);
+    lblTestStatus->setWordWrap(true);
+    lblTestStatus->setText(trBi("输入 API Key 后点击测试连接即可验证鉴权与可用模型。",
+                                "Paste your API key and click Test Connection to verify auth and models."));
+    testRow->addWidget(btnTest);
+    testRow->addWidget(lblTestStatus, 1);
+    ctlVBox->addLayout(testRow);
+
+    auto *budgetGrid = new QGridLayout();
+    budgetGrid->setHorizontalSpacing(12);
+    budgetGrid->setVerticalSpacing(6);
+    auto *spVision = new QSpinBox(ctlCard);
     spVision->setRange(1, 500);
     spVision->setValue(m_aiConfig.maxVisionCalls);
-    auto *spDepth = new QSpinBox(&dlg);
-    spDepth->setRange(1, 10);
+    auto *spText = new QSpinBox(ctlCard);
+    spText->setRange(1, 500);
+    spText->setValue(m_aiConfig.maxTextCalls);
+    auto *spDepth = new QSpinBox(ctlCard);
+    spDepth->setRange(1, 12);
     spDepth->setValue(m_aiConfig.maxExploreDepth);
+    auto *spTimeout = new QSpinBox(ctlCard);
+    spTimeout->setRange(2000, 180000);
+    spTimeout->setSingleStep(1000);
+    spTimeout->setValue(m_aiConfig.perRequestTimeoutMs);
 
-    form->addRow(trBi("API 地址:", "Endpoint URL:"), edEndpoint);
-    form->addRow(trBi("文本模型:", "Chat Model:"), edModel);
-    form->addRow(trBi("视觉模型:", "Vision Model:"), edVision);
-    form->addRow(trBi("密钥环境变量:", "API Key Env Var:"), edKeyEnv);
-    form->addRow(trBi("最大视觉调用:", "Max Vision Calls:"), spVision);
-    form->addRow(trBi("最大探索深度:", "Max Explore Depth:"), spDepth);
+    auto *chkDocAuthoring = new QCheckBox(
+        trBi("第一步启用内置 AI 产品文档对话与全量用例编写（大型软件默认 >= 100 条）",
+             "Step 1: Built-in AI product doc dialogue & full case authoring (>= 100 cases for major apps)"),
+        ctlCard);
+    chkDocAuthoring->setChecked(m_aiConfig.enableDocDrivenAuthoring);
+    auto *spMinDocCases = new QSpinBox(ctlCard);
+    spMinDocCases->setRange(20, 1000);
+    spMinDocCases->setSingleStep(10);
+    spMinDocCases->setValue(std::max(100, m_aiConfig.minPlannedCasesForKnownApp));
+
+    auto *chkDeepCrawl = new QCheckBox(
+        trBi("登录后启用全界面按钮与多级下拉子项（如插入列）深度发现与全量编排",
+             "Post-login deep recursive UI & submenu discovery (e.g. Insert Columns) & full authoring"),
+        ctlCard);
+    chkDeepCrawl->setChecked(m_aiConfig.deepUiCrawl);
+    auto *spMaxAuthored = new QSpinBox(ctlCard);
+    spMaxAuthored->setRange(100, 20000);
+    spMaxAuthored->setSingleStep(500);
+    spMaxAuthored->setValue(std::max(100, m_aiConfig.maxAuthoredUiCases));
+    auto *spMaxExecDyn = new QSpinBox(ctlCard);
+    spMaxExecDyn->setRange(0, 5000);
+    spMaxExecDyn->setSingleStep(10);
+    spMaxExecDyn->setValue(std::max(0, m_aiConfig.maxExecDynamicCases));
+
+    budgetGrid->addWidget(new QLabel(trBi("最大文本调用:", "Max Text Calls:"), ctlCard), 0, 0);
+    budgetGrid->addWidget(spText, 0, 1);
+    budgetGrid->addWidget(new QLabel(trBi("最大视觉调用:", "Max Vision Calls:"), ctlCard), 0, 2);
+    budgetGrid->addWidget(spVision, 0, 3);
+    budgetGrid->addWidget(new QLabel(trBi("爬行最大深度:", "Max Crawl Depth:"), ctlCard), 1, 0);
+    budgetGrid->addWidget(spDepth, 1, 1);
+    budgetGrid->addWidget(new QLabel(trBi("请求超时 (ms):", "Timeout (ms):"), ctlCard), 1, 2);
+    budgetGrid->addWidget(spTimeout, 1, 3);
+    budgetGrid->addWidget(new QLabel(trBi("第一步文档目标用例:", "Step-1 Doc Case Target:"), ctlCard), 2, 0);
+    budgetGrid->addWidget(spMinDocCases, 2, 1);
+    budgetGrid->addWidget(new QLabel(trBi("登录后最大编排用例:", "Max Post-Login Cases:"), ctlCard), 2, 2);
+    budgetGrid->addWidget(spMaxAuthored, 2, 3);
+    budgetGrid->addWidget(new QLabel(trBi("单次实机抽样执行:", "Live Exec Sample Cap:"), ctlCard), 3, 0);
+    budgetGrid->addWidget(spMaxExecDyn, 3, 1);
+    ctlVBox->addLayout(budgetGrid);
+    ctlVBox->addWidget(chkDocAuthoring);
+    ctlVBox->addWidget(chkDeepCrawl);
+
+    const QString saveTargetPath = m_aiConfigFileOverride.isEmpty()
+                                       ? AiConfig::defaultConfigPath()
+                                       : m_aiConfigFileOverride;
+    auto *chkSaveLocal = new QCheckBox(
+        trBi("安全保存到本机配置文件 (%1，权限 0600 仅当前用户可读；永不写入测试报告)",
+             "Save securely to local config (%1, mode 0600 owner-only; never written to reports)")
+            .arg(saveTargetPath),
+        ctlCard);
+    chkSaveLocal->setChecked(true);
+    ctlVBox->addWidget(chkSaveLocal);
+    outer->addWidget(ctlCard);
+
+    // Preset switching updates endpoint/model/env while keeping user's pasted API key intact
+    connect(cbProvider, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg, [&](int idx) {
+        const QString pid = cbProvider->itemData(idx).toString();
+        AiProviderPreset preset;
+        if (!AiConfig::findProviderPreset(pid, &preset)) return;
+        if (!preset.endpoint.isEmpty()) edEndpoint->setText(preset.endpoint);
+        if (!preset.defaultModel.isEmpty()) {
+            refillModelSuggestions(preset.suggestedModels, preset.defaultModel);
+        }
+        edVision->setText(preset.defaultVisionModel);
+        if (!preset.defaultApiKeyEnvVar.isEmpty()) edKeyEnv->setText(preset.defaultApiKeyEnvVar);
+        chkTextOnly->setChecked(!preset.supportsVisionByDefault);
+        lblTestStatus->setStyleSheet(QString());
+        lblTestStatus->setText(preset.requiresApiKey
+                                   ? trBi("已切换至 %1 预设，请粘贴 API Key 后测试连接。",
+                                          "Switched to %1 preset. Paste API Key and test connection.")
+                                         .arg(trBi(preset.nameZh.toUtf8().constData(), preset.nameEn.toUtf8().constData()))
+                                   : trBi("已切换至 %1 预设。", "Switched to %1 preset.")
+                                         .arg(trBi(preset.nameZh.toUtf8().constData(), preset.nameEn.toUtf8().constData())));
+    });
+
+    auto buildDraftConfig = [&]() -> AiConfig {
+        AiConfig c = m_aiConfig;
+        c.enabled = true;
+        c.providerId = cbProvider->currentData().toString().trimmed();
+        c.endpoint = AiConfig::normalizeEndpointUrl(edEndpoint->text());
+        c.model = cbModel->currentText().trimmed();
+        c.visionModel = edVision->text().trimmed();
+        c.apiKey = edApiKey->text().trimmed();
+        c.apiKeyEnvVar = edKeyEnv->text().trimmed();
+        c.allowVisionInput = !chkTextOnly->isChecked();
+        c.maxTextCalls = spText->value();
+        c.maxVisionCalls = spVision->value();
+        c.maxExploreDepth = spDepth->value();
+        c.perRequestTimeoutMs = spTimeout->value();
+        c.enableDocDrivenAuthoring = chkDocAuthoring->isChecked();
+        c.minPlannedCasesForKnownApp = spMinDocCases->value();
+        c.deepUiCrawl = chkDeepCrawl->isChecked();
+        c.maxAuthoredUiCases = spMaxAuthored->value();
+        c.maxExecDynamicCases = spMaxExecDyn->value();
+        if (c.providerId.isEmpty() || c.providerId == QLatin1String("custom")) {
+            c.providerId = AiConfig::inferProviderId(c.endpoint);
+        }
+        return c;
+    };
+
+    struct ProbeResult {
+        bool ok = false;
+        QStringList models;
+        QString detail;
+    };
+    auto probeCancel = std::make_shared<std::atomic<bool>>(false);
+    auto *probeWatcher = new QFutureWatcher<ProbeResult>(&dlg);
+
+    connect(probeWatcher, &QFutureWatcher<ProbeResult>::finished, &dlg, [&]() {
+        btnTest->setEnabled(true);
+        const ProbeResult res = probeWatcher->result();
+        if (res.ok) {
+            if (!res.models.isEmpty()) {
+                const QString curModel = cbModel->currentText().trimmed();
+                refillModelSuggestions(res.models, curModel.isEmpty() ? res.models.first() : curModel);
+            }
+            const QString color = AppleTheme::instance().isDark() ? QStringLiteral("#30D158") : QStringLiteral("#15803D");
+            lblTestStatus->setStyleSheet(QStringLiteral("color: %1; font-weight: 600;").arg(color));
+            lblTestStatus->setText(trBi("连接成功：%1", "Connected: %1").arg(res.detail));
+        } else {
+            const QString color = AppleTheme::instance().isDark() ? QStringLiteral("#FF453A") : QStringLiteral("#B91C1C");
+            lblTestStatus->setStyleSheet(QStringLiteral("color: %1; font-weight: 600;").arg(color));
+            lblTestStatus->setText(trBi("连接失败：%1", "Connection failed: %1").arg(res.detail));
+        }
+    });
+
+    connect(btnTest, &QPushButton::clicked, &dlg, [&]() {
+        if (probeWatcher->isRunning()) return;
+        const AiConfig draft = buildDraftConfig();
+        if (draft.endpoint.isEmpty()) {
+            const QString color = AppleTheme::instance().isDark() ? QStringLiteral("#FF453A") : QStringLiteral("#B91C1C");
+            lblTestStatus->setStyleSheet(QStringLiteral("color: %1; font-weight: 600;").arg(color));
+            lblTestStatus->setText(trBi("请先填写 API 地址（如 https://api.deepseek.com/v1）。",
+                                        "Please enter an API Base URL first (e.g. https://api.deepseek.com/v1)."));
+            return;
+        }
+        probeCancel->store(false);
+        btnTest->setEnabled(false);
+        lblTestStatus->setStyleSheet(QString());
+        lblTestStatus->setText(trBi("正在连接 %1 并校验 Key...", "Connecting to %1 and verifying key...")
+                                   .arg(draft.endpoint));
+
+        auto transportFactory = m_testAiTransportFactory;
+        auto cancelToken = probeCancel;
+        probeWatcher->setFuture(QtConcurrent::run([draft, transportFactory, cancelToken]() -> ProbeResult {
+            ProbeResult out;
+            std::shared_ptr<IAiTransport> transport = transportFactory ? transportFactory() : nullptr;
+            AiGateway gw(draft, std::move(transport));
+            out.ok = gw.listModels(&out.models, &out.detail, cancelToken.get());
+            if (!out.ok && !cancelToken->load()) {
+                out.ok = gw.checkHealth(&out.detail, cancelToken.get());
+            }
+            return out;
+        }));
+    });
 
     auto *btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    btns->button(QDialogButtonBox::Ok)->setText(trBi("保存并应用", "Save & Apply"));
+    btns->button(QDialogButtonBox::Cancel)->setText(trBi("取消", "Cancel"));
     connect(btns, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
     connect(btns, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
-    form->addRow(btns);
+    outer->addWidget(btns);
 
-    if (dlg.exec() == QDialog::Accepted) {
-        m_aiConfig.endpoint = edEndpoint->text().trimmed();
-        m_aiConfig.model = edModel->text().trimmed();
-        m_aiConfig.visionModel = edVision->text().trimmed();
-        m_aiConfig.apiKeyEnvVar = edKeyEnv->text().trimmed();
-        m_aiConfig.maxVisionCalls = spVision->value();
-        m_aiConfig.maxExploreDepth = spDepth->value();
+    const int rc = dlg.exec();
+    // Always cancel, disconnect UI slots, and join any in-flight background probe before dialog widgets unwind
+    probeCancel->store(true);
+    probeWatcher->disconnect();
+    if (probeWatcher->isRunning()) {
+        probeWatcher->waitForFinished();
+    }
+
+    if (rc == QDialog::Accepted) {
+        m_aiConfig = buildDraftConfig();
+        updateAiConfigButtonSummary();
+        if (m_aiStudioWidget) {
+            m_aiStudioWidget->setAiSettings(m_chkAiEnabled && m_chkAiEnabled->isChecked(), m_aiConfig);
+        }
+        if (chkSaveLocal->isChecked()) {
+            QString saveErr;
+            if (!AiConfig::saveToFile(saveTargetPath, m_aiConfig, &saveErr)) {
+                QMessageBox::warning(this,
+                                     trBi("保存 AI 配置失败", "Failed to Save AI Config"),
+                                     saveErr);
+            } else {
+                statusBar()->showMessage(
+                    trBi("AI 配置已安全保存至 %1 (权限 0600)", "AI config saved securely to %1 (mode 0600)")
+                        .arg(saveTargetPath),
+                    5000);
+            }
+        }
     }
 }
 

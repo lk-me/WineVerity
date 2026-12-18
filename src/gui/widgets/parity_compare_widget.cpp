@@ -1,6 +1,8 @@
 #include "widgets/parity_compare_widget.h"
 
 #include "i18n/i18n.h"
+#include "util/qt_compat.h"
+#include "widgets/apple_widgets.h"
 
 #include <QDir>
 #include <QFileDialog>
@@ -17,16 +19,25 @@ namespace wv {
 ParityCompareWidget::ParityCompareWidget(QWidget *parent)
     : QWidget(parent) {
     auto *root = new QVBoxLayout(this);
-    root->setContentsMargins(6, 6, 6, 6);
+    root->setContentsMargins(2, 2, 2, 2);
+    root->setSpacing(10);
 
-    auto *grid = new QGridLayout();
-    m_lblA = new QLabel(this);
-    m_lblB = new QLabel(this);
-    m_editA = new QLineEdit(this);
-    m_editB = new QLineEdit(this);
-    m_btnBrowseA = new QPushButton(this);
-    m_btnBrowseB = new QPushButton(this);
-    m_btnCompare = new QPushButton(this);
+    auto *cfgCard = new AppleCard(this);
+    auto *grid = new QGridLayout(cfgCard);
+    grid->setContentsMargins(16, 14, 16, 14);
+    grid->setHorizontalSpacing(10);
+    grid->setVerticalSpacing(8);
+
+    m_lblA = new QLabel(cfgCard);
+    m_lblB = new QLabel(cfgCard);
+    m_lblCases = new QLabel(cfgCard);
+    m_editA = new QLineEdit(cfgCard);
+    m_editB = new QLineEdit(cfgCard);
+    m_editCases = new QLineEdit(cfgCard);
+    m_btnBrowseA = new QPushButton(cfgCard);
+    m_btnBrowseB = new QPushButton(cfgCard);
+    m_btnCompare = new QPushButton(cfgCard);
+    m_btnCompare->setObjectName(QStringLiteral("ApplePrimaryButton"));
 
     grid->addWidget(m_lblA, 0, 0);
     grid->addWidget(m_editA, 0, 1);
@@ -34,28 +45,39 @@ ParityCompareWidget::ParityCompareWidget(QWidget *parent)
     grid->addWidget(m_lblB, 1, 0);
     grid->addWidget(m_editB, 1, 1);
     grid->addWidget(m_btnBrowseB, 1, 2);
-    grid->addWidget(m_btnCompare, 0, 3, 2, 1);
-    root->addLayout(grid);
+    grid->addWidget(m_lblCases, 2, 0);
+    grid->addWidget(m_editCases, 2, 1, 1, 2);
+    grid->addWidget(m_btnCompare, 0, 3, 3, 1);
+    grid->setColumnStretch(1, 1);
+    root->addWidget(cfgCard);
 
     m_summaryBanner = new QLabel(this);
     m_summaryBanner->setWordWrap(true);
-    m_summaryBanner->setStyleSheet(
-        QStringLiteral("QLabel { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 4px; padding: 6px 10px; }"));
+    m_summaryBanner->setObjectName(QStringLiteral("AppleSummaryBanner"));
     root->addWidget(m_summaryBanner);
 
     auto *splitter = new QSplitter(Qt::Vertical, this);
-    m_table = new QTableWidget(0, 6, splitter);
+    auto *tableCard = new AppleCard(splitter);
+    auto *tableLay = new QVBoxLayout(tableCard);
+    tableLay->setContentsMargins(10, 10, 10, 10);
+    m_table = new QTableWidget(0, 6, tableCard);
+    m_table->setAlternatingRowColors(true);
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_table->setSelectionMode(QAbstractItemView::SingleSelection);
     m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_table->horizontalHeader()->setStretchLastSection(true);
-    splitter->addWidget(m_table);
+    tableLay->addWidget(m_table);
+    splitter->addWidget(tableCard);
 
-    m_diffPreview = new QLabel(splitter);
+    auto *diffCard = new AppleCard(splitter);
+    auto *diffLay = new QVBoxLayout(diffCard);
+    diffLay->setContentsMargins(10, 10, 10, 10);
+    m_diffPreview = new QLabel(diffCard);
     m_diffPreview->setAlignment(Qt::AlignCenter);
     m_diffPreview->setMinimumHeight(180);
-    m_diffPreview->setStyleSheet(QStringLiteral("QLabel { background: #161a21; color: #cbd5e1; border-radius: 4px; }"));
-    splitter->addWidget(m_diffPreview);
+    m_diffPreview->setStyleSheet(QStringLiteral("QLabel { background: #161619; color: #AEAEB2; border-radius: 10px; }"));
+    diffLay->addWidget(m_diffPreview);
+    splitter->addWidget(diffCard);
     splitter->setStretchFactor(0, 2);
     splitter->setStretchFactor(1, 2);
 
@@ -98,8 +120,16 @@ bool ParityCompareWidget::runComparisonNow(QString *errorOut) {
                    + QFileInfo(a).fileName().left(20) + QStringLiteral("_vs_")
                    + QFileInfo(b).fileName().left(20);
 
+    QStringList selectedCases;
+    if (m_editCases) {
+        for (const QString &cid : m_editCases->text().split(QLatin1Char(','), wv::kSkipEmptyParts)) {
+            const QString t = cid.trimmed();
+            if (!t.isEmpty()) selectedCases.append(t);
+        }
+    }
+
     QString err;
-    if (!ParityComparator::compareRuns(a, b, m_lastOutDir, &m_lastReport, &err)) {
+    if (!ParityComparator::compareRuns(a, b, m_lastOutDir, &m_lastReport, &err, false, selectedCases)) {
         if (errorOut) *errorOut = err;
         return false;
     }
@@ -149,6 +179,9 @@ void ParityCompareWidget::onRowSelected() {
 void ParityCompareWidget::retranslateUi() {
     m_lblA->setText(trBi("基准运行 A 目录：", "Baseline Run A:"));
     m_lblB->setText(trBi("对比运行 B 目录：", "Compare Run B:"));
+    m_lblCases->setText(trBi("限定目标用例：", "Scope Cases:"));
+    m_editCases->setPlaceholderText(trBi("可选：逗号分隔用例 ID（如 TC-UTL-004），留空对比全部",
+                                         "Optional: comma-separated case IDs (e.g. TC-UTL-004), empty = all"));
     m_btnBrowseA->setText(trBi("浏览...", "Browse..."));
     m_btnBrowseB->setText(trBi("浏览...", "Browse..."));
     m_btnCompare->setText(trBi("执行对比 Diff", "Run Parity Diff"));
@@ -167,12 +200,20 @@ void ParityCompareWidget::retranslateUi() {
         m_diffPreview->setText(trBi("选择含截图的对比行以查看三联差异热力图 (A | B | Diff)",
                                     "Select a case row with screenshots to inspect the 3-panel diff heatmap (A | B | Diff)"));
     } else {
+        const QString gateTag = m_lastReport.regressionGatePassed
+            ? trBi("通过放行 (PASS)", "PASSED")
+            : trBi("拦截放行 (BLOCKED)", "BLOCKED");
+        const QString commonFails = m_lastReport.commonFailCaseIds.isEmpty()
+            ? trBi("无", "None")
+            : m_lastReport.commonFailCaseIds.join(QStringLiteral(", "));
         m_summaryBanner->setText(
-            trBi("功能可比: %1 | 视觉可比: %2 | 首个分歧: %3\n说明: %4",
-                 "Functional Comparable: %1 | Visual Comparable: %2 | First Divergence: %3\nNote: %4")
-                .arg(m_lastReport.functionalComparable ? QStringLiteral("YES") : QStringLiteral("NO"),
+            trBi("发布门禁: %1 | 功能可比: %2 | 视觉可比: %3 | 首个分歧: %4 | 共同失败: %5\n说明: %6",
+                 "Release Gate: %1 | Functional Comparable: %2 | Visual Comparable: %3 | First Divergence: %4 | Common Fails: %5\nNote: %6")
+                .arg(gateTag,
+                     m_lastReport.functionalComparable ? QStringLiteral("YES") : QStringLiteral("NO"),
                      m_lastReport.visualComparable ? QStringLiteral("YES") : QStringLiteral("NO"),
                      m_lastReport.firstDivergenceCaseId.isEmpty() ? trBi("无", "None") : m_lastReport.firstDivergenceDetail,
+                     commonFails,
                      m_lastReport.attributionNote));
     }
 }

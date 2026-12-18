@@ -2,13 +2,24 @@
 
 #include <QBuffer>
 #include <QCryptographicHash>
+#include <QDir>
 #include <QEventLoop>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QStandardPaths>
 #include <QTimer>
 #include <QUrl>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace wv {
 
@@ -23,19 +34,75 @@ QByteArray encodeImageToPng(const QImage &img) {
     return bytes;
 }
 
-QString resolveApiKey(const AiConfig &cfg) {
-    if (!cfg.apiKeyEnvVar.isEmpty()) {
-        const QByteArray v = qgetenv(cfg.apiKeyEnvVar.toLatin1().constData());
-        if (!v.isEmpty()) return QString::fromUtf8(v).trimmed();
+QString readFirstNonEmptyLine(const QString &path) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return {};
+    while (!f.atEnd()) {
+        const QString line = QString::fromUtf8(f.readLine()).trimmed();
+        if (!line.isEmpty() && !line.startsWith(QLatin1Char('#'))) {
+            return line;
+        }
     }
-    const QByteArray fallback = qgetenv("OPENAI_API_KEY");
-    return QString::fromUtf8(fallback).trimmed();
+    return {};
 }
 
-QString normalizeEndpoint(const QString &ep) {
-    QString out = ep.trimmed();
-    while (out.endsWith(QLatin1Char('/'))) out.chop(1);
-    return out;
+QString extractApiErrorMessage(const QByteArray &body, const QString &fallbackErr) {
+    if (!body.isEmpty()) {
+        QJsonParseError pe{};
+        const QJsonDocument doc = QJsonDocument::fromJson(body, &pe);
+        if (pe.error == QJsonParseError::NoError && doc.isObject()) {
+            const QJsonObject root = doc.object();
+            if (root.value(QLatin1String("error")).isObject()) {
+                const QJsonObject errObj = root.value(QLatin1String("error")).toObject();
+                const QString msg = errObj.value(QLatin1String("message")).toString().trimmed();
+                const QString code = errObj.value(QLatin1String("code")).toString().trimmed();
+                if (!msg.isEmpty()) {
+                    const QString combined = code.isEmpty() ? msg : QStringLiteral("[%1] %2").arg(code, msg);
+                    return PrivacyGuard::redactText(combined.left(320));
+                }
+            }
+            const QString topMsg = root.value(QLatin1String("message")).toString().trimmed();
+            if (!topMsg.isEmpty()) {
+                return PrivacyGuard::redactText(topMsg.left(320));
+            }
+        }
+        const QString plain = QString::fromUtf8(body).simplified().left(240);
+        if (!plain.isEmpty()) {
+            return PrivacyGuard::redactText(plain);
+        }
+    }
+    return PrivacyGuard::redactText(fallbackErr);
+}
+
+bool looksLikeVisionUnsupportedError(int httpStatus, const QString &errDetail) {
+    if (httpStatus != 400 && httpStatus != 422) return false;
+    const QString low = errDetail.toLower();
+    return low.contains(QLatin1String("image_url"))
+           || low.contains(QLatin1String("unknown variant"))
+           || low.contains(QLatin1String("does not support image"))
+           || low.contains(QLatin1String("not support vision"))
+           || low.contains(QLatin1String("multimodal"))
+           || low.contains(QLatin1String("image input"));
+}
+
+QString extractMessageContent(const QJsonObject &messageObj) {
+    const QJsonValue contentVal = messageObj.value(QLatin1String("content"));
+    if (contentVal.isString()) {
+        return contentVal.toString();
+    }
+    if (contentVal.isArray()) {
+        QStringList parts;
+        for (const QJsonValue &item : contentVal.toArray()) {
+            if (item.isString()) {
+                parts.append(item.toString());
+            } else if (item.isObject()) {
+                const QString txt = item.toObject().value(QLatin1String("text")).toString();
+                if (!txt.isEmpty()) parts.append(txt);
+            }
+        }
+        return parts.join(QLatin1Char('\n'));
+    }
+    return {};
 }
 
 QJsonArray toJsonStringArray(const QStringList &list) {
@@ -56,6 +123,409 @@ QStringList fromJsonStringArray(const QJsonArray &arr) {
 
 } // namespace
 
+QList<AiProviderPreset> AiConfig::providerPresets() {
+    return QList<AiProviderPreset>{
+        AiProviderPreset{
+            QStringLiteral("deepseek"),
+            QStringLiteral("DeepSeek 官方 (deepseek-chat / reasoner)"),
+            QStringLiteral("DeepSeek Official (deepseek-chat / reasoner)"),
+            QStringLiteral("https://api.deepseek.com/v1"),
+            QStringLiteral("deepseek-chat"),
+            QString(),
+            {QStringLiteral("deepseek-chat"), QStringLiteral("deepseek-reasoner")},
+            QStringLiteral("DEEPSEEK_API_KEY"),
+            true,
+            false,
+        },
+        AiProviderPreset{
+            QStringLiteral("openai"),
+            QStringLiteral("OpenAI 官方 (gpt-4o-mini / gpt-4o)"),
+            QStringLiteral("OpenAI Official (gpt-4o-mini / gpt-4o)"),
+            QStringLiteral("https://api.openai.com/v1"),
+            QStringLiteral("gpt-4o-mini"),
+            QStringLiteral("gpt-4o-mini"),
+            {QStringLiteral("gpt-4o-mini"), QStringLiteral("gpt-4o"), QStringLiteral("gpt-4.1-mini")},
+            QStringLiteral("OPENAI_API_KEY"),
+            true,
+            true,
+        },
+        AiProviderPreset{
+            QStringLiteral("dashscope"),
+            QStringLiteral("通义千问 DashScope (qwen-plus / qwen-vl-max)"),
+            QStringLiteral("Alibaba DashScope Qwen (qwen-plus / qwen-vl-max)"),
+            QStringLiteral("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+            QStringLiteral("qwen-plus"),
+            QStringLiteral("qwen-vl-max"),
+            {QStringLiteral("qwen-plus"), QStringLiteral("qwen-max"), QStringLiteral("qwen-turbo"), QStringLiteral("qwen-vl-max")},
+            QStringLiteral("DASHSCOPE_API_KEY"),
+            true,
+            true,
+        },
+        AiProviderPreset{
+            QStringLiteral("zhipu"),
+            QStringLiteral("智谱 GLM (glm-4-flash / glm-4v-flash)"),
+            QStringLiteral("Zhipu GLM (glm-4-flash / glm-4v-flash)"),
+            QStringLiteral("https://open.bigmodel.cn/api/paas/v4"),
+            QStringLiteral("glm-4-flash"),
+            QStringLiteral("glm-4v-flash"),
+            {QStringLiteral("glm-4-flash"), QStringLiteral("glm-4-plus"), QStringLiteral("glm-4v-flash")},
+            QStringLiteral("ZHIPU_API_KEY"),
+            true,
+            true,
+        },
+        AiProviderPreset{
+            QStringLiteral("moonshot"),
+            QStringLiteral("Moonshot Kimi (moonshot-v1-8k)"),
+            QStringLiteral("Moonshot Kimi (moonshot-v1-8k)"),
+            QStringLiteral("https://api.moonshot.cn/v1"),
+            QStringLiteral("moonshot-v1-8k"),
+            QString(),
+            {QStringLiteral("moonshot-v1-8k"), QStringLiteral("moonshot-v1-32k")},
+            QStringLiteral("MOONSHOT_API_KEY"),
+            true,
+            false,
+        },
+        AiProviderPreset{
+            QStringLiteral("siliconflow"),
+            QStringLiteral("硅基流动 SiliconFlow (DeepSeek-V3 / Qwen-VL)"),
+            QStringLiteral("SiliconFlow (DeepSeek-V3 / Qwen-VL)"),
+            QStringLiteral("https://api.siliconflow.cn/v1"),
+            QStringLiteral("deepseek-ai/DeepSeek-V3"),
+            QStringLiteral("Qwen/Qwen2.5-VL-72B-Instruct"),
+            {QStringLiteral("deepseek-ai/DeepSeek-V3"), QStringLiteral("deepseek-ai/DeepSeek-R1"), QStringLiteral("Qwen/Qwen2.5-VL-72B-Instruct")},
+            QStringLiteral("SILICONFLOW_API_KEY"),
+            true,
+            true,
+        },
+        AiProviderPreset{
+            QStringLiteral("ollama"),
+            QStringLiteral("本地 Ollama (无需 API Key)"),
+            QStringLiteral("Local Ollama (No API Key)"),
+            QStringLiteral("http://127.0.0.1:11434/v1"),
+            QStringLiteral("qwen2.5:7b"),
+            QString(),
+            {QStringLiteral("qwen2.5:7b"), QStringLiteral("qwen2.5vl:7b"), QStringLiteral("deepseek-r1:8b")},
+            QStringLiteral("WINEVERITY_AI_API_KEY"),
+            false,
+            true,
+        },
+        AiProviderPreset{
+            QStringLiteral("custom"),
+            QStringLiteral("自定义 OpenAI 兼容 API"),
+            QStringLiteral("Custom OpenAI-Compatible API"),
+            QString(),
+            QString(),
+            QString(),
+            {},
+            QStringLiteral("WINEVERITY_AI_API_KEY"),
+            false,
+            true,
+        },
+    };
+}
+
+bool AiConfig::findProviderPreset(const QString &providerId, AiProviderPreset *out) {
+    if (out) *out = AiProviderPreset{};
+    const QString wanted = providerId.trimmed().toLower();
+    if (wanted.isEmpty()) return false;
+    for (const AiProviderPreset &p : providerPresets()) {
+        if (p.id == wanted) {
+            if (out) *out = p;
+            return true;
+        }
+    }
+    return false;
+}
+
+QString AiConfig::inferProviderId(const QString &endpoint) {
+    const QString ep = normalizeEndpointUrl(endpoint).toLower();
+    if (ep.contains(QLatin1String("api.deepseek.com"))) return QStringLiteral("deepseek");
+    if (ep.contains(QLatin1String("api.openai.com"))) return QStringLiteral("openai");
+    if (ep.contains(QLatin1String("dashscope.aliyuncs.com"))) return QStringLiteral("dashscope");
+    if (ep.contains(QLatin1String("open.bigmodel.cn"))) return QStringLiteral("zhipu");
+    if (ep.contains(QLatin1String("api.moonshot.cn"))) return QStringLiteral("moonshot");
+    if (ep.contains(QLatin1String("api.siliconflow.cn"))) return QStringLiteral("siliconflow");
+    if (ep.contains(QLatin1String("127.0.0.1:11434")) || ep.contains(QLatin1String("localhost:11434"))) {
+        return QStringLiteral("ollama");
+    }
+    return QStringLiteral("custom");
+}
+
+QString AiConfig::normalizeEndpointUrl(const QString &endpoint) {
+    QString out = endpoint.trimmed();
+    while (out.endsWith(QLatin1Char('/'))) out.chop(1);
+    const QString low = out.toLower();
+    if (low.endsWith(QLatin1String("/chat/completions"))) {
+        out.chop(QStringLiteral("/chat/completions").size());
+    } else if (low.endsWith(QLatin1String("/models"))) {
+        out.chop(QStringLiteral("/models").size());
+    }
+    while (out.endsWith(QLatin1Char('/'))) out.chop(1);
+    return out;
+}
+
+bool AiConfig::isLikelyTextOnlyModel(const QString &modelName) {
+    const QString m = modelName.trimmed().toLower();
+    if (m.isEmpty()) return false;
+    if (m.contains(QLatin1String("vl"))
+        || m.contains(QLatin1String("vision"))
+        || m.contains(QLatin1String("omni"))
+        || m.contains(QLatin1String("4o"))
+        || m.contains(QLatin1String("4v"))) {
+        return false;
+    }
+    return m.startsWith(QLatin1String("deepseek-chat"))
+           || m.startsWith(QLatin1String("deepseek-reasoner"))
+           || m.startsWith(QLatin1String("deepseek-coder"))
+           || m.contains(QLatin1String("deepseek-v3"))
+           || m.contains(QLatin1String("deepseek-r1"))
+           || m.startsWith(QLatin1String("moonshot-v1"))
+           || m == QLatin1String("qwen-turbo")
+           || m == QLatin1String("qwen-plus")
+           || m == QLatin1String("qwen-max");
+}
+
+bool AiConfig::isReasoningModel(const QString &modelName) {
+    const QString m = modelName.trimmed().toLower();
+    return m.contains(QLatin1String("deepseek-reasoner"))
+           || m.contains(QLatin1String("deepseek-r1"))
+           || m == QLatin1String("o1")
+           || m.startsWith(QLatin1String("o1-"))
+           || m == QLatin1String("o3")
+           || m.startsWith(QLatin1String("o3-"));
+}
+
+AiConfig AiConfig::fromProviderPreset(const QString &providerId) {
+    AiConfig cfg;
+    AiProviderPreset preset;
+    if (findProviderPreset(providerId, &preset)) {
+        cfg.providerId = preset.id;
+        if (!preset.endpoint.isEmpty()) cfg.endpoint = preset.endpoint;
+        if (!preset.defaultModel.isEmpty()) cfg.model = preset.defaultModel;
+        cfg.visionModel = preset.defaultVisionModel;
+        cfg.apiKeyEnvVar = preset.defaultApiKeyEnvVar;
+        cfg.allowVisionInput = preset.supportsVisionByDefault;
+    }
+    return cfg;
+}
+
+QString AiConfig::resolveApiKey() const {
+    if (!apiKey.trimmed().isEmpty()) {
+        return apiKey.trimmed();
+    }
+    if (!apiKeyFile.trimmed().isEmpty()) {
+        const QString fromFile = readFirstNonEmptyLine(apiKeyFile.trimmed());
+        if (!fromFile.isEmpty()) return fromFile;
+    }
+    if (!apiKeyEnvVar.trimmed().isEmpty()) {
+        const QByteArray v = qgetenv(apiKeyEnvVar.trimmed().toLatin1().constData());
+        if (!v.isEmpty()) return QString::fromUtf8(v).trimmed();
+    }
+    // Provider-scoped env var lookup (never send another provider's dedicated key to an unrelated host)
+    const QString effectiveProvider = (providerId.isEmpty() || providerId == QLatin1String("custom"))
+                                          ? inferProviderId(endpoint)
+                                          : providerId.trimmed().toLower();
+    AiProviderPreset preset;
+    if (findProviderPreset(effectiveProvider, &preset)
+        && !preset.defaultApiKeyEnvVar.isEmpty()
+        && preset.defaultApiKeyEnvVar != apiKeyEnvVar.trimmed()) {
+        const QByteArray pv = qgetenv(preset.defaultApiKeyEnvVar.toLatin1().constData());
+        if (!pv.isEmpty()) return QString::fromUtf8(pv).trimmed();
+    }
+    if (apiKeyEnvVar.trimmed() != QLatin1String("WINEVERITY_AI_API_KEY")) {
+        const QByteArray wvKey = qgetenv("WINEVERITY_AI_API_KEY");
+        if (!wvKey.isEmpty()) return QString::fromUtf8(wvKey).trimmed();
+    }
+    if (effectiveProvider == QLatin1String("openai") || effectiveProvider == QLatin1String("custom")) {
+        const QByteArray fallback = qgetenv("OPENAI_API_KEY");
+        if (!fallback.isEmpty()) return QString::fromUtf8(fallback).trimmed();
+    }
+    return {};
+}
+
+QString AiConfig::maskedApiKey() const {
+    const QString k = resolveApiKey();
+    if (k.isEmpty()) return {};
+    if (k.size() <= 8) return QStringLiteral("****");
+    return k.left(4) + QStringLiteral("...") + k.right(4);
+}
+
+bool AiConfig::hasApiKey() const {
+    return !resolveApiKey().isEmpty();
+}
+
+bool AiConfig::shouldSendVisionImage() const {
+    if (!visionModel.trimmed().isEmpty()) {
+        return true;
+    }
+    if (!allowVisionInput) {
+        return false;
+    }
+    return !isLikelyTextOnlyModel(model);
+}
+
+QString AiConfig::defaultConfigPath() {
+    QString base = QString::fromUtf8(qgetenv("XDG_CONFIG_HOME")).trimmed();
+    if (base.isEmpty()) {
+        base = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation);
+    }
+    if (base.isEmpty()) {
+        base = QDir::homePath() + QStringLiteral("/.config");
+    }
+    return QDir::cleanPath(base + QStringLiteral("/WineVerity/ai_config.json"));
+}
+
+bool AiConfig::loadFromFile(const QString &filePath, AiConfig *out, QString *errOut) {
+    if (errOut) errOut->clear();
+    if (out) *out = AiConfig{};
+    if (filePath.trimmed().isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("AI config path is empty");
+        return false;
+    }
+    QFile f(filePath);
+    if (!f.exists()) {
+        if (errOut) *errOut = QStringLiteral("AI config file does not exist");
+        return false;
+    }
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (errOut) *errOut = QStringLiteral("Failed to open AI config file: %1").arg(f.errorString());
+        return false;
+    }
+    QJsonParseError pe{};
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &pe);
+    if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
+        if (errOut) *errOut = QStringLiteral("Invalid JSON in AI config file: %1").arg(pe.errorString());
+        return false;
+    }
+
+    const QJsonObject o = doc.object();
+    AiConfig cfg;
+    cfg.providerId = o.value(QLatin1String("provider_id")).toString(QStringLiteral("custom")).trimmed();
+    const QString ep = o.value(QLatin1String("endpoint")).toString().trimmed();
+    if (!ep.isEmpty()) cfg.endpoint = ep;
+    const QString m = o.value(QLatin1String("model")).toString().trimmed();
+    if (!m.isEmpty()) cfg.model = m;
+    cfg.visionModel = o.value(QLatin1String("vision_model")).toString().trimmed();
+    cfg.apiKey = o.value(QLatin1String("api_key")).toString().trimmed();
+    cfg.apiKeyFile = o.value(QLatin1String("api_key_file")).toString().trimmed();
+    const QString envVar = o.value(QLatin1String("api_key_env_var")).toString().trimmed();
+    if (!envVar.isEmpty()) cfg.apiKeyEnvVar = envVar;
+    if (o.contains(QLatin1String("allow_vision_input"))) {
+        cfg.allowVisionInput = o.value(QLatin1String("allow_vision_input")).toBool(true);
+    }
+    if (o.contains(QLatin1String("max_vision_calls"))) {
+        cfg.maxVisionCalls = std::max(1, o.value(QLatin1String("max_vision_calls")).toInt(80));
+    }
+    if (o.contains(QLatin1String("max_text_calls"))) {
+        cfg.maxTextCalls = std::max(1, o.value(QLatin1String("max_text_calls")).toInt(120));
+    }
+    if (o.contains(QLatin1String("max_explore_depth"))) {
+        cfg.maxExploreDepth = std::max(1, o.value(QLatin1String("max_explore_depth")).toInt(6));
+    }
+    if (o.contains(QLatin1String("max_dynamic_cases"))) {
+        cfg.maxDynamicCases = std::max(1, o.value(QLatin1String("max_dynamic_cases")).toInt(12));
+    }
+    if (o.contains(QLatin1String("per_request_timeout_ms"))) {
+        cfg.perRequestTimeoutMs = std::max(1000, o.value(QLatin1String("per_request_timeout_ms")).toInt(45000));
+    }
+    if (o.contains(QLatin1String("enable_doc_driven_authoring"))) {
+        cfg.enableDocDrivenAuthoring = o.value(QLatin1String("enable_doc_driven_authoring")).toBool(true);
+    }
+    if (o.contains(QLatin1String("min_planned_cases_for_known_app"))) {
+        cfg.minPlannedCasesForKnownApp = std::max(10, o.value(QLatin1String("min_planned_cases_for_known_app")).toInt(120));
+    }
+    if (o.contains(QLatin1String("deep_ui_crawl"))) {
+        cfg.deepUiCrawl = o.value(QLatin1String("deep_ui_crawl")).toBool(true);
+    }
+    if (o.contains(QLatin1String("max_authored_ui_cases"))) {
+        cfg.maxAuthoredUiCases = std::max(100, o.value(QLatin1String("max_authored_ui_cases")).toInt(3500));
+    }
+    if (o.contains(QLatin1String("max_exec_dynamic_cases"))) {
+        cfg.maxExecDynamicCases = std::max(1, o.value(QLatin1String("max_exec_dynamic_cases")).toInt(30));
+    }
+    if (out) *out = cfg;
+    return true;
+}
+
+bool AiConfig::saveToFile(const QString &filePath, const AiConfig &cfg, QString *errOut) {
+    if (errOut) errOut->clear();
+    if (filePath.trimmed().isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("AI config path is empty");
+        return false;
+    }
+    const QFileInfo fi(filePath);
+    QDir dir(fi.absolutePath());
+    if (!dir.exists() && !dir.mkpath(QStringLiteral("."))) {
+        if (errOut) *errOut = QStringLiteral("Failed to create config directory: %1").arg(fi.absolutePath());
+        return false;
+    }
+    ::chmod(fi.absolutePath().toUtf8().constData(), 0700);
+
+    const QJsonObject obj{
+        {"schema_version", QStringLiteral("1.0")},
+        {"provider_id", cfg.providerId.trimmed().isEmpty() ? inferProviderId(cfg.endpoint) : cfg.providerId.trimmed()},
+        {"endpoint", normalizeEndpointUrl(cfg.endpoint)},
+        {"model", cfg.model.trimmed()},
+        {"vision_model", cfg.visionModel.trimmed()},
+        {"api_key", cfg.apiKey.trimmed()},
+        {"api_key_file", cfg.apiKeyFile.trimmed()},
+        {"api_key_env_var", cfg.apiKeyEnvVar.trimmed()},
+        {"allow_vision_input", cfg.allowVisionInput},
+        {"max_vision_calls", std::max(1, cfg.maxVisionCalls)},
+        {"max_text_calls", std::max(1, cfg.maxTextCalls)},
+        {"max_explore_depth", std::max(1, cfg.maxExploreDepth)},
+        {"max_dynamic_cases", std::max(1, cfg.maxDynamicCases)},
+        {"per_request_timeout_ms", std::max(1000, cfg.perRequestTimeoutMs)},
+        {"enable_doc_driven_authoring", cfg.enableDocDrivenAuthoring},
+        {"min_planned_cases_for_known_app", std::max(10, cfg.minPlannedCasesForKnownApp)},
+        {"deep_ui_crawl", cfg.deepUiCrawl},
+        {"max_authored_ui_cases", std::max(100, cfg.maxAuthoredUiCases)},
+        {"max_exec_dynamic_cases", std::max(1, cfg.maxExecDynamicCases)},
+    };
+    const QByteArray payload = QJsonDocument(obj).toJson(QJsonDocument::Indented);
+
+    const QByteArray dstPath = filePath.toUtf8();
+    const QByteArray tmpPath = (filePath + QStringLiteral(".tmp.%1").arg(::getpid())).toUtf8();
+
+    // Create temp file directly with 0600 permissions before writing any API key bytes
+    const int fd = ::open(tmpPath.constData(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        if (errOut) *errOut = QStringLiteral("Failed to create temp config file: %1").arg(QString::fromLocal8Bit(std::strerror(errno)));
+        return false;
+    }
+    (void)::fchmod(fd, 0600);
+
+    const char *ptr = payload.constData();
+    ssize_t remaining = payload.size();
+    while (remaining > 0) {
+        const ssize_t written = ::write(fd, ptr, static_cast<size_t>(remaining));
+        if (written < 0) {
+            if (errno == EINTR) continue;
+            const int saved = errno;
+            ::close(fd);
+            ::unlink(tmpPath.constData());
+            if (errOut) *errOut = QStringLiteral("Failed to write AI config: %1").arg(QString::fromLocal8Bit(std::strerror(saved)));
+            return false;
+        }
+        ptr += written;
+        remaining -= written;
+    }
+    (void)::fsync(fd);
+    if (::close(fd) != 0) {
+        const int saved = errno;
+        ::unlink(tmpPath.constData());
+        if (errOut) *errOut = QStringLiteral("Failed to close AI config: %1").arg(QString::fromLocal8Bit(std::strerror(saved)));
+        return false;
+    }
+    if (::rename(tmpPath.constData(), dstPath.constData()) != 0) {
+        const int saved = errno;
+        ::unlink(tmpPath.constData());
+        if (errOut) *errOut = QStringLiteral("Failed to install AI config: %1").arg(QString::fromLocal8Bit(std::strerror(saved)));
+        return false;
+    }
+    return true;
+}
+
 QJsonObject AiVisualFinding::toJson() const {
     return QJsonObject{
         {"kind", kind},
@@ -75,11 +545,13 @@ QJsonObject AiDiagnosticReport::toJson() const {
     };
 }
 
-bool HttpAiTransport::checkHealth(const AiConfig &cfg,
-                                  QString *detailOut,
-                                  const std::atomic<bool> *cancelFlag) {
+bool HttpAiTransport::listModels(const AiConfig &cfg,
+                                 QStringList *modelsOut,
+                                 QString *detailOut,
+                                 const std::atomic<bool> *cancelFlag) {
+    if (modelsOut) modelsOut->clear();
     if (detailOut) detailOut->clear();
-    const QString ep = normalizeEndpoint(cfg.endpoint);
+    const QString ep = AiConfig::normalizeEndpointUrl(cfg.endpoint);
     if (ep.isEmpty()) {
         if (detailOut) *detailOut = QStringLiteral("AI endpoint URL is empty");
         return false;
@@ -88,7 +560,7 @@ bool HttpAiTransport::checkHealth(const AiConfig &cfg,
     QNetworkAccessManager nam;
     QNetworkRequest req(QUrl(ep + QStringLiteral("/models")));
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    const QString apiKey = resolveApiKey(cfg);
+    const QString apiKey = cfg.resolveApiKey();
     if (!apiKey.isEmpty()) {
         req.setRawHeader("Authorization", QByteArray("Bearer ") + apiKey.toUtf8());
     }
@@ -117,13 +589,14 @@ bool HttpAiTransport::checkHealth(const AiConfig &cfg,
         }
     });
 
-    timeoutTimer.start(std::min(cfg.perRequestTimeoutMs, 6000));
+    timeoutTimer.start(std::min(std::max(cfg.perRequestTimeoutMs, 2000), 10000));
     cancelPoll.start();
     loop.exec();
     timeoutTimer.stop();
     cancelPoll.stop();
 
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const QByteArray body = reply->readAll();
     const QNetworkReply::NetworkError netErr = reply->error();
     const QString errStr = reply->errorString();
     reply->deleteLater();
@@ -137,15 +610,89 @@ bool HttpAiTransport::checkHealth(const AiConfig &cfg,
         return false;
     }
     if (netErr != QNetworkReply::NoError || status < 200 || status >= 300) {
+        const QString apiMsg = extractApiErrorMessage(body, errStr);
         if (detailOut) {
             *detailOut = QStringLiteral("AI endpoint %1 unavailable (http=%2, err=%3)")
-                             .arg(ep).arg(status).arg(errStr);
+                             .arg(ep).arg(status).arg(apiMsg);
         }
         return false;
     }
 
-    if (detailOut) *detailOut = QStringLiteral("AI endpoint %1 reachable (http=%2)").arg(ep).arg(status);
+    QStringList models;
+    QJsonParseError pe{};
+    const QJsonDocument doc = QJsonDocument::fromJson(body, &pe);
+    if (pe.error == QJsonParseError::NoError && doc.isObject()) {
+        const QJsonArray dataArr = doc.object().value(QLatin1String("data")).toArray();
+        for (const QJsonValue &v : dataArr) {
+            const QString id = v.toObject().value(QLatin1String("id")).toString().trimmed();
+            if (!id.isEmpty() && !models.contains(id)) models.append(id);
+        }
+        if (models.isEmpty()) {
+            const QJsonArray modelsArr = doc.object().value(QLatin1String("models")).toArray();
+            for (const QJsonValue &v : modelsArr) {
+                const QString id = v.toObject().value(QLatin1String("name")).toString().trimmed();
+                if (!id.isEmpty() && !models.contains(id)) models.append(id);
+            }
+        }
+    }
+    models.sort();
+    if (modelsOut) *modelsOut = models;
+
+    if (detailOut) {
+        if (models.isEmpty()) {
+            *detailOut = QStringLiteral("AI endpoint %1 reachable (http=%2)").arg(ep).arg(status);
+        } else {
+            const QStringList preview = models.mid(0, 5);
+            *detailOut = QStringLiteral("AI endpoint %1 reachable (http=%2, %3 models: %4%5)")
+                             .arg(ep)
+                             .arg(status)
+                             .arg(models.size())
+                             .arg(preview.join(QStringLiteral(", ")),
+                                  models.size() > 5 ? QStringLiteral(", ...") : QString());
+        }
+    }
     return true;
+}
+
+bool HttpAiTransport::checkHealth(const AiConfig &cfg,
+                                  QString *detailOut,
+                                  const std::atomic<bool> *cancelFlag) {
+    if (detailOut) detailOut->clear();
+    QStringList models;
+    QString listDetail;
+    if (listModels(cfg, &models, &listDetail, cancelFlag)) {
+        if (detailOut) *detailOut = listDetail;
+        return true;
+    }
+    // Some OpenAI-compatible proxies disable GET /models (404/405) while POST /chat/completions works.
+    if (listDetail.contains(QLatin1String("http=404")) || listDetail.contains(QLatin1String("http=405"))) {
+        const QString probeModel = cfg.model.trimmed();
+        if (!probeModel.isEmpty()) {
+            AiConfig probeCfg = cfg;
+            probeCfg.perRequestTimeoutMs = std::min(std::max(cfg.perRequestTimeoutMs, 2000), 10000);
+            const AiRawResponse ping = chatCompletion(
+                probeCfg,
+                probeModel,
+                QStringLiteral("Reply with OK."),
+                QStringLiteral("ping"),
+                {},
+                cancelFlag);
+            if (ping.ok) {
+                if (detailOut) {
+                    *detailOut = QStringLiteral("AI endpoint %1 reachable via /chat/completions (model=%2)")
+                                     .arg(AiConfig::normalizeEndpointUrl(cfg.endpoint), probeModel);
+                }
+                return true;
+            }
+            if (detailOut) {
+                *detailOut = QStringLiteral("AI endpoint %1 unavailable (%2)")
+                                 .arg(AiConfig::normalizeEndpointUrl(cfg.endpoint), ping.errorDetail);
+            }
+            return false;
+        }
+    }
+    if (detailOut) *detailOut = listDetail;
+    return false;
 }
 
 AiRawResponse HttpAiTransport::chatCompletion(const AiConfig &cfg,
@@ -155,7 +702,7 @@ AiRawResponse HttpAiTransport::chatCompletion(const AiConfig &cfg,
                                               const QByteArray &pngImageBytes,
                                               const std::atomic<bool> *cancelFlag) {
     AiRawResponse out;
-    const QString ep = normalizeEndpoint(cfg.endpoint);
+    const QString ep = AiConfig::normalizeEndpointUrl(cfg.endpoint);
     if (ep.isEmpty()) {
         out.errorCode = QStringLiteral("AI_UNAVAILABLE");
         out.errorDetail = QStringLiteral("AI endpoint URL is empty");
@@ -191,16 +738,18 @@ AiRawResponse HttpAiTransport::chatCompletion(const AiConfig &cfg,
         });
     }
 
-    const QJsonObject payload{
+    QJsonObject payload{
         {"model", model},
-        {"temperature", 0.1},
         {"messages", messages},
     };
+    if (!AiConfig::isReasoningModel(model)) {
+        payload.insert(QStringLiteral("temperature"), 0.1);
+    }
 
     QNetworkAccessManager nam;
     QNetworkRequest req(QUrl(ep + QStringLiteral("/chat/completions")));
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    const QString apiKey = resolveApiKey(cfg);
+    const QString apiKey = cfg.resolveApiKey();
     if (!apiKey.isEmpty()) {
         req.setRawHeader("Authorization", QByteArray("Bearer ") + apiKey.toUtf8());
     }
@@ -251,8 +800,10 @@ AiRawResponse HttpAiTransport::chatCompletion(const AiConfig &cfg,
         return out;
     }
     if (netErr != QNetworkReply::NoError || out.httpStatus < 200 || out.httpStatus >= 300) {
+        const QString apiMsg = extractApiErrorMessage(body, errStr);
         out.errorCode = QStringLiteral("AI_HTTP_ERROR");
-        out.errorDetail = QStringLiteral("HTTP %1: %2").arg(out.httpStatus).arg(errStr);
+        out.errorDetail = QStringLiteral("HTTP %1: %2").arg(out.httpStatus).arg(apiMsg);
+        out.visionUnsupported = !pngImageBytes.isEmpty() && looksLikeVisionUnsupportedError(out.httpStatus, apiMsg);
         return out;
     }
 
@@ -268,8 +819,7 @@ AiRawResponse HttpAiTransport::chatCompletion(const AiConfig &cfg,
         out.errorDetail = QStringLiteral("Response contains no choices");
         return out;
     }
-    out.content = choices[0].toObject().value(QLatin1String("message")).toObject()
-                      .value(QLatin1String("content")).toString();
+    out.content = extractMessageContent(choices[0].toObject().value(QLatin1String("message")).toObject());
     out.ok = !out.content.trimmed().isEmpty();
     if (!out.ok) {
         out.errorCode = QStringLiteral("AI_EMPTY_CONTENT");
@@ -283,11 +833,20 @@ AiGateway::AiGateway(AiConfig config, std::shared_ptr<IAiTransport> transport)
       m_transport(transport ? std::move(transport) : std::make_shared<HttpAiTransport>()) {}
 
 bool AiGateway::checkHealth(QString *detailOut, const std::atomic<bool> *cancelFlag) {
+    if (detailOut) detailOut->clear();
     if (!m_config.enabled) {
         if (detailOut) *detailOut = QStringLiteral("AI mode is disabled");
         return false;
     }
     return m_transport->checkHealth(m_config, detailOut, cancelFlag);
+}
+
+bool AiGateway::listModels(QStringList *modelsOut,
+                           QString *detailOut,
+                           const std::atomic<bool> *cancelFlag) {
+    if (modelsOut) modelsOut->clear();
+    if (detailOut) detailOut->clear();
+    return m_transport->listModels(m_config, modelsOut, detailOut, cancelFlag);
 }
 
 bool AiGateway::extractJsonObject(const QString &modelText, QJsonObject *out) {
@@ -308,6 +867,16 @@ bool AiGateway::extractJsonObject(const QString &modelText, QJsonObject *out) {
     if (pe.error != QJsonParseError::NoError || !doc.isObject()) return false;
     if (out) *out = doc.object();
     return true;
+}
+
+AiRawResponse AiGateway::invokeTextDialogue(const QString &systemPrompt,
+                                            const QString &userText,
+                                            const std::atomic<bool> *cancelFlag) {
+    return invokeWithBudget(false,
+                            systemPrompt,
+                            PrivacyGuard::redactText(userText),
+                            {},
+                            cancelFlag);
 }
 
 AiRawResponse AiGateway::invokeWithBudget(bool isVision,
@@ -428,29 +997,47 @@ AiExploreProposal AiGateway::proposeExplorationStep(const QImage &somImage,
         return prop;
     }
 
-    const QByteArray png = encodeImageToPng(somImage);
-    if (png.isEmpty()) {
-        prop.reasonCode = QStringLiteral("EMPTY_SCREENSHOT");
-        prop.detail = QStringLiteral("SoM screenshot encoding returned empty PNG");
-        return prop;
+    const bool useVision = m_config.shouldSendVisionImage() && !m_sessionVisionUnsupported;
+    QByteArray png;
+    if (useVision) {
+        png = encodeImageToPng(somImage);
+        if (png.isEmpty()) {
+            prop.reasonCode = QStringLiteral("EMPTY_SCREENSHOT");
+            prop.detail = QStringLiteral("SoM screenshot encoding returned empty PNG");
+            return prop;
+        }
     }
-    const QString cacheKey = QStringLiteral("ip2:%1:%2:%3:%4")
-                                 .arg(scopeKey, m_config.visionModel.isEmpty() ? m_config.model : m_config.visionModel)
+
+    QJsonArray marksArr;
+    QList<int> sortedMarkIds = markMap.keys();
+    std::sort(sortedMarkIds.begin(), sortedMarkIds.end());
+    for (int mid : sortedMarkIds) {
+        const ControlNode &cn = markMap.value(mid);
+        marksArr.append(QJsonObject{
+            {"mark_id", mid},
+            {"role", cn.role},
+            {"class_name", cn.className},
+            {"name", PrivacyGuard::redactText(cn.name)},
+            {"rect", QJsonArray{cn.rect.x(), cn.rect.y(), cn.rect.width(), cn.rect.height()}},
+        });
+    }
+    const QByteArray marksBytes = QJsonDocument(marksArr).toJson(QJsonDocument::Compact);
+
+    const QString cacheInputModel = (useVision && !m_config.visionModel.isEmpty())
+                                        ? m_config.visionModel
+                                        : m_config.model;
+    const QByteArray digestSrc = useVision ? png : (windowTitle.toUtf8() + QByteArray("|") + marksBytes);
+    const QString cacheKey = QStringLiteral("ip2:%1:%2:%3:%4:%5")
+                                 .arg(scopeKey,
+                                      cacheInputModel,
+                                      useVision ? QStringLiteral("v") : QStringLiteral("t"))
                                  .arg(depth)
-                                 .arg(QString::fromLatin1(QCryptographicHash::hash(png, QCryptographicHash::Sha256).toHex().left(16)));
+                                 .arg(QString::fromLatin1(QCryptographicHash::hash(digestSrc, QCryptographicHash::Sha256).toHex().left(16)));
 
     QJsonObject parsed;
     if (m_scopedCache.contains(cacheKey)) {
         parsed = m_scopedCache.value(cacheKey);
     } else {
-        QJsonArray marksArr;
-        for (auto it = markMap.constBegin(); it != markMap.constEnd(); ++it) {
-            marksArr.append(QJsonObject{
-                {"mark_id", it.key()},
-                {"role", it.value().role},
-                {"name", PrivacyGuard::redactText(it.value().name)},
-            });
-        }
         const QString systemPrompt = QStringLiteral(
             "You are WineVerity IP-2 Runtime Explorer. Output ONLY valid JSON with keys: "
             "done (bool), case_name (string), action (click|hotkey|assert_visible|assert_window_responsive), "
@@ -459,13 +1046,21 @@ AiExploreProposal AiGateway::proposeExplorationStep(const QImage &somImage,
         const QString userPrompt = QStringLiteral("Window: %1\nDepth: %2\nSafe marks: %3\nExecuted: %4\n")
                                        .arg(PrivacyGuard::redactText(windowTitle))
                                        .arg(depth)
-                                       .arg(QString::fromUtf8(QJsonDocument(marksArr).toJson(QJsonDocument::Compact)),
+                                       .arg(QString::fromUtf8(marksBytes),
                                             PrivacyGuard::redactText(alreadyExecutedSummary.join(QStringLiteral("; "))));
 
         bool schemaOk = false;
         QString lastErr;
+        bool attemptVision = useVision;
         for (int attempt = 0; attempt < 3; ++attempt) {
-            const AiRawResponse raw = invokeWithBudget(true, systemPrompt, userPrompt, png, cancelFlag);
+            AiRawResponse raw = invokeWithBudget(attemptVision, systemPrompt, userPrompt,
+                                                 attemptVision ? png : QByteArray{}, cancelFlag);
+            if (!raw.ok && attemptVision && raw.visionUnsupported) {
+                // Model rejected image_url (e.g. text-only DeepSeek proxy) -> auto-fallback to text-only mode
+                m_sessionVisionUnsupported = true;
+                attemptVision = false;
+                raw = invokeWithBudget(false, systemPrompt, userPrompt, {}, cancelFlag);
+            }
             if (!raw.ok) {
                 prop.reasonCode = raw.errorCode;
                 prop.detail = raw.errorDetail;
@@ -518,6 +1113,11 @@ AiExploreProposal AiGateway::proposeExplorationStep(const QImage &somImage,
             prop.detail = QStringLiteral("Target mark_id=%1 is missing or unsafe/destructive").arg(prop.targetMarkId);
             return prop;
         }
+    }
+    if (prop.action == QLatin1String("hotkey") && prop.keys.isEmpty()) {
+        prop.reasonCode = QStringLiteral("AI_ACTION_REJECTED");
+        prop.detail = QStringLiteral("Hotkey exploration proposal is missing keys");
+        return prop;
     }
 
     prop.ok = true;
@@ -599,6 +1199,12 @@ AiVisualReview AiGateway::reviewVisualKeyframe(const QImage &frame,
                                                const QString &contextTag,
                                                const std::atomic<bool> *cancelFlag) {
     AiVisualReview rev;
+    if (!m_config.shouldSendVisionImage() || m_sessionVisionUnsupported) {
+        rev.reasonCode = QStringLiteral("AI_VISION_MODEL_NOT_CONFIGURED");
+        rev.detail = QStringLiteral("Current AI model (%1) is text-only; visual keyframe review skipped")
+                         .arg(m_config.model);
+        return rev;
+    }
     const PrivacyCheckResult priv = PrivacyGuard::checkScreenContext(windowTitle, controls);
     if (!priv.safeToSend) {
         rev.reasonCode = QStringLiteral("PRIVACY_BLOCKED");

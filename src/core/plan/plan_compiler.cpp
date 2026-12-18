@@ -92,7 +92,10 @@ QJsonObject ValidationError::toJson() const {
 QJsonObject TestCaseSpec::toJson() const {
     QJsonArray stepArr;
     for (const auto &s : steps) {
-        stepArr.append(s.params);
+        QJsonObject stepObj = s.params;
+        if (!s.id.isEmpty()) stepObj.insert(QStringLiteral("id"), s.id);
+        if (!s.action.isEmpty()) stepObj.insert(QStringLiteral("action"), s.action);
+        stepArr.append(stepObj);
     }
     QJsonObject obj{
         {"case_id", caseId},
@@ -113,6 +116,9 @@ QJsonObject TestCaseSpec::toJson() const {
     }
     if (hasStressProfile) {
         obj.insert(QStringLiteral("stress_profile"), stressProfile);
+    }
+    if (!requirementIds.isEmpty()) {
+        obj.insert(QStringLiteral("requirement_ids"), strListToJson(requirementIds));
     }
     return obj;
 }
@@ -137,7 +143,7 @@ QJsonObject TestPlan::toJson() const {
     for (const auto &c : cases) {
         arr.append(c.toJson());
     }
-    return QJsonObject{
+    QJsonObject obj{
         {"schema_version", schemaVersion},
         {"suite_id", suiteId},
         {"entry_id", entryId},
@@ -151,6 +157,13 @@ QJsonObject TestPlan::toJson() const {
         {"thresholds", thresholds.toJson()},
         {"cases", arr},
     };
+    if (!effectiveOverrides.isEmpty()) {
+        obj.insert(QStringLiteral("effective_overrides"), effectiveOverrides);
+    }
+    if (!requirementsCoverage.isEmpty()) {
+        obj.insert(QStringLiteral("requirements_coverage"), requirementsCoverage);
+    }
+    return obj;
 }
 
 bool PlanCompiler::parseCaseJson(const QJsonObject &obj,
@@ -359,6 +372,13 @@ bool PlanCompiler::parseCaseJson(const QJsonObject &obj,
         out->platforms = platforms;
         out->requiresCaps = requiresCaps;
         out->preconditions = preconditions;
+        if (obj.value(QLatin1String("requirement_ids")).isArray()) {
+            for (const QJsonValue &rv : obj.value(QLatin1String("requirement_ids")).toArray()) {
+                if (rv.isString() && !rv.toString().trimmed().isEmpty()) {
+                    out->requirementIds.append(rv.toString().trimmed());
+                }
+            }
+        }
         out->hasStressProfile = hasStress;
         out->stressProfile = stressObj;
         out->steps = steps;
@@ -508,11 +528,24 @@ bool PlanCompiler::validatePlan(const TestPlan &plan, QList<ValidationError> *er
     return localErrs.isEmpty();
 }
 
+static bool isNonProfileMetadataFile(const QString &fileName) {
+    static const QSet<QString> kMetaFiles = {
+        QStringLiteral("baseline_l0.json"),
+        QStringLiteral("action_registry.json"),
+        QStringLiteral("requirements.json"),
+        QStringLiteral("regression_manifest.json"),
+        QStringLiteral("stress_recipe.json"),
+        QStringLiteral("stress_result.json"),
+        QStringLiteral("wine_tests.json"),
+    };
+    return kMetaFiles.contains(fileName);
+}
+
 static QStringList discoverProfileFiles(const QString &profilesDir) {
     QStringList out;
     const QDir dir(profilesDir);
     for (const QString &fn : dir.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name)) {
-        if (fn == QLatin1String("baseline_l0.json") || fn == QLatin1String("action_registry.json")) continue;
+        if (isNonProfileMetadataFile(fn)) continue;
         out.append(dir.filePath(fn));
     }
     const QString appsDir = dir.filePath(QStringLiteral("apps"));
@@ -520,7 +553,9 @@ static QStringList discoverProfileFiles(const QString &profilesDir) {
         QStringList appFiles;
         QDirIterator it(appsDir, {QStringLiteral("*.json")}, QDir::Files, QDirIterator::Subdirectories);
         while (it.hasNext()) {
-            appFiles.append(it.next());
+            const QString full = it.next();
+            if (isNonProfileMetadataFile(QFileInfo(full).fileName())) continue;
+            appFiles.append(full);
         }
         appFiles.sort();
         out.append(appFiles);
@@ -696,8 +731,9 @@ bool PlanCompiler::compile(const CandidateEntry &entry,
 
     ingestCases(baseObj.value(QLatin1String("cases")).toArray(), false);
 
-    // Select domain or app-specific profile (supports recursive discovery & "extends" inheritance)
-    QString wantedProfile = explicitProfileId.trimmed();
+    // Select domain or app-specific profile (supports recursive discovery & strict "extends" inheritance)
+    const QString explicitTrimmed = explicitProfileId.trimmed();
+    QString wantedProfile = explicitTrimmed;
     ProfileMatchResult matched = classifyEntry(entry, profilesDir);
     if (wantedProfile.isEmpty()) {
         wantedProfile = matched.profileId;
@@ -716,12 +752,46 @@ bool PlanCompiler::compile(const CandidateEntry &entry,
         }
     }
 
+    // F5: Strictly reject unknown explicit profile instead of silently executing only L0 baseline!
+    if (!allProfiles.contains(wantedProfile)) {
+        if (!explicitTrimmed.isEmpty() || !allProfiles.isEmpty()) {
+            if (blockReasonCodeOut) *blockReasonCodeOut = QStringLiteral("UNKNOWN_PROFILE");
+            if (blockMessageOut) {
+                *blockMessageOut = QStringLiteral("Requested profile '%1' does not exist in %2")
+                                       .arg(wantedProfile, profilesDir);
+            }
+            return false;
+        }
+    }
+
     if (allProfiles.contains(wantedProfile)) {
-        // Resolve inheritance chain (max depth 8 to guard against accidental cycles)
+        // Resolve inheritance chain strictly: reject missing parents and inheritance cycles (F5)
         QList<QJsonObject> chain;
         QSet<QString> visited;
         QString curId = wantedProfile;
-        while (!curId.isEmpty() && allProfiles.contains(curId) && !visited.contains(curId) && chain.size() < 8) {
+        while (!curId.isEmpty()) {
+            if (visited.contains(curId)) {
+                if (blockReasonCodeOut) *blockReasonCodeOut = QStringLiteral("PROFILE_INHERITANCE_CYCLE");
+                if (blockMessageOut) {
+                    *blockMessageOut = QStringLiteral("Profile inheritance cycle detected involving '%1'").arg(curId);
+                }
+                return false;
+            }
+            if (!allProfiles.contains(curId)) {
+                if (blockReasonCodeOut) *blockReasonCodeOut = QStringLiteral("MISSING_PARENT_PROFILE");
+                if (blockMessageOut) {
+                    *blockMessageOut = QStringLiteral("Profile '%1' extends missing parent profile '%2'")
+                                           .arg(wantedProfile, curId);
+                }
+                return false;
+            }
+            if (chain.size() >= 16) {
+                if (blockReasonCodeOut) *blockReasonCodeOut = QStringLiteral("PROFILE_INHERITANCE_CYCLE");
+                if (blockMessageOut) {
+                    *blockMessageOut = QStringLiteral("Profile inheritance depth exceeded limit for '%1'").arg(wantedProfile);
+                }
+                return false;
+            }
             visited.insert(curId);
             const QJsonObject obj = allProfiles.value(curId);
             chain.prepend(obj);

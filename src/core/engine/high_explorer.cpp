@@ -1,26 +1,44 @@
 #include "engine/high_explorer.h"
 
 #include "ai/privacy_guard.h"
+#include "engine/deep_ui_crawler.h"
+#include "parity/image_diff.h"
 #include "probe/control_probe.h"
 #include "probe/som_annotator.h"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 
+#include <algorithm>
+
 namespace wv {
 
 QJsonObject ExplorationSummary::toJson() const {
     QJsonArray findingsArr;
     for (const auto &f : visualFindings) findingsArr.append(f.toJson());
-    return QJsonObject{
+    QJsonArray verifiedArr, dispatchOnlyArr, samplePathArr;
+    for (const QString &cid : verifiedBusinessEffectCases) verifiedArr.append(cid);
+    for (const QString &cid : dispatchOnlyUnverifiedCases) dispatchOnlyArr.append(cid);
+    for (const QString &sp : sampleUiPaths) samplePathArr.append(sp);
+    QJsonObject byModObj;
+    for (auto it = authoredCasesByModule.constBegin(); it != authoredCasesByModule.constEnd(); ++it) {
+        byModObj.insert(it.key(), it.value());
+    }
+    QJsonObject obj{
         {"ran", ran},
+        {"deep_ui_crawl_ran", deepUiCrawlRan},
         {"max_depth", maxDepth},
         {"depth_reached", depthReached},
         {"controls_discovered", controlsDiscovered},
+        {"subitems_discovered", subitemsDiscovered},
+        {"tabs_expanded", tabsExpanded},
+        {"dropdowns_expanded", dropdownsExpanded},
         {"controls_approved", controlsApproved},
+        {"authored_ui_cases_count", authoredUiCasesCount},
         {"steps_proposed", stepsProposed},
         {"steps_executed", stepsExecuted},
         {"steps_skipped_or_rejected", stepsSkippedOrRejected},
@@ -28,8 +46,15 @@ QJsonObject ExplorationSummary::toJson() const {
         {"stopped_early", stoppedEarly},
         {"stopped_reason", stoppedReason},
         {"exported_profile_path", exportedProfilePath},
+        {"verified_business_effect_cases", verifiedArr},
+        {"dispatch_only_unverified_cases", dispatchOnlyArr},
         {"visual_findings", findingsArr},
     };
+    if (!discoveredTreePath.isEmpty()) obj.insert(QStringLiteral("discovered_tree_path"), discoveredTreePath);
+    if (!authoredCasesPath.isEmpty()) obj.insert(QStringLiteral("authored_cases_path"), authoredCasesPath);
+    if (!byModObj.isEmpty()) obj.insert(QStringLiteral("authored_cases_by_module"), byModObj);
+    if (!samplePathArr.isEmpty()) obj.insert(QStringLiteral("sample_ui_paths"), samplePathArr);
+    return obj;
 }
 
 ExplorationSummary HighIntensityExplorer::explore(RunSession &session,
@@ -55,8 +80,86 @@ ExplorationSummary HighIntensityExplorer::explore(RunSession &session,
         return summary;
     }
 
+    // Post-login deep hierarchical UI crawler (recursively discovers Ribbon tabs, menus, dropdown sub-items
+    // such as "插入 > 表格 > 插入列" and authors up to 3,500+ replayable cases on Office-scale UIs).
+    if (session.options().deepUiCrawl) {
+        DeepCrawlOptions crawlOpts;
+        crawlOpts.maxCrawlDepth = std::max(2, aiGateway.config().maxExploreDepth);
+        crawlOpts.maxAuthoredCases = std::max(100, aiGateway.config().maxAuthoredUiCases);
+        crawlOpts.maxExecuteCases = std::max(0, aiGateway.config().maxExecDynamicCases);
+        crawlOpts.useAiComboAugment = aiGateway.config().enabled;
+
+        auto progressCb = [&](int pct, const QString &detail) {
+            if (session.options().callbacks.onProgress) {
+                const int mapped = 62 + (std::clamp(pct, 0, 100) * 20) / 100;
+                session.options().callbacks.onProgress(mapped, QStringLiteral("ai_explore"), detail);
+            }
+        };
+
+        const DeepCrawlResult crawl = DeepUiCrawler::crawlAndAuthor(
+            session, recorder, caseExecutor, &aiGateway, crawlOpts, progressCb);
+
+        summary.deepUiCrawlRan = true;
+        summary.maxDepth = crawlOpts.maxCrawlDepth;
+        summary.depthReached = crawl.depthReached;
+        summary.controlsDiscovered = crawl.totalControlsDiscovered;
+        summary.subitemsDiscovered = crawl.subitemsDiscovered;
+        summary.tabsExpanded = crawl.tabsExpanded;
+        summary.dropdownsExpanded = crawl.dropdownsExpanded;
+        summary.controlsApproved = crawl.totalControlsDiscovered;
+        summary.authoredUiCasesCount = crawl.authoredCases.size();
+        summary.stepsProposed = crawl.authoredCases.size();
+        summary.stepsExecuted = crawl.executedCases.size();
+        summary.visionCallsUsed = aiGateway.visionCallsUsed();
+        summary.stoppedEarly = crawl.stoppedEarly;
+        summary.stoppedReason = crawl.stoppedReason;
+        summary.exportedProfilePath = crawl.exportedLowProfilePath;
+        summary.discoveredTreePath = crawl.discoveredTreeRelPath;
+        summary.authoredCasesPath = crawl.authoredCasesRelPath;
+        summary.authoredCasesByModule = crawl.authoredByModule;
+        summary.verifiedBusinessEffectCases = crawl.verifiedBusinessEffectIds;
+        summary.dispatchOnlyUnverifiedCases = crawl.dispatchOnlyUnverifiedIds;
+        summary.visualFindings = crawl.visualFindings;
+        for (int i = 0; i < crawl.elements.size() && summary.sampleUiPaths.size() < 25; ++i) {
+            if (crawl.elements[i].depth >= 2 || !crawl.elements[i].parentPath.isEmpty()) {
+                summary.sampleUiPaths.append(crawl.elements[i].fullPath);
+            }
+        }
+        if (summary.sampleUiPaths.isEmpty()) {
+            for (int i = 0; i < crawl.elements.size() && summary.sampleUiPaths.size() < 20; ++i) {
+                summary.sampleUiPaths.append(crawl.elements[i].fullPath);
+            }
+        }
+        session.result().authoredUiCatalog = crawl.authoredCases;
+        return summary;
+    }
+
     QList<TestCaseSpec> executedSpecs;
     QStringList historySummary;
+    QSet<QString> usedCaseIds;
+    for (const auto &c : session.result().plan.cases) usedCaseIds.insert(c.caseId);
+    for (auto it = recorder.caseStatuses().constBegin(); it != recorder.caseStatuses().constEnd(); ++it) {
+        usedCaseIds.insert(it.key());
+    }
+    int nextProposalSeq = 1;
+    Q_UNUSED(nextProposalSeq);
+    auto makeStableDynamicCaseId = [&](const QString &prefix, const QString &semanticKey) -> QString {
+        const QByteArray digest = QCryptographicHash::hash(semanticKey.toUtf8(), QCryptographicHash::Sha256).toHex();
+        const QString baseId = QStringLiteral("TC-AI-%1-%2").arg(prefix, QString::fromLatin1(digest.left(6)).toUpper());
+        if (!usedCaseIds.contains(baseId)) {
+            usedCaseIds.insert(baseId);
+            return baseId;
+        }
+        // F2: Strictly preserve distinct IDs for repeated proposals within the same run
+        for (int dup = 2; dup < 1000; ++dup) {
+            const QString cand = QStringLiteral("%1-%2").arg(baseId).arg(dup);
+            if (!usedCaseIds.contains(cand)) {
+                usedCaseIds.insert(cand);
+                return cand;
+            }
+        }
+        return baseId;
+    };
     const QString scopeKey = QStringLiteral("%1:%2")
                                  .arg(session.result().manifest.inputSha256.left(12),
                                       session.result().entryId);
@@ -69,10 +172,10 @@ ExplorationSummary HighIntensityExplorer::explore(RunSession &session,
             summary.stoppedReason = QStringLiteral("CANCELLED");
             break;
         }
-        if (aiGateway.isVisionBudgetExhausted()) {
+        if (aiGateway.isExploreBudgetExhausted()) {
             summary.stoppedEarly = true;
             summary.stoppedReason = QStringLiteral("AI_BUDGET_EXHAUSTED");
-            recorder.recordWarning(QStringLiteral("HIGH exploration stopped: AI vision call budget exhausted"));
+            recorder.recordWarning(QStringLiteral("HIGH exploration stopped: AI call budget exhausted"));
             break;
         }
 
@@ -174,8 +277,9 @@ ExplorationSummary HighIntensityExplorer::explore(RunSession &session,
         summary.stepsProposed += 1;
 
         // Synthesize a validated dynamic TestCaseSpec (LOW-replayable actions only)
+        // R9: Deterministic semantic case_id derived from action + semantic target + assertion
+        // (with F2 per-run deduplication suffix -2/-3 when the same action is proposed repeatedly).
         TestCaseSpec dynCase;
-        dynCase.caseId = QStringLiteral("TC-AI-EXP-%1").arg(executedSpecs.size() + 1, 3, 10, QLatin1Char('0'));
         dynCase.name = prop.caseName;
         dynCase.category = CategoryId::Interaction;
         dynCase.severity = prop.suggestedSeverity;
@@ -186,38 +290,95 @@ ExplorationSummary HighIntensityExplorer::explore(RunSession &session,
         dynCase.platforms = QStringList{session.targetPlatform};
         dynCase.preconditions = QStringList{QStringLiteral("APP_BUSINESS_READY")};
 
+        bool needsPostBlankAssertion = false;
         if (prop.action == QLatin1String("click")) {
             const ControlNode ctrl = som.markToControl.value(prop.targetMarkId);
+            if (ctrl.name.trimmed().isEmpty() && ctrl.role.trimmed().isEmpty() && ctrl.className.trimmed().isEmpty()) {
+                summary.stepsSkippedOrRejected += 1;
+                recorder.recordEvent(QStringLiteral("explore"), {}, {}, QStringLiteral("REJECTED"),
+                                     QStringLiteral("AI_TARGET_SEMANTICS_MISSING"),
+                                     QStringLiteral("Proposed click mark_id=%1 lacks semantic control descriptors").arg(prop.targetMarkId));
+                continue;
+            }
+            const QString semKey = QStringLiteral("click|%1|%2|%3|assert_frame_not_blank")
+                                       .arg(ctrl.name.trimmed().toLower(),
+                                            ctrl.role.trimmed().toLower(),
+                                            ctrl.className.trimmed().toLower());
+            dynCase.caseId = makeStableDynamicCaseId(QStringLiteral("CLK"), semKey);
             dynCase.requiresCaps = QStringList{QStringLiteral("pointer"), QStringLiteral("display_capture")};
             StepSpec s1;
             s1.id = QStringLiteral("s1");
             s1.action = QStringLiteral("click");
+            // R9: Omit static x/y coordinates so LOW replay always relocates semantically via control probe
             s1.params = QJsonObject{
-                {"x", ctrl.rect.center().x()},
-                {"y", ctrl.rect.center().y()},
+                {"id", s1.id},
+                {"action", s1.action},
                 {"button", 1},
+                {"target_name", ctrl.name},
+                {"target_role", ctrl.role},
+                {"target_class", ctrl.className},
                 {"timeout_ms", 5000},
             };
             dynCase.steps.append(s1);
+            needsPostBlankAssertion = true;
             historySummary.append(QStringLiteral("click(%1)").arg(ctrl.name));
         } else if (prop.action == QLatin1String("hotkey")) {
-            dynCase.requiresCaps = QStringList{QStringLiteral("keyboard"), QStringLiteral("window_match")};
+            const QString keySig = prop.keys.join(QLatin1Char('+')).toLower();
+            dynCase.caseId = makeStableDynamicCaseId(QStringLiteral("KEY"),
+                                                     QStringLiteral("hotkey|%1|assert_frame_not_blank").arg(keySig));
+            dynCase.requiresCaps = QStringList{QStringLiteral("keyboard"), QStringLiteral("window_match"), QStringLiteral("display_capture")};
             QJsonArray kArr;
             for (const QString &k : prop.keys) kArr.append(k);
             StepSpec s1;
             s1.id = QStringLiteral("s1");
             s1.action = QStringLiteral("hotkey");
-            s1.params = QJsonObject{{"keys", kArr}, {"timeout_ms", 3000}};
+            s1.params = QJsonObject{{"id", s1.id}, {"action", s1.action}, {"keys", kArr}, {"timeout_ms", 3000}};
             dynCase.steps.append(s1);
+            needsPostBlankAssertion = true;
             historySummary.append(QStringLiteral("hotkey(%1)").arg(prop.keys.join(QLatin1Char('+'))));
+        } else if (prop.action == QLatin1String("assert_window_responsive")) {
+            // F3: Execute the exact proposed responsiveness assertion rather than substituting assert_frame_not_blank
+            dynCase.caseId = makeStableDynamicCaseId(QStringLiteral("RESP"),
+                                                     QStringLiteral("assert_window_responsive"));
+            dynCase.requiresCaps = QStringList{QStringLiteral("window_match"), QStringLiteral("window_ping")};
+            StepSpec s1;
+            s1.id = QStringLiteral("s1");
+            s1.action = QStringLiteral("assert_window_responsive");
+            s1.params = QJsonObject{{"id", s1.id}, {"action", s1.action}, {"timeout_ms", 5000}};
+            dynCase.steps.append(s1);
+            historySummary.append(QStringLiteral("assert_window_responsive()"));
+        } else if (prop.action == QLatin1String("assert_visible")) {
+            // F3: Execute the exact proposed visibility assertion rather than substituting assert_frame_not_blank
+            dynCase.caseId = makeStableDynamicCaseId(QStringLiteral("VIS"),
+                                                     QStringLiteral("assert_visible"));
+            dynCase.requiresCaps = QStringList{QStringLiteral("display_capture"), QStringLiteral("window_match")};
+            StepSpec s1;
+            s1.id = QStringLiteral("s1");
+            s1.action = QStringLiteral("assert_visible");
+            s1.params = QJsonObject{{"id", s1.id}, {"action", s1.action}, {"timeout_ms", 5000}};
+            dynCase.steps.append(s1);
+            historySummary.append(QStringLiteral("assert_visible()"));
+        } else {
+            summary.stepsSkippedOrRejected += 1;
+            recorder.recordEvent(QStringLiteral("explore"), {}, {}, QStringLiteral("REJECTED"),
+                                 QStringLiteral("AI_ACTION_UNSUPPORTED"),
+                                 QStringLiteral("Unsupported exploration action '%1' rejected without substitution").arg(prop.action));
+            continue;
         }
 
-        // Always append deterministic post-action assertion (never pass without verified assertion)
-        StepSpec assertStep;
-        assertStep.id = QStringLiteral("s%1").arg(dynCase.steps.size() + 1);
-        assertStep.action = QStringLiteral("assert_frame_not_blank");
-        assertStep.params = QJsonObject{{"timeout_ms", 3000}};
-        dynCase.steps.append(assertStep);
+        // Only append post-action frame assertion for interactive actions (click/hotkey);
+        // standalone assertion proposals execute their own assertion faithfully (F3).
+        if (needsPostBlankAssertion) {
+            StepSpec assertStep;
+            assertStep.id = QStringLiteral("s%1").arg(dynCase.steps.size() + 1);
+            assertStep.action = QStringLiteral("assert_frame_not_blank");
+            assertStep.params = QJsonObject{
+                {"id", assertStep.id},
+                {"action", assertStep.action},
+                {"timeout_ms", 3000},
+            };
+            dynCase.steps.append(assertStep);
+        }
 
         // Validate synthesized steps against frozen ActionRegistry before execution
         QList<ValidationError> stepErrs;
@@ -238,8 +399,56 @@ ExplorationSummary HighIntensityExplorer::explore(RunSession &session,
             continue;
         }
 
+        QString beforeExploreTitle = session.mainWindow.title;
+        for (const WindowInfo &w : display->listWindows()) {
+            if (w.windowId == session.mainWindow.windowId) {
+                beforeExploreTitle = w.title;
+                break;
+            }
+        }
+
         const CaseStatus st = caseExecutor.executeCase(dynCase, QStringLiteral("explore"), session, recorder);
         summary.stepsExecuted += 1;
+
+        // R9: Distinguish click dispatch+liveness from real observable business effect!
+        // When a HIGH exploration click produces an observable window title or client frame change,
+        // persist that assertion onto the exported LOW case so offline replay catches no-op regressions.
+        // Actions lacking observable business evidence are explicitly separated in dispatch_only_unverified_cases.
+        if (prop.action == QLatin1String("click") && st == CaseStatus::Pass && !dynCase.steps.isEmpty()) {
+            QString afterExploreTitle = session.mainWindow.title;
+            for (const WindowInfo &w : display->listWindows()) {
+                if (w.windowId == session.mainWindow.windowId) {
+                    afterExploreTitle = w.title;
+                    break;
+                }
+            }
+            const bool titleChanged = !beforeExploreTitle.isEmpty() && !afterExploreTitle.isEmpty()
+                && (beforeExploreTitle != afterExploreTitle);
+            bool visualChanged = false;
+            if (!titleChanged && !rawFrame.isNull()) {
+                const QImage afterExploreFrame = display->captureWindow(session.mainWindow.windowId);
+                if (!afterExploreFrame.isNull()) {
+                    const ImageDiffResult diff = ImageDiff::compare(rawFrame, afterExploreFrame, QRect(), 12);
+                    visualChanged = diff.comparable && (diff.pixelDiffRatio >= 0.01);
+                }
+            }
+            if (titleChanged) {
+                dynCase.steps[0].params.insert(QStringLiteral("expect_title_change"), true);
+                summary.verifiedBusinessEffectCases.append(dynCase.caseId);
+            } else if (visualChanged) {
+                dynCase.steps[0].params.insert(QStringLiteral("require_observable_effect"), true);
+                summary.verifiedBusinessEffectCases.append(dynCase.caseId);
+            } else {
+                summary.dispatchOnlyUnverifiedCases.append(dynCase.caseId);
+                recorder.recordEvent(QStringLiteral("explore"), dynCase.caseId, QStringLiteral("s1"),
+                                     QStringLiteral("DISPATCH_ONLY_UNVERIFIED"),
+                                     QStringLiteral("NO_OBSERVED_BUSINESS_EFFECT"),
+                                     QStringLiteral("Exploration click succeeded in dispatch/liveness but produced no observable title/frame change"));
+            }
+        }
+
+        // R9: Record EVERY executed dynamic case contract for replay_bundle/dynamic_cases.json & ParityComparator
+        session.executedDynamicCases.append(dynCase.toJson());
         if (st == CaseStatus::Pass || st == CaseStatus::Fail) {
             executedSpecs.append(dynCase);
         }
@@ -258,23 +467,16 @@ ExplorationSummary HighIntensityExplorer::explore(RunSession &session,
         }
     }
 
-    // Persist discovered dynamic cases into replay_bundle/dynamic_cases.json (and optional explicit export path)
-    if (!executedSpecs.isEmpty()) {
-        const QString bundlePath = session.outcome().reportDir + QStringLiteral("/replay_bundle/dynamic_cases.json");
-        QString exportErr;
-        if (exportDynamicCasesAsLowProfile(executedSpecs, session.result().plan.appProfile, bundlePath, &exportErr)) {
-            summary.exportedProfilePath = QStringLiteral("replay_bundle/dynamic_cases.json");
-        } else {
-            recorder.recordWarning(QStringLiteral("Failed to persist dynamic cases: %1").arg(exportErr));
-        }
-
-        if (!session.options().exportDynamicProfilePath.isEmpty()) {
-            QString extErr;
-            if (!exportDynamicCasesAsLowProfile(executedSpecs, session.result().plan.appProfile,
-                                                session.options().exportDynamicProfilePath, &extErr)) {
-                recorder.recordWarning(QStringLiteral("Failed to export dynamic profile to %1: %2")
-                                           .arg(session.options().exportDynamicProfilePath, extErr));
-            }
+    // R9: ReportWriter atomically stages & publishes replay_bundle/dynamic_cases.json from session.executedDynamicCases.
+    if (!session.executedDynamicCases.isEmpty()) {
+        summary.exportedProfilePath = QStringLiteral("replay_bundle/dynamic_cases.json");
+    }
+    if (!executedSpecs.isEmpty() && !session.options().exportDynamicProfilePath.isEmpty()) {
+        QString extErr;
+        if (!exportDynamicCasesAsLowProfile(executedSpecs, session.result().plan.appProfile,
+                                            session.options().exportDynamicProfilePath, &extErr)) {
+            recorder.recordWarning(QStringLiteral("Failed to export dynamic profile to %1: %2")
+                                       .arg(session.options().exportDynamicProfilePath, extErr));
         }
     }
 

@@ -1,9 +1,13 @@
 #include "widgets/hud_preview_widget.h"
 
 #include "i18n/i18n.h"
+#include "theme/apple_theme.h"
+#include "widgets/apple_widgets.h"
 
 #include <QDateTime>
+#include <QLinearGradient>
 #include <QPainter>
+#include <QPainterPath>
 #include <QSplitter>
 #include <QVBoxLayout>
 
@@ -30,35 +34,56 @@ void HudCanvasWidget::clearFrame() {
 void HudCanvasWidget::paintEvent(QPaintEvent *) {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
-    p.fillRect(rect(), QColor(22, 26, 33));
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+    // Apple Studio dark rounded monitor canvas
+    QPainterPath clipPath;
+    clipPath.addRoundedRect(rect().adjusted(1, 1, -1, -1), 12.0, 12.0);
+    p.save();
+    p.setClipPath(clipPath);
+    QLinearGradient bg(0, 0, 0, height());
+    bg.setColorAt(0.0, QColor(24, 24, 28));
+    bg.setColorAt(1.0, QColor(15, 15, 18));
+    p.fillRect(rect(), bg);
 
     if (m_frame.isNull()) {
-        p.setPen(QColor(150, 162, 178));
+        p.setPen(QColor(152, 152, 162));
         p.drawText(rect(), Qt::AlignCenter,
                    trBi("等待测试启动或截取应用画面...\n（前台可视化模式支持 Xephyr 嵌套视口与透明 HUD 叠加）",
                         "Waiting for test run or captured frames...\n(Foreground visual mode supports Xephyr viewport & HUD overlay)"));
+        p.restore();
+        p.setPen(QPen(QColor(255, 255, 255, 28), 1.0));
+        p.drawPath(clipPath);
         return;
     }
 
-    const QSize scaled = m_frame.size().scaled(size() - QSize(16, 48), Qt::KeepAspectRatio);
+    const QSize scaled = m_frame.size().scaled(size() - QSize(24, 56), Qt::KeepAspectRatio);
     const QRect targetRect((width() - scaled.width()) / 2,
-                           (height() - scaled.height() - 28) / 2,
+                           (height() - scaled.height() - 34) / 2,
                            scaled.width(),
                            scaled.height());
     p.drawImage(targetRect, m_frame);
 
-    // Draw translucent HUD highlight box (non-intrusive overlay)
-    p.setPen(QPen(QColor(239, 68, 68, 220), 2));
-    p.drawRect(targetRect.adjusted(1, 1, -1, -1));
+    // Translucent Apple blue highlight frame
+    p.setPen(QPen(QColor(10, 132, 255, 210), 2.0));
+    p.drawRoundedRect(targetRect.adjusted(1, 1, -1, -1), 6.0, 6.0);
 
-    // HUD caption bar at bottom
-    const QRect hudBar(8, height() - 32, width() - 16, 26);
-    p.fillRect(hudBar, QColor(15, 23, 42, 220));
-    p.setPen(QColor(241, 245, 249));
+    // Frosted translucent macOS HUD pill bar at bottom
+    const QRectF hudBar(14.0, height() - 38.0, width() - 28.0, 28.0);
+    QPainterPath pill;
+    pill.addRoundedRect(hudBar, 9.0, 9.0);
+    p.fillPath(pill, QColor(28, 28, 32, 224));
+    p.setPen(QPen(QColor(255, 255, 255, 42), 1.0));
+    p.drawPath(pill);
+    p.setPen(QColor(245, 245, 247));
     const QString cap = m_hud.caseId.isEmpty()
         ? trBi("HUD 实时观测中", "HUD Live Monitoring")
-        : QStringLiteral("[HUD · %1] %2").arg(m_hud.caseId, m_hud.caption);
-    p.drawText(hudBar.adjusted(8, 0, -8, 0), Qt::AlignVCenter | Qt::AlignLeft, cap);
+        : QStringLiteral("● HUD · %1  %2").arg(m_hud.caseId, m_hud.caption);
+    p.drawText(hudBar.adjusted(12.0, 0.0, -12.0, 0.0), Qt::AlignVCenter | Qt::AlignLeft, cap);
+
+    p.restore();
+    p.setPen(QPen(QColor(255, 255, 255, 32), 1.0));
+    p.drawPath(clipPath);
 }
 
 // ==================== HudPreviewWidget ====================
@@ -66,27 +91,34 @@ void HudCanvasWidget::paintEvent(QPaintEvent *) {
 HudPreviewWidget::HudPreviewWidget(QWidget *parent)
     : QWidget(parent) {
     auto *root = new QVBoxLayout(this);
-    root->setContentsMargins(6, 6, 6, 6);
+    root->setContentsMargins(2, 2, 2, 2);
+    root->setSpacing(10);
 
     m_telemetryBar = new QLabel(this);
-    m_telemetryBar->setStyleSheet(
-        QStringLiteral("QLabel { background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 4px; padding: 6px 10px; font-weight: 600; color: #0f172a; }"));
+    m_telemetryBar->setObjectName(QStringLiteral("AppleSummaryBanner"));
     root->addWidget(m_telemetryBar);
 
     auto *splitter = new QSplitter(Qt::Vertical, this);
-    m_canvas = new HudCanvasWidget(splitter);
-    splitter->addWidget(m_canvas);
+    auto *canvasCard = new AppleCard(splitter);
+    auto *canvasLay = new QVBoxLayout(canvasCard);
+    canvasLay->setContentsMargins(10, 10, 10, 10);
+    m_canvas = new HudCanvasWidget(canvasCard);
+    canvasLay->addWidget(m_canvas);
+    splitter->addWidget(canvasCard);
 
-    auto *logContainer = new QWidget(splitter);
-    auto *logLayout = new QVBoxLayout(logContainer);
-    logLayout->setContentsMargins(0, 4, 0, 0);
-    m_logTitle = new QLabel(logContainer);
-    m_logView = new QPlainTextEdit(logContainer);
+    auto *logCard = new AppleCard(splitter);
+    auto *logLayout = new QVBoxLayout(logCard);
+    logLayout->setContentsMargins(14, 10, 14, 12);
+    logLayout->setSpacing(6);
+    m_logTitle = new QLabel(logCard);
+    m_logTitle->setObjectName(QStringLiteral("AppleSectionTitle"));
+    m_logView = new QPlainTextEdit(logCard);
     m_logView->setReadOnly(true);
+    m_logView->setFont(AppleTheme::preferredMonoFont(10));
     m_logView->setMaximumBlockCount(1000);
     logLayout->addWidget(m_logTitle);
     logLayout->addWidget(m_logView);
-    splitter->addWidget(logContainer);
+    splitter->addWidget(logCard);
     splitter->setStretchFactor(0, 3);
     splitter->setStretchFactor(1, 1);
 

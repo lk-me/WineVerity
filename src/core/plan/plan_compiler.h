@@ -36,6 +36,7 @@ struct TestCaseSpec {
     QStringList platforms;
     QStringList requiresCaps;
     QStringList preconditions;
+    QStringList requirementIds;
     bool hasStressProfile = false;
     QJsonObject stressProfile;
     QList<StepSpec> steps;
@@ -70,6 +71,8 @@ struct TestPlan {
     bool aiEnabled = false;
     QString loginStrategy = QStringLiteral("skip"); // "skip", "manual_takeover", "credentials"
     ProfileThresholds thresholds;
+    QJsonObject effectiveOverrides;                 // T3: frozen runtime overrides (timeouts, sample durations, exit_action)
+    QJsonObject requirementsCoverage;               // Phase 2: product spec / version / expected behavior coverage summary
     QList<TestCaseSpec> cases;
 
     QJsonObject toJson() const;
