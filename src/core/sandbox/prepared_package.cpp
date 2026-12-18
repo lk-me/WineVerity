@@ -1,6 +1,7 @@
 #include "sandbox/prepared_package.h"
 
 #include "analyzer/package_analyzer.h"
+#include "util/qt_compat.h"
 
 #include <QDir>
 #include <QElapsedTimer>
@@ -96,7 +97,7 @@ bool isSafePathInsideRootfs(const QString &rootfsCanonical, const QString &absIn
     if (rootfsCanonical.isEmpty() || !absInDeb.startsWith(QLatin1Char('/')) || absInDeb.contains(QChar('\0'))) {
         return false;
     }
-    const QStringList segs = absInDeb.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    const QStringList segs = absInDeb.split(QLatin1Char('/'), kSkipEmptyParts);
     for (const QString &seg : segs) {
         if (seg == QLatin1String("..") || seg == QLatin1String(".")) {
             return false;
@@ -175,7 +176,7 @@ XattrRestoreReport PreparedPackage::restoreXattrsFromDeb(const QString &debPath,
         if (!line.contains(QLatin1String("setfattr"))) continue;
 
         // Handle chained commands separated by && or ;
-        const QStringList subCmds = line.split(QRegularExpression(QStringLiteral(R"(\s*(?:&&|;)\s*)")), Qt::SkipEmptyParts);
+        const QStringList subCmds = line.split(QRegularExpression(QStringLiteral(R"(\s*(?:&&|;)\s*)")), kSkipEmptyParts);
         for (const QString &cmd : subCmds) {
             if (!cmd.contains(QLatin1String("setfattr"))) continue;
             const QStringList toks = tokenizeShellLine(cmd);
