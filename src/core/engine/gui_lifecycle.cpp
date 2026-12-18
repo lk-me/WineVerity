@@ -108,12 +108,18 @@ bool GuiLifecycle::isWineInfraWindow(const WindowInfo &w, const QSet<qint64> &wi
         QStringLiteral("winemenubuilder.exe"),
         QStringLiteral("conhost.exe"),
         QStringLiteral("control.exe"),
+        QStringLiteral("winedbg.exe"),
     };
     for (const QString &ic : kInfraClasses) {
         if (cls.contains(ic)) return true;
     }
     const QString t = w.title.trimmed().toLower();
-    return t == QLatin1String("wine") || t == QLatin1String("wine configuration");
+    return t == QLatin1String("wine")
+        || t == QLatin1String("wine configuration")
+        || t == QStringLiteral("程序错误")
+        || t == QStringLiteral("程序错误详情")
+        || t == QLatin1String("program error")
+        || t == QLatin1String("wine debugger");
 }
 
 bool GuiLifecycle::isSplashWindow(const WindowInfo &w) {

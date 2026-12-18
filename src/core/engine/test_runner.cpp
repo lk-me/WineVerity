@@ -692,6 +692,11 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
             appProc.kill();
             appProc.waitForFinished(1500);
         }
+        // Clean up any lingering crashed/winedbg task processes before controlled relaunch
+        // so BASE-02 binds strictly to the freshly launched application window.
+        (void)TelemetryMonitor::terminateTaskProcesses(session.result().runId, 1500);
+        session.mainWindow = WindowInfo{};
+        session.mainWindowReady = false;
         StepExecutionContext relaunchCtx;
         relaunchCtx.caseId = QStringLiteral("RELAUNCH-%1").arg(session.autoRelaunchCount);
         relaunchCtx.requiredCase = true;
