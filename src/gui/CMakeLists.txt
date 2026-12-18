@@ -1,8 +1,13 @@
+set(CMAKE_AUTORCC ON)
+
 add_library(wineverity-gui-lib STATIC
     i18n/i18n.h
     i18n/i18n.cpp
     models/case_tree_model.h
     models/case_tree_model.cpp
+    models/run_document.h
+    models/run_document.cpp
+    resources/icons.qrc
     theme/app_icon.h
     theme/app_icon.cpp
     theme/apple_theme.h

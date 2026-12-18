@@ -6,7 +6,14 @@
 #include "theme/apple_theme.h"
 
 #include <QtTest/QtTest>
+#include <QDir>
 #include <QFileInfo>
+#include <QHeaderView>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMenu>
+#include <QPixmap>
 #include <QProcess>
 #include <QTemporaryDir>
 #include <QThread>
@@ -33,6 +40,8 @@ private slots:
     void testHtmlAndMarkdownToPdfExport();
     void testAiCaseStudioAnd3000PlusTreeScale();
     void testReview7Batch0SevenStatesAndPrimaryMetrics();
+    void testReview7Batch3_LayoutAndQssRegressionMatrix();
+    void testReview7Batch3_RunDocumentAndHistoricalReportLoading();
 };
 
 void TestGuiWorkbench::testBilingualHotSwitching() {
@@ -834,6 +843,260 @@ void TestGuiWorkbench::testReview7Batch0SevenStatesAndPrimaryMetrics() {
     QVERIFY2(bannerEn.contains(QStringLiteral("Actual Exec")), qPrintable(bannerEn));
     QVERIFY2(bannerEn.contains(QStringLiteral("Verified")), qPrintable(bannerEn));
     wv::I18n::instance().setLanguage(wv::UiLanguage::ZhCN);
+
+    qunsetenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG");
+}
+
+void TestGuiWorkbench::testReview7Batch3_LayoutAndQssRegressionMatrix() {
+    qputenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG", "1");
+    const QString profilesDir = QStringLiteral(WV_SOURCE_DIR) + QStringLiteral("/profiles");
+
+    // U3 & U4: QSS must use embedded crisp PNG/SVG icon assets instead of CSS border triangles / decimal 1.5px borders
+    for (wv::AppleAppearance app : {wv::AppleAppearance::Light, wv::AppleAppearance::Dark}) {
+        const QString qss = wv::AppleTheme::buildStyleSheet(app);
+        QVERIFY2(!qss.contains(QStringLiteral("border-left: 4px solid transparent")),
+                 "U3: QSS still uses broken CSS border triangle for QComboBox::down-arrow!");
+        QVERIFY2(!qss.contains(QStringLiteral("1.5px")),
+                 "U4: QSS still contains unsupported decimal 1.5px border width!");
+        QVERIFY2(qss.contains(QStringLiteral("chevron-down")),
+                 "U3: QSS missing chevron-down icon for QComboBox::down-arrow!");
+        QVERIFY2(qss.contains(QStringLiteral("check-white")),
+                 "U4: QSS missing check-white icon for QCheckBox::indicator:checked!");
+    }
+    // Verify embedded RCC icon resources actually decode into non-null pixmaps (static lib Q_INIT_RESOURCE check)
+    QVERIFY2(!QPixmap(QStringLiteral(":/icons/chevron-down-light.png")).isNull(), "U3: chevron-down-light.png failed to load from RCC!");
+    QVERIFY2(!QPixmap(QStringLiteral(":/icons/chevron-down-dark.png")).isNull(), "U3: chevron-down-dark.png failed to load from RCC!");
+    QVERIFY2(!QPixmap(QStringLiteral(":/icons/check-white.png")).isNull(), "U4: check-white.png failed to load from RCC!");
+
+    // U1: Minimum window size must fit comfortably on 1280x800 and 1366x768 (<= 960x640)
+    wv::I18n::instance().setLanguage(wv::UiLanguage::ZhCN);
+    wv::MainWindow win(profilesDir);
+    QVERIFY2(win.minimumWidth() <= 960 && win.minimumHeight() <= 640,
+             qPrintable(QStringLiteral("U1: minimumSize %1x%2 exceeds 960x640!")
+                            .arg(win.minimumWidth()).arg(win.minimumHeight())));
+
+    // U8: TreeView column sizing (ColName Interactive, ColReasonEvidence Stretch)
+    QCOMPARE(win.caseTreeView()->header()->sectionResizeMode(wv::CaseTreeModel::ColName), QHeaderView::Interactive);
+    QCOMPARE(win.caseTreeView()->header()->sectionResizeMode(wv::CaseTreeModel::ColReasonEvidence), QHeaderView::Stretch);
+
+    // U10: No duplicate export dropdown menu attached to main window config bar
+    QVERIFY2(win.findChildren<QMenu *>().isEmpty(), "U10: Unexpected duplicate QMenu found in MainWindow!");
+
+    // U2: Config panel is expanded on Page 0 and automatically collapses on Pages 1..5 to maximize workspace height
+    win.resize(1280, 800);
+    win.show();
+    QApplication::processEvents();
+    win.selectWorkspacePage(0, false);
+    QApplication::processEvents();
+    QVERIFY2(win.isConfigExpanded(), "U2: Config card should be expanded on Page 0!");
+    for (int page = 1; page <= 5; ++page) {
+        win.selectWorkspacePage(page, false);
+        QApplication::processEvents();
+        QVERIFY2(!win.isConfigExpanded(),
+                 qPrintable(QStringLiteral("U2: Config card did not auto-collapse on Page %1!").arg(page)));
+        QVERIFY2(win.workspaceStack()->height() >= 420,
+                 qPrintable(QStringLiteral("U2: Workspace height %1px too cramped on Page %2 at 1280x800!")
+                                .arg(win.workspaceStack()->height()).arg(page)));
+    }
+    win.selectWorkspacePage(0, false);
+    QApplication::processEvents();
+
+    // U5 & U12: Verify zero window overflow and zero truncated visible buttons across
+    // 3 resolutions x 2 themes x 2 languages (and optionally export 12 screenshots if WV_GUI_SCREENSHOT_DIR is set)
+    const QString shotDir = qEnvironmentVariable("WV_GUI_SCREENSHOT_DIR").trimmed();
+    if (!shotDir.isEmpty()) {
+        QDir().mkpath(shotDir);
+    }
+    const QList<QSize> resolutions = {QSize(1280, 800), QSize(1366, 768), QSize(1920, 1080)};
+    for (const QSize &sz : resolutions) {
+        for (wv::AppleAppearance app : {wv::AppleAppearance::Light, wv::AppleAppearance::Dark}) {
+            wv::AppleTheme::instance().setAppearance(app);
+            for (wv::UiLanguage lang : {wv::UiLanguage::ZhCN, wv::UiLanguage::EnUS}) {
+                wv::I18n::instance().setLanguage(lang);
+                win.selectWorkspacePage(0, false);
+                win.resize(sz);
+                win.show();
+                QApplication::processEvents();
+                QVERIFY2(win.width() <= sz.width() && win.height() <= sz.height(),
+                         qPrintable(QStringLiteral("U1: window %1x%2 overflowed %3x%4")
+                                        .arg(win.width()).arg(win.height()).arg(sz.width()).arg(sz.height())));
+
+                // Check all 6 workspace pages for visible button text truncation
+                for (int page = 0; page <= 5; ++page) {
+                    win.selectWorkspacePage(page, false);
+                    QApplication::processEvents();
+                    const QList<QPushButton *> buttons = win.findChildren<QPushButton *>();
+                    for (QPushButton *btn : buttons) {
+                        if (!btn->isVisible() || btn->text().isEmpty()) continue;
+                        const int textW = btn->fontMetrics().horizontalAdvance(btn->text());
+                        const int availW = btn->width() - 8;
+                        QVERIFY2(textW <= availW,
+                                 qPrintable(QStringLiteral("U5/U12: Page %1 button '%2' truncated at %3x%4 (%5): textW=%6 > availW=%7")
+                                                .arg(page).arg(btn->text()).arg(sz.width()).arg(sz.height())
+                                                .arg(lang == wv::UiLanguage::ZhCN ? QStringLiteral("zh") : QStringLiteral("en"))
+                                                .arg(textW).arg(availW)));
+                    }
+                }
+
+                if (!shotDir.isEmpty()) {
+                    win.selectWorkspacePage(0, false);
+                    QApplication::processEvents();
+                    const QString fname = QStringLiteral("gui_%1x%2_%3_%4.png")
+                                              .arg(sz.width()).arg(sz.height())
+                                              .arg(app == wv::AppleAppearance::Dark ? QStringLiteral("dark") : QStringLiteral("light"))
+                                              .arg(lang == wv::UiLanguage::ZhCN ? QStringLiteral("zh") : QStringLiteral("en"));
+                    QVERIFY(win.grab().save(shotDir + QLatin1Char('/') + fname));
+                }
+            }
+        }
+    }
+    wv::I18n::instance().setLanguage(wv::UiLanguage::ZhCN);
+    wv::AppleTheme::instance().setAppearance(wv::AppleAppearance::Light);
+    qunsetenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG");
+}
+
+void TestGuiWorkbench::testReview7Batch3_RunDocumentAndHistoricalReportLoading() {
+    qputenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG", "1");
+    const QString profilesDir = QStringLiteral(WV_SOURCE_DIR) + QStringLiteral("/profiles");
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString reportsRoot = tmp.filePath(QStringLiteral("reports"));
+    QDir().mkpath(reportsRoot);
+
+    // 1. Build a Legacy Schema 0.2 report fixture mirroring real Excel ae6e3c0b (8 PASS + 171 SKIP = 179 total)
+    const QString legacyDir = reportsRoot + QStringLiteral("/run_legacy_ae6e3c0b");
+    QDir().mkpath(legacyDir);
+    QJsonObject legacyRoot;
+    legacyRoot[QStringLiteral("schema_version")] = QStringLiteral("0.2");
+    legacyRoot[QStringLiteral("run_id")] = QStringLiteral("run-20261218-ae6e3c0b");
+    legacyRoot[QStringLiteral("app_name")] = QStringLiteral("Microsoft Excel 2024");
+    legacyRoot[QStringLiteral("entry_id")] = QStringLiteral("excel");
+    legacyRoot[QStringLiteral("app_profile")] = QStringLiteral("PROFILE_OFFICE");
+    legacyRoot[QStringLiteral("run_status")] = QStringLiteral("COMPLETED");
+    legacyRoot[QStringLiteral("cleanup_status")] = QStringLiteral("OK");
+    QJsonArray legacyCases;
+    for (int i = 0; i < 8; ++i) {
+        QJsonObject c;
+        c[QStringLiteral("case_id")] = QStringLiteral("BASE-0%1").arg(i + 1);
+        c[QStringLiteral("name")] = QStringLiteral("Core check %1").arg(i + 1);
+        c[QStringLiteral("category")] = QStringLiteral("LIFECYCLE");
+        c[QStringLiteral("severity")] = QStringLiteral("P0");
+        c[QStringLiteral("required")] = true;
+        c[QStringLiteral("source")] = QStringLiteral("FIXED");
+        c[QStringLiteral("status")] = QStringLiteral("PASS");
+        c[QStringLiteral("duration_ms")] = 1500;
+        c[QStringLiteral("assertions_passed")] = 1;
+        c[QStringLiteral("evidence_paths")] = QJsonArray{QStringLiteral("assets/base_%1.png").arg(i + 1)};
+        legacyCases.append(c);
+    }
+    for (int i = 0; i < 171; ++i) {
+        QJsonObject c;
+        c[QStringLiteral("case_id")] = QStringLiteral("TC-OFF-%1").arg(i + 1, 3, 10, QLatin1Char('0'));
+        c[QStringLiteral("name")] = QStringLiteral("Office op %1").arg(i + 1);
+        c[QStringLiteral("category")] = QStringLiteral("INTERACTION");
+        c[QStringLiteral("severity")] = QStringLiteral("P1");
+        c[QStringLiteral("required")] = false;
+        c[QStringLiteral("source")] = QStringLiteral("AI_PLANNED");
+        c[QStringLiteral("status")] = QStringLiteral("SKIP");
+        c[QStringLiteral("reason_code")] = QStringLiteral("TARGET_NOT_FOUND");
+        c[QStringLiteral("duration_ms")] = 12;
+        legacyCases.append(c);
+    }
+    legacyRoot[QStringLiteral("cases")] = legacyCases;
+    {
+        QFile f(legacyDir + QStringLiteral("/result.json"));
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(QJsonDocument(legacyRoot).toJson(QJsonDocument::Indented));
+    }
+    const QByteArray legacyBeforeBytes = [&]() {
+        QFile f(legacyDir + QStringLiteral("/result.json"));
+        f.open(QIODevice::ReadOnly);
+        return f.readAll();
+    }();
+
+    // 2. Build a Schema 0.3 report fixture with locator/attribution/evidence for U8 detail inspection
+    const QString v03Dir = reportsRoot + QStringLiteral("/run_v03_modern");
+    QDir().mkpath(v03Dir);
+    wv::RunResult modernRes;
+    modernRes.schemaVersion = QStringLiteral("0.3");
+    modernRes.runId = QStringLiteral("run-20261218-modern03");
+    modernRes.appName = QStringLiteral("Microsoft Word 2024");
+    modernRes.entryId = QStringLiteral("winword");
+    modernRes.plan.appProfile = QStringLiteral("PROFILE_OFFICE");
+    modernRes.runStatus = wv::RunStatus::Completed;
+    modernRes.cleanupStatus = wv::CleanupStatus::Ok;
+    wv::CaseResult mc;
+    mc.caseId = QStringLiteral("TC-OFF-001");
+    mc.name = QStringLiteral("输入中文标题并回读");
+    mc.category = wv::CategoryId::Interaction;
+    mc.severity = wv::Severity::P1;
+    mc.source = wv::CaseSource::Fixed;
+    mc.status = wv::CaseStatus::Pass;
+    mc.dispatchStatus = wv::DispatchStatus::Dispatched;
+    mc.verificationStatus = wv::VerificationStatus::Verified;
+    mc.attribution = wv::FailureAttribution::None;
+    mc.locatorUsed = QStringLiteral("keytips_accelerator");
+    mc.locatorConfidence = 0.85;
+    mc.durationMs = 420;
+    mc.assertionsPassed = 2;
+    mc.detail = QStringLiteral("Readback matched Chinese token");
+    mc.evidencePaths = QStringList{QStringLiteral("assets/tc_off_001.png")};
+    modernRes.cases.append(mc);
+    modernRes.summary = wv::ResultAggregator::aggregate(modernRes);
+    {
+        QFile f(v03Dir + QStringLiteral("/result.json"));
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(QJsonDocument(modernRes.toJson()).toJson(QJsonDocument::Indented));
+    }
+
+    wv::I18n::instance().setLanguage(wv::UiLanguage::ZhCN);
+    wv::MainWindow win(profilesDir);
+    win.setReportBaseDirForTesting(reportsRoot);
+
+    // U9: Empty-state placeholder must be non-empty before any report is loaded
+    QVERIFY(!win.reportViewText().trimmed().isEmpty());
+    QVERIFY(!win.caseDetailText().trimmed().isEmpty());
+
+    // U9: Recent Runs combobox must discover both historical directories (+ placeholder header item)
+    QVERIFY2(win.recentRunsCombo()->count() >= 3,
+             qPrintable(QStringLiteral("Expected >=3 items in recentRunsCombo, got %1").arg(win.recentRunsCombo()->count())));
+
+    // U9: Open Legacy 0.2 report -> read-only recalculated under Schema 0.3 as 8/179 (4.5%)
+    QString err;
+    QVERIFY2(win.openReportDirectory(legacyDir, &err), qPrintable(err));
+    QVERIFY(win.runDocument().hasDocument);
+    QVERIFY(win.runDocument().isHistorical);
+    QVERIFY(win.runDocument().outcome.result.isLegacyReport);
+    QCOMPARE(win.caseTreeModel()->totalCaseCount(), 179);
+    const QString legacyBanner = win.summaryBannerText();
+    QVERIFY2(legacyBanner.contains(QStringLiteral("8/179")), qPrintable(legacyBanner));
+    QVERIFY2(legacyBanner.contains(QStringLiteral("4.5%")), qPrintable(legacyBanner));
+    QVERIFY2(legacyBanner.contains(QStringLiteral("历史 0.2 重算")), qPrintable(legacyBanner));
+    QVERIFY2(win.reportViewText().contains(QStringLiteral("8/179")), qPrintable(win.reportViewText().left(600)));
+
+    // Verify legacy file on disk was NOT modified (strict read-only!)
+    {
+        QFile f(legacyDir + QStringLiteral("/result.json"));
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), legacyBeforeBytes);
+    }
+
+    // U8 & U9: Open Schema 0.3 report and select TC-OFF-001 row -> verify detail pane shows locator, confidence, evidence
+    QVERIFY2(win.openReportDirectory(v03Dir, &err), qPrintable(err));
+    QVERIFY(!win.runDocument().outcome.result.isLegacyReport);
+    QVERIFY(win.filterProxy()->rowCount() >= 1);
+    const QModelIndex catIdx = win.filterProxy()->index(0, 0);
+    QVERIFY(win.filterProxy()->rowCount(catIdx) >= 1);
+    const QModelIndex leafIdx = win.filterProxy()->index(0, 0, catIdx);
+    win.caseTreeView()->setCurrentIndex(leafIdx);
+    QApplication::processEvents();
+
+    const QString detailTxt = win.caseDetailText();
+    QVERIFY2(detailTxt.contains(QStringLiteral("TC-OFF-001")), qPrintable(detailTxt));
+    QVERIFY2(detailTxt.contains(QStringLiteral("keytips_accelerator")), qPrintable(detailTxt));
+    QVERIFY2(detailTxt.contains(QStringLiteral("0.85")), qPrintable(detailTxt));
+    QVERIFY2(detailTxt.contains(QStringLiteral("assets/tc_off_001.png")), qPrintable(detailTxt));
 
     qunsetenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG");
 }

@@ -4,6 +4,14 @@
 #include <QFontDatabase>
 #include <QGraphicsDropShadowEffect>
 
+static void ensureWineVerityIconResourcesInitialized() {
+    static bool s_inited = false;
+    if (!s_inited) {
+        Q_INIT_RESOURCE(icons);
+        s_inited = true;
+    }
+}
+
 namespace wv {
 
 AppleTheme &AppleTheme::instance() {
@@ -78,6 +86,7 @@ void AppleTheme::applyCardElevation(QWidget *card, AppleAppearance mode, int blu
 }
 
 QString AppleTheme::buildStyleSheet(AppleAppearance mode) {
+    ensureWineVerityIconResourcesInitialized();
     const bool dark = (mode == AppleAppearance::Dark);
 
     const QString bgCanvas       = dark ? QStringLiteral("#1C1C1E") : QStringLiteral("#F5F5F7");
@@ -108,6 +117,8 @@ QString AppleTheme::buildStyleSheet(AppleAppearance mode) {
     const QString scrollHover    = dark ? QStringLiteral("rgba(255, 255, 255, 0.40)") : QStringLiteral("rgba(0, 0, 0, 0.34)");
     const QString disabledBg     = dark ? QStringLiteral("#333336") : QStringLiteral("#E5E5EA");
     const QString disabledTxt    = dark ? QStringLiteral("#6E6E73") : QStringLiteral("#A1A1A6");
+    const QString chevronUrl     = dark ? QStringLiteral(":/icons/chevron-down-dark.png")
+                                        : QStringLiteral(":/icons/chevron-down-light.png");
 
     return QStringLiteral(R"(
         QMainWindow, QDialog {
@@ -209,20 +220,19 @@ QString AppleTheme::buildStyleSheet(AppleAppearance mode) {
         }
         QLineEdit:focus, QComboBox:focus, QSpinBox:focus {
             background-color: %5;
-            border: 1.5px solid %14;
+            border: 2px solid %14;
         }
         QComboBox::drop-down {
             subcontrol-origin: padding;
             subcontrol-position: top right;
             width: 24px;
             border: none;
+            background: transparent;
         }
         QComboBox::down-arrow {
-            width: 0px;
-            height: 0px;
-            border-left: 4px solid transparent;
-            border-right: 4px solid transparent;
-            border-top: 5px solid %13;
+            image: url(%29);
+            width: 12px;
+            height: 12px;
             margin-right: 6px;
         }
         QComboBox QAbstractItemView {
@@ -242,9 +252,17 @@ QString AppleTheme::buildStyleSheet(AppleAppearance mode) {
             color: %12;
             border: 1px solid %10;
             border-radius: 9px;
-            padding: 6px 14px;
+            padding: 5px 12px;
             font-weight: 500;
             min-height: 20px;
+        }
+        QPushButton::menu-indicator {
+            image: url(%29);
+            subcontrol-origin: padding;
+            subcontrol-position: right center;
+            width: 10px;
+            height: 10px;
+            right: 6px;
         }
         QPushButton:hover {
             background-color: %7;
@@ -326,16 +344,16 @@ QString AppleTheme::buildStyleSheet(AppleAppearance mode) {
             font-weight: 600;
         }
 
-        /* Checkboxes */
+        /* Checkboxes (U4: integer pixel borders + crisp embedded checkmark icon) */
         QCheckBox {
             spacing: 7px;
             color: %12;
         }
         QCheckBox::indicator {
-            width: 17px;
-            height: 17px;
-            border-radius: 5px;
-            border: 1.5px solid %11;
+            width: 16px;
+            height: 16px;
+            border-radius: 4px;
+            border: 1px solid %11;
             background-color: %4;
         }
         QCheckBox::indicator:hover {
@@ -343,8 +361,8 @@ QString AppleTheme::buildStyleSheet(AppleAppearance mode) {
         }
         QCheckBox::indicator:checked {
             background-color: %14;
-            border: 3px solid %3;
-            outline: 1.5px solid %14;
+            border: 1px solid %14;
+            image: url(:/icons/check-white.png);
         }
 
         /* Tree, Tables & Report Views */
@@ -475,7 +493,7 @@ QString AppleTheme::buildStyleSheet(AppleAppearance mode) {
              accent, accentHover, accentPressed, accentSoftBg, accentSoftTxt)
         .arg(danger, dangerHover, summaryBg, summaryBorder, summaryText,
              scrollThumb, scrollHover, disabledBg, disabledTxt)
-        .arg(bgHeaderCell);
+        .arg(bgHeaderCell, chevronUrl);
 }
 
 } // namespace wv

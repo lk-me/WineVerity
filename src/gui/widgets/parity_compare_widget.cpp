@@ -61,6 +61,7 @@ ParityCompareWidget::ParityCompareWidget(QWidget *parent)
     auto *tableLay = new QVBoxLayout(tableCard);
     tableLay->setContentsMargins(10, 10, 10, 10);
     m_table = new QTableWidget(0, 6, tableCard);
+    m_table->setMinimumHeight(150);
     m_table->setAlternatingRowColors(true);
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_table->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -74,12 +75,13 @@ ParityCompareWidget::ParityCompareWidget(QWidget *parent)
     diffLay->setContentsMargins(10, 10, 10, 10);
     m_diffPreview = new QLabel(diffCard);
     m_diffPreview->setAlignment(Qt::AlignCenter);
-    m_diffPreview->setMinimumHeight(180);
+    m_diffPreview->setMinimumHeight(120);
     m_diffPreview->setStyleSheet(QStringLiteral("QLabel { background: #161619; color: #AEAEB2; border-radius: 10px; }"));
     diffLay->addWidget(m_diffPreview);
     splitter->addWidget(diffCard);
-    splitter->setStretchFactor(0, 2);
+    splitter->setStretchFactor(0, 3);
     splitter->setStretchFactor(1, 2);
+    splitter->setChildrenCollapsible(false);
 
     root->addWidget(splitter, 1);
 

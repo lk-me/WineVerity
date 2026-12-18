@@ -15,7 +15,7 @@ namespace wv {
 
 HudCanvasWidget::HudCanvasWidget(QWidget *parent)
     : QWidget(parent) {
-    setMinimumSize(420, 280);
+    setMinimumSize(360, 170);
     setAttribute(Qt::WA_OpaquePaintEvent, true);
 }
 
@@ -114,13 +114,15 @@ HudPreviewWidget::HudPreviewWidget(QWidget *parent)
     m_logTitle->setObjectName(QStringLiteral("AppleSectionTitle"));
     m_logView = new QPlainTextEdit(logCard);
     m_logView->setReadOnly(true);
+    m_logView->setMinimumHeight(130);
     m_logView->setFont(AppleTheme::preferredMonoFont(10));
     m_logView->setMaximumBlockCount(1000);
     logLayout->addWidget(m_logTitle);
     logLayout->addWidget(m_logView);
     splitter->addWidget(logCard);
     splitter->setStretchFactor(0, 3);
-    splitter->setStretchFactor(1, 1);
+    splitter->setStretchFactor(1, 2);
+    splitter->setChildrenCollapsible(false);
 
     root->addWidget(splitter, 1);
 

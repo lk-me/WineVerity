@@ -2,6 +2,7 @@
 
 #include "engine/test_runner.h"
 #include "models/case_tree_model.h"
+#include "models/run_document.h"
 #include "theme/apple_theme.h"
 #include "widgets/ai_case_studio_widget.h"
 #include "widgets/apple_widgets.h"
@@ -44,6 +45,14 @@ public:
     void setSelectedIntensity(Intensity intensity);
     void setAiModeEnabled(bool enabled);
     void applyRunOutcome(const RunOutcome &outcome);
+    bool openReportDirectory(const QString &reportDir, QString *errorOut = nullptr);
+    void refreshRecentRunsList();
+    const RunDocument &runDocument() const { return m_runDoc; }
+    bool isConfigExpanded() const { return m_cfgFullCard && !m_cfgFullCard->isHidden(); }
+    void setConfigExpanded(bool expanded);
+    QString caseDetailText() const { return m_caseDetailView ? m_caseDetailView->toPlainText() : QString(); }
+    QComboBox *recentRunsCombo() const { return m_comboRecentRuns; }
+    QWidget *workspaceStack() const { return m_stack; }
     void setDisplayFactoryForTesting(TestRunner::DisplayFactory factory);
     void setAiTransportFactoryForTesting(RunOptions::AiTransportFactory factory);
     void setControlProbeFactoryForTesting(RunOptions::ControlProbeFactory factory);
@@ -103,6 +112,9 @@ private slots:
     void onExportHtmlClicked();
     void onExportPdfClicked();
     void onConvertMarkdownToPdfClicked();
+    void onOpenReportDirClicked();
+    void onRecentRunSelected(int index);
+    void onTreeSelectionChanged();
     void onShowHostEnvClicked();
     void onConfigureAiClicked();
     void onLanguageComboChanged(int index);
@@ -131,11 +143,16 @@ private:
     void launchRunWithOptions(RunOptions opts);
     void syncRegressionSpecContext();
     void rebuildPlanPreview();
+    void renderActiveRunDocument();
+    void updateCompactConfigSummary();
+    void updateCaseDetailPane(const QString &caseId);
+    void updateEmptyPlaceholders();
     void updateSummaryBanner();
     void updateStartButtonState();
     void updateAiConfigButtonSummary();
     void setRunningState(bool running);
     void setAnalyzingState(bool analyzing);
+    void restoreOrFitInitialWindowGeometry();
 
     QString m_profilesDir;
     QString m_analyzedInputPath;
@@ -145,9 +162,14 @@ private:
     TestPlan m_previewPlan;
     bool m_planValid = false;
     QString m_planErrorHint;
+    RunDocument m_runDoc;
     RunOutcome m_lastOutcome;
     QString m_lastStatusMessage;
     bool m_hasOutcome = false;
+    bool m_cfgUserOverride = false;
+    int m_readyTimeoutOverrideMs = 0;    // F10 GUI override (0 = profile default)
+    int m_stableWindowOverrideMs = -1;   // F3 GUI override (-1 = profile default)
+    bool m_useInstalledAppRoot = false;  // F9 GUI toggle (--use-installed-opt)
     bool m_running = false;
     bool m_analyzing = false;
     bool m_closing = false;
@@ -176,6 +198,8 @@ private:
     QPushButton *m_btnThemeToggle = nullptr;
     QLabel *m_lblLanguage = nullptr;
     QComboBox *m_comboLang = nullptr;
+    QPushButton *m_btnOpenReport = nullptr;
+    QComboBox *m_comboRecentRuns = nullptr;
     QPushButton *m_btnHostEnv = nullptr;
 
     // macOS vibrancy sidebar navigation
@@ -183,7 +207,15 @@ private:
     QList<AppleNavButton *> m_navButtons;
     QLabel *m_lblSidebarStatus = nullptr;
 
-    // Task setup panel
+    // Collapsible Task setup panel (U2: expanded on Cases page, collapsed to compact bar on other pages / running)
+    AppleCard *m_cfgFullCard = nullptr;
+    AppleCard *m_cfgCompactBar = nullptr;
+    QLabel *m_lblCompactSummary = nullptr;
+    QPushButton *m_btnToggleCfg = nullptr;
+    QPushButton *m_btnCollapseCfg = nullptr;
+    QPushButton *m_btnCompactStart = nullptr;
+    QPushButton *m_btnCompactCancel = nullptr;
+
     QLabel *m_lblInput = nullptr;
     QLineEdit *m_editInput = nullptr;
     QPushButton *m_btnBrowse = nullptr;
@@ -207,12 +239,7 @@ private:
     QPushButton *m_btnStart = nullptr;
     QPushButton *m_btnCancel = nullptr;
     QPushButton *m_btnOpenAiStudio = nullptr;
-    QPushButton *m_btnExportMd = nullptr;
-    QMenu *m_exportMenu = nullptr;
-    QAction *m_actExportMd = nullptr;
-    QAction *m_actExportHtml = nullptr;
-    QAction *m_actExportPdf = nullptr;
-    QAction *m_actConvertMdToPdf = nullptr;
+    QPushButton *m_btnViewReport = nullptr;
     QLabel *m_lblConstraintHint = nullptr;
 
     // Live non-blocking progress strip (shared by async static analysis & test execution)
@@ -237,6 +264,8 @@ private:
     CaseTreeModel *m_treeModel = nullptr;
     CaseFilterProxyModel *m_filterProxy = nullptr;
     QTreeView *m_treeView = nullptr;
+    QLabel *m_lblCaseDetailTitle = nullptr;
+    QPlainTextEdit *m_caseDetailView = nullptr;
     HudPreviewWidget *m_hudWidget = nullptr;
     QStackedWidget *m_reportStack = nullptr;
     QTextBrowser *m_reportHtmlView = nullptr;

@@ -136,6 +136,9 @@ void AiCaseStudioWidget::setupUi() {
     rightLay->setContentsMargins(10, 10, 10, 10);
     m_moduleSummary = new QPlainTextEdit(rightCard);
     m_moduleSummary->setReadOnly(true);
+    m_moduleSummary->setPlaceholderText(
+        trBi("点击“第一步：AI 获取文档并生成全量用例”后，此处展示软件识别结果、按模块用例分布与来源拆分统计。",
+             "Click 'Step 1: AI Fetch Doc & Author Cases' to view app recognition, module breakdown, and case-origin stats here."));
     rightLay->addWidget(m_moduleSummary);
 
     split->addWidget(leftCard);

@@ -16,6 +16,7 @@
 #include <QJsonDocument>
 #include <QMessageBox>
 #include <QScrollArea>
+#include <QSplitter>
 #include <QStandardPaths>
 #include <QVBoxLayout>
 
@@ -25,17 +26,30 @@ RegressionSpecWidget::RegressionSpecWidget(QWidget *parent)
     : QWidget(parent) {
     auto *outer = new QVBoxLayout(this);
     outer->setContentsMargins(2, 2, 2, 2);
-    outer->setSpacing(12);
+    outer->setSpacing(8);
 
     const QString defaultRepo = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
         + QStringLiteral("/WineVerity/regression_repo");
 
+    // U2: Put top 3 control cards in a scrollable top pane of a vertical QSplitter so
+    // the structured output area always gets generous vertical height on 1280x800 / 1366x768!
+    auto *mainSplitter = new QSplitter(Qt::Vertical, this);
+    mainSplitter->setChildrenCollapsible(false);
+
+    auto *topScroll = new QScrollArea(mainSplitter);
+    topScroll->setWidgetResizable(true);
+    topScroll->setFrameShape(QFrame::NoFrame);
+    auto *topContainer = new QWidget(topScroll);
+    auto *topCardsLay = new QVBoxLayout(topContainer);
+    topCardsLay->setContentsMargins(0, 0, 4, 0);
+    topCardsLay->setSpacing(10);
+
     // 1. Product Requirements Spec Card
-    auto *specCard = new AppleCard(this);
+    auto *specCard = new AppleCard(topContainer);
     auto *specGrid = new QGridLayout(specCard);
-    specGrid->setContentsMargins(16, 14, 16, 14);
-    specGrid->setHorizontalSpacing(10);
-    specGrid->setVerticalSpacing(8);
+    specGrid->setContentsMargins(14, 10, 14, 10);
+    specGrid->setHorizontalSpacing(8);
+    specGrid->setVerticalSpacing(6);
 
     m_lblSpecTitle = new QLabel(specCard);
     m_lblSpecTitle->setObjectName(QStringLiteral("AppleSectionTitle"));
@@ -53,14 +67,14 @@ RegressionSpecWidget::RegressionSpecWidget(QWidget *parent)
     specGrid->addWidget(m_btnExtractDoc, 1, 3);
     specGrid->addWidget(m_btnCheckSpec, 1, 4);
     specGrid->setColumnStretch(1, 1);
-    outer->addWidget(specCard);
+    topCardsLay->addWidget(specCard);
 
     // 2. Regression Pack & Offline Fixed Stress Replay Card
-    auto *regCard = new AppleCard(this);
+    auto *regCard = new AppleCard(topContainer);
     auto *regGrid = new QGridLayout(regCard);
-    regGrid->setContentsMargins(16, 14, 16, 14);
-    regGrid->setHorizontalSpacing(10);
-    regGrid->setVerticalSpacing(8);
+    regGrid->setContentsMargins(14, 10, 14, 10);
+    regGrid->setHorizontalSpacing(8);
+    regGrid->setVerticalSpacing(6);
 
     m_lblRegTitle = new QLabel(regCard);
     m_lblRegTitle->setObjectName(QStringLiteral("AppleSectionTitle"));
@@ -89,14 +103,14 @@ RegressionSpecWidget::RegressionSpecWidget(QWidget *parent)
     regGrid->addWidget(m_btnBrowseRecipe, 2, 3);
     regGrid->addWidget(m_btnReplayStress, 2, 4);
     regGrid->setColumnStretch(1, 1);
-    outer->addWidget(regCard);
+    topCardsLay->addWidget(regCard);
 
     // 3. Wine API Trace & Change-Driven Fast Regression Selector Card
-    auto *wineCard = new AppleCard(this);
+    auto *wineCard = new AppleCard(topContainer);
     auto *wineGrid = new QGridLayout(wineCard);
-    wineGrid->setContentsMargins(16, 14, 16, 14);
-    wineGrid->setHorizontalSpacing(10);
-    wineGrid->setVerticalSpacing(8);
+    wineGrid->setContentsMargins(14, 10, 14, 10);
+    wineGrid->setHorizontalSpacing(8);
+    wineGrid->setVerticalSpacing(6);
 
     m_lblWineTitle = new QLabel(wineCard);
     m_lblWineTitle->setObjectName(QStringLiteral("AppleSectionTitle"));
@@ -117,21 +131,28 @@ RegressionSpecWidget::RegressionSpecWidget(QWidget *parent)
     wineGrid->addWidget(m_btnSelectReg, 2, 3);
     wineGrid->setColumnStretch(1, 1);
     wineGrid->setColumnStretch(3, 1);
-    outer->addWidget(wineCard);
+    topCardsLay->addWidget(wineCard);
+    topScroll->setWidget(topContainer);
+    topScroll->setMinimumHeight(180);
+    mainSplitter->addWidget(topScroll);
 
     // 4. Structured Result Output Card
-    auto *outCard = new AppleCard(this);
+    auto *outCard = new AppleCard(mainSplitter);
     auto *outLayout = new QVBoxLayout(outCard);
-    outLayout->setContentsMargins(16, 12, 16, 14);
+    outLayout->setContentsMargins(14, 10, 14, 12);
     outLayout->setSpacing(6);
     m_lblOutputTitle = new QLabel(outCard);
     m_lblOutputTitle->setObjectName(QStringLiteral("AppleSectionTitle"));
     m_outputView = new QPlainTextEdit(outCard);
     m_outputView->setReadOnly(true);
+    m_outputView->setMinimumHeight(150);
     m_outputView->setFont(AppleTheme::preferredMonoFont(10));
     outLayout->addWidget(m_lblOutputTitle);
     outLayout->addWidget(m_outputView, 1);
-    outer->addWidget(outCard, 1);
+    mainSplitter->addWidget(outCard);
+    mainSplitter->setStretchFactor(0, 3);
+    mainSplitter->setStretchFactor(1, 2);
+    outer->addWidget(mainSplitter, 1);
 
     connect(m_editReqPath, &QLineEdit::textChanged, this, &RegressionSpecWidget::requirementsPathChanged);
     connect(m_btnBrowseReq, &QPushButton::clicked, this, &RegressionSpecWidget::onBrowseReq);

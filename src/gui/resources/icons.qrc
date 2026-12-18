@@ -1,0 +1,10 @@
+<RCC>
+    <qresource prefix="/icons">
+        <file>chevron-down-light.svg</file>
+        <file>chevron-down-dark.svg</file>
+        <file>check-white.svg</file>
+        <file>chevron-down-light.png</file>
+        <file>chevron-down-dark.png</file>
+        <file>check-white.png</file>
+    </qresource>
+</RCC>

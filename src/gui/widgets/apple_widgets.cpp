@@ -48,7 +48,7 @@ void AppleCard::paintEvent(QPaintEvent *event) {
 
 AppleGlassHeader::AppleGlassHeader(QWidget *parent)
     : QWidget(parent) {
-    setFixedHeight(64);
+    setFixedHeight(54);
     m_pulseTimer.setInterval(60);
     connect(&m_pulseTimer, &QTimer::timeout, this, [this]() {
         m_pulsePhase += 0.22;
@@ -75,7 +75,7 @@ void AppleGlassHeader::paintEvent(QPaintEvent *) {
     p.setRenderHint(QPainter::Antialiasing, true);
     const bool dark = AppleTheme::instance().isDark();
 
-    // Translucent frosted macOS toolbar surface gradient
+    // Translucent frosted toolbar surface gradient (U7: no fake macOS traffic-light circles)
     QLinearGradient bg(0, 0, 0, height());
     if (dark) {
         bg.setColorAt(0.0, QColor(46, 46, 50, 248));
@@ -86,42 +86,20 @@ void AppleGlassHeader::paintEvent(QPaintEvent *) {
     }
     p.fillRect(rect(), bg);
 
-    // Subtle top specular highlight & bottom macOS hairline divider
+    // Subtle top specular highlight & bottom hairline divider
     p.setPen(dark ? QColor(255, 255, 255, 22) : QColor(255, 255, 255, 230));
     p.drawLine(0, 0, width(), 0);
     p.setPen(dark ? QColor(61, 61, 65) : QColor(218, 218, 224));
     p.drawLine(0, height() - 1, width(), height() - 1);
 
-    // Authentic macOS traffic-light live indicator pills on far-left
-    const qreal cy = height() * 0.5;
-    const qreal r = 5.5;
-    const QColor dots[3] = {
-        QColor(255, 95, 87),   // Coral Red
-        QColor(254, 188, 46),  // Amber Yellow
-        QColor(40, 200, 64),   // Apple Green
-    };
-    const QColor rims[3] = {
-        QColor(224, 68, 62),
-        QColor(222, 159, 34),
-        QColor(26, 170, 46),
-    };
-    for (int i = 0; i < 3; ++i) {
-        const QPointF center(22.0 + i * 20.0, cy);
-        if (i == 2 && m_running) {
-            const qreal glow = 0.5 + 0.5 * std::sin(m_pulsePhase);
-            QRadialGradient rg(center, r * (1.8 + 0.7 * glow));
-            rg.setColorAt(0.0, QColor(40, 200, 64, static_cast<int>(130 * glow)));
-            rg.setColorAt(1.0, QColor(40, 200, 64, 0));
-            p.setPen(Qt::NoPen);
-            p.setBrush(rg);
-            p.drawEllipse(center, r * 2.4, r * 2.4);
-        }
-        QRadialGradient dg(center - QPointF(1.5, 1.8), r * 1.4);
-        dg.setColorAt(0.0, dots[i].lighter(120));
-        dg.setColorAt(1.0, dots[i]);
-        p.setBrush(dg);
-        p.setPen(QPen(rims[i], 0.8));
-        p.drawEllipse(center, r, r);
+    // Subtle animated activity accent hairline at bottom while running
+    if (m_running) {
+        const qreal glow = 0.5 + 0.5 * std::sin(m_pulsePhase);
+        QColor accent = dark ? QColor(10, 132, 255, static_cast<int>(130 + 110 * glow))
+                             : QColor(0, 122, 255, static_cast<int>(120 + 115 * glow));
+        p.setPen(Qt::NoPen);
+        p.setBrush(accent);
+        p.drawRect(QRectF(0.0, height() - 2.5, width(), 2.5));
     }
 }
 
