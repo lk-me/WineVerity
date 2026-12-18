@@ -164,10 +164,12 @@ bool resolveCliAiConfig(const CliAiOverrides &ov, wv::AiConfig *out, QString *er
             if (errOut) *errOut = loadErr;
             return false;
         }
-    } else if (ov.providerId.isEmpty() && !ov.hasEndpoint && !qEnvironmentVariableIsSet("WINEVERITY_IGNORE_SAVED_AI_CONFIG")) {
+    } else if (!ov.hasEndpoint && !qEnvironmentVariableIsSet("WINEVERITY_IGNORE_SAVED_AI_CONFIG")) {
         wv::AiConfig saved;
         if (wv::AiConfig::loadFromFile(wv::AiConfig::defaultConfigPath(), &saved)) {
-            cfg = saved;
+            if (ov.providerId.isEmpty() || saved.providerId.compare(ov.providerId, Qt::CaseInsensitive) == 0) {
+                cfg = saved;
+            }
         }
     }
 
