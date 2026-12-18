@@ -285,18 +285,25 @@ bool IDisplayDriver::sendText(const QString &text,
             if (setClipboardText(text)) {
                 const QString verifyClip = getClipboardText();
                 if (verifyClip == text) {
-                    QThread::msleep(40);
+                    QThread::msleep(60);
                     const KeyComboResult paste = sendKeyCombo({QStringLiteral("Ctrl"), QStringLiteral("V")},
                                                               targetWindowId, cancelFlag);
                     if (paste.ok) {
-                        QThread::msleep(100);
-                        restoreClipboard();
+                        // Heavy Wine/OLE apps (e.g. Excel 2024) read UTF8_STRING asynchronously after Ctrl+V;
+                        // wait 500 ms before touching the clipboard, and avoid killing xclip with an empty
+                        // overwrite when the prior clipboard was empty.
+                        QThread::msleep(500);
+                        if (!savedClipboard.isEmpty()) {
+                            restoreClipboard();
+                        }
                         m_lastTextInputMode = QStringLiteral("xclip_paste_verified");
                         return true;
                     }
                 }
             }
-            restoreClipboard();
+            if (!savedClipboard.isEmpty()) {
+                restoreClipboard();
+            }
         }
 
         // Fallback when xclip/clipboard is unavailable: batched XTest Unicode keysym mapping

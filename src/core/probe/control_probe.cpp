@@ -653,27 +653,22 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
         : QPoint(0, 0);
     int namedInteractiveCount = 0;
     int ribbonInteractiveCount = 0;
-    bool hasExpandableControl = false;
     for (const auto &w : snap.windows) {
         for (const auto &c : w.controls) {
             if (!c.isSafeInteractive() || c.name.trimmed().isEmpty()) continue;
             if (c.role == QLatin1String("control")) continue; // Generic HWND container (e.g. "Ribbon", "状态栏")
             ++namedInteractiveCount;
-            if (c.expandable
-                || c.role == QLatin1String("tab_item")
-                || c.role == QLatin1String("menu")
-                || c.role == QLatin1String("dropdown_button")
-                || c.role == QLatin1String("split_button")) {
-                hasExpandableControl = true;
-            }
             if ((c.rect.top() - winOrigin.y()) <= 220) {
                 ++ribbonInteractiveCount;
             }
         }
     }
-    const bool needsOcrAugment = (namedInteractiveCount < 16 || ribbonInteractiveCount < 6 || !hasExpandableControl);
+    // Only augment with offline OCR when Win32/MSAA failed or yielded ZERO named interactive controls
+    // or ZERO top-bar controls (e.g. owner-drawn Office NetUIHWND Ribbon, WPS Qt, Electron).
+    // Never skip Win32 probing on genuine Win32 utility windows that already expose native controls!
+    const bool needsOcrAugment = (!snap.valid || namedInteractiveCount == 0 || ribbonInteractiveCount == 0);
     if (!skipWin32Helper && session.mainWindow.windowId != 0) {
-        if (ribbonInteractiveCount < 4 || !hasExpandableControl) {
+        if (!snap.valid || namedInteractiveCount == 0) {
             ++m_lowYieldWin32Count;
             if (m_lowYieldWin32Count >= 2) {
                 m_ocrFastPathWindowId = session.mainWindow.windowId;

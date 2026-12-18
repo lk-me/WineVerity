@@ -1,6 +1,7 @@
 #include "arch/arch_probe.h"
 
 #include <QCryptographicHash>
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
@@ -279,8 +280,19 @@ EffectiveWineInfo ArchProbe::resolveEffectiveWine(const CandidateEntry &entry,
             || exeBase == QLatin1String("wineserver")) {
             QString logicalWine = exeLink;
             if (exeBase == QLatin1String("wineserver") || exeBase.endsWith(QLatin1String("-preloader"))) {
-                const QString siblingWine = QFileInfo(exeLink).absolutePath() + QStringLiteral("/wine");
-                if (QFileInfo(siblingWine).isExecutable()) logicalWine = siblingWine;
+                const QString exeDir = QFileInfo(exeLink).absolutePath();
+                const QStringList relCandidates = {
+                    QDir::cleanPath(exeDir + QStringLiteral("/wine")),
+                    QDir::cleanPath(exeDir + QStringLiteral("/../../../bin/wine")),
+                    QDir::cleanPath(exeDir + QStringLiteral("/../../bin/wine")),
+                    QDir::cleanPath(exeDir + QStringLiteral("/../bin/wine")),
+                };
+                for (const QString &cand : relCandidates) {
+                    if (!mapToHostExec(cand).isEmpty()) {
+                        logicalWine = cand;
+                        break;
+                    }
+                }
             }
             if (tryCandidate(logicalWine, QStringLiteral("proc_exe"))) {
                 return out;

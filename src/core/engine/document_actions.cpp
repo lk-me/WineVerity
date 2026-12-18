@@ -261,12 +261,38 @@ QSet<quint64> snapshotWindowIds(IDisplayDriver *display) {
     return ids;
 }
 
+bool isMicrosoftOfficeTarget(const RunSession &session, const QString &winTitle) {
+    const QString combined = (session.selectedEntry.targetExeRel + QLatin1Char(' ')
+                              + session.selectedEntry.entryId + QLatin1Char(' ')
+                              + winTitle).toLower();
+    return combined.contains(QLatin1String("excel"))
+        || combined.contains(QLatin1String("winword"))
+        || combined.contains(QLatin1String("powerpnt"))
+        || combined.contains(QLatin1String("powerpoint"))
+        || combined.contains(QLatin1String("microsoft word"));
+}
+
+QString resolveOfficeFilenameForEntry(const QString &filename, const RunSession &session) {
+    if (!filename.endsWith(QLatin1String(".docx"), Qt::CaseInsensitive)) {
+        return filename;
+    }
+    const QString exe = (session.selectedEntry.targetExeRel + QLatin1Char(' ') + session.selectedEntry.entryId).toLower();
+    if (exe.contains(QLatin1String("excel"))) {
+        return filename.left(filename.size() - 5) + QStringLiteral(".xlsx");
+    }
+    if (exe.contains(QLatin1String("powerpnt")) || exe.contains(QLatin1String("powerpoint"))) {
+        return filename.left(filename.size() - 5) + QStringLiteral(".pptx");
+    }
+    return filename;
+}
+
 StepResult executeSaveDocument(const StepSpec &step,
                                StepExecutionContext &ctx,
                                RunSession &session,
                                RunRecorder &recorder) {
     StepResult sr;
-    const QString filename = step.params.value(QLatin1String("filename")).toString().trimmed();
+    const QString rawFilename = step.params.value(QLatin1String("filename")).toString().trimmed();
+    const QString filename = resolveOfficeFilenameForEntry(rawFilename, session);
     const int timeoutMs = step.params.value(QLatin1String("timeout_ms")).toInt(15000);
     const bool forceDialog = step.params.value(QLatin1String("use_save_dialog")).toBool(false);
     const QStringList saveHotkey = parseHotkeyParam(
@@ -328,9 +354,12 @@ StepResult executeSaveDocument(const StepSpec &step,
 
     // Give direct-save apps a brief window to write directly to WV_TASK_DOCS_DIR/<filename>;
     // if a Save-As dialog opens (or use_save_dialog=true), type the full Windows path and press Return.
+    // For Microsoft Office (where Ctrl+S opens Backstage instead of a Win32 Save As dialog),
+    // fall back to Escape + F12 after 2500 ms to summon the classic Win32 Save As dialog.
     QElapsedTimer waitTimer;
     waitTimer.start();
     bool dialogSubmitted = false;
+    bool f12Tried = false;
     qint64 finalSize = 0;
 
     while (waitTimer.elapsed() < timeoutMs) {
@@ -344,13 +373,32 @@ StepResult executeSaveDocument(const StepSpec &step,
         if (waitForStableFile(targetPath, 250, session, &finalSize)) {
             break;
         }
+        if (!dialogSubmitted && !f12Tried && waitTimer.elapsed() >= 2500
+            && isMicrosoftOfficeTarget(session, preCloseTitle)) {
+            if (findNewDialogWindow(display, beforeWins, session.mainWindow.windowId) == 0) {
+                f12Tried = true;
+                (void)display->sendKeyCombo({QStringLiteral("Escape")}, session.mainWindow.windowId, session.options().cancelFlag);
+                QThread::msleep(300);
+                // Commit any active cell edit in Excel before summoning Save As
+                if (preCloseTitle.contains(QLatin1String("Excel"), Qt::CaseInsensitive)
+                    || session.selectedEntry.targetExeRel.contains(QLatin1String("excel"), Qt::CaseInsensitive)) {
+                    (void)display->sendKeyCombo({QStringLiteral("Return")}, session.mainWindow.windowId, session.options().cancelFlag);
+                    QThread::msleep(200);
+                }
+                (void)display->sendKeyCombo({QStringLiteral("F12")}, session.mainWindow.windowId, session.options().cancelFlag);
+                QThread::msleep(700);
+            }
+        }
         if (!dialogSubmitted && (forceDialog || waitTimer.elapsed() >= 600)) {
             const quint64 dlgId = findNewDialogWindow(display, beforeWins, session.mainWindow.windowId);
             if (dlgId != 0 || forceDialog) {
                 const QString winPath = DocumentActions::toWineWindowsPath(targetPath);
                 const quint64 targetId = (dlgId != 0) ? dlgId : display->activeWindow();
-                (void)display->sendText(winPath, targetId, session.options().cancelFlag);
+                QThread::msleep(250);
+                (void)display->sendKeyCombo({QStringLiteral("Ctrl"), QStringLiteral("A")}, targetId, session.options().cancelFlag);
                 QThread::msleep(80);
+                (void)display->sendText(winPath, targetId, session.options().cancelFlag);
+                QThread::msleep(120);
                 (void)display->sendKeyCombo({QStringLiteral("Return")}, targetId, session.options().cancelFlag);
                 dialogSubmitted = true;
             }
@@ -360,7 +408,7 @@ StepResult executeSaveDocument(const StepSpec &step,
     if (finalSize <= 0) {
         const QImage failImg = display->captureWindow(session.mainWindow.windowId);
         const QString ev = recorder.saveScreenshot(
-            QStringLiteral("%1_%2_save_failed.png").arg(ctx.caseId, step.id), failImg);
+            QStringLiteral("%1_%2_save_failed").arg(ctx.caseId, step.id), failImg);
         if (!ev.isEmpty()) {
             sr.evidencePaths.append(ev);
             ctx.caseEvidence.append(ev);
@@ -393,7 +441,8 @@ StepResult executeCloseAndReopen(const StepSpec &step,
                                  RunSession &session,
                                  RunRecorder &recorder) {
     StepResult sr;
-    const QString filename = step.params.value(QLatin1String("filename")).toString().trimmed();
+    const QString rawFilename = step.params.value(QLatin1String("filename")).toString().trimmed();
+    const QString filename = resolveOfficeFilenameForEntry(rawFilename, session);
     const int timeoutMs = step.params.value(QLatin1String("timeout_ms")).toInt(15000);
     const QString reopenMode = step.params.value(QLatin1String("reopen_mode")).toString(QStringLiteral("hotkey"));
     const QStringList closeHotkey = parseHotkeyParam(
@@ -692,14 +741,29 @@ StepResult executeCloseAndReopen(const StepSpec &step,
         }
         QThread::msleep(350);
 
-        // If an Open dialog appeared, feed the saved Windows path and confirm Return
-        const quint64 dlgId = findNewDialogWindow(display, beforeWins, session.mainWindow.windowId);
+        // If an Open dialog appeared, feed the saved Windows path and confirm Return.
+        // For Microsoft Office (where Ctrl+O opens Backstage), fall back to Escape + Ctrl+F12 (classic Open dialog).
+        quint64 dlgId = findNewDialogWindow(display, beforeWins, session.mainWindow.windowId);
+        if (dlgId == 0 && isMicrosoftOfficeTarget(session, preCloseTitle)) {
+            QThread::msleep(600);
+            dlgId = findNewDialogWindow(display, beforeWins, session.mainWindow.windowId);
+            if (dlgId == 0) {
+                (void)display->sendKeyCombo({QStringLiteral("Escape")}, session.mainWindow.windowId, session.options().cancelFlag);
+                QThread::msleep(250);
+                (void)display->sendKeyCombo({QStringLiteral("Ctrl"), QStringLiteral("F12")}, session.mainWindow.windowId, session.options().cancelFlag);
+                QThread::msleep(900);
+                dlgId = findNewDialogWindow(display, beforeWins, session.mainWindow.windowId);
+            }
+        }
         if (dlgId != 0) {
             const QString winPath = DocumentActions::toWineWindowsPath(targetPath);
-            (void)display->sendText(winPath, dlgId, session.options().cancelFlag);
+            QThread::msleep(250);
+            (void)display->sendKeyCombo({QStringLiteral("Ctrl"), QStringLiteral("A")}, dlgId, session.options().cancelFlag);
             QThread::msleep(80);
+            (void)display->sendText(winPath, dlgId, session.options().cancelFlag);
+            QThread::msleep(120);
             (void)display->sendKeyCombo({QStringLiteral("Return")}, dlgId, session.options().cancelFlag);
-            QThread::msleep(300);
+            QThread::msleep(1200);
         }
     }
 
@@ -737,7 +801,7 @@ StepResult executeCloseAndReopen(const StepSpec &step,
 
         // R4: Detect reopening a wrong document filename if window title explicitly displays another document name
         static const QRegularExpression kDocTitleRe(
-            QStringLiteral("([A-Za-z0-9_\\-\\x{4e00}-\\x{9fff}]+\\.(?:docx|doc|wps|rtf|txt|odt|pdf))"),
+            QStringLiteral("([A-Za-z0-9_\\-\\x{4e00}-\\x{9fff}]+\\.(?:docx|doc|xlsx|xls|pptx|ppt|wps|rtf|txt|odt|pdf))"),
             QRegularExpression::CaseInsensitiveOption);
         const QRegularExpressionMatch tm = kDocTitleRe.match(afterReopenTitle);
         if (tm.hasMatch()) {
@@ -814,7 +878,8 @@ StepResult executeAssertDocumentContainsToken(const StepSpec &step,
     QString targetPath = ctx.activeDocumentPath;
     if (!explicitFilename.isEmpty()) {
         QString err;
-        if (!DocumentActions::resolveSafeTaskFile(session.taskDocsDir(), explicitFilename, &targetPath, &err)) {
+        const QString resolvedFn = resolveOfficeFilenameForEntry(explicitFilename, session);
+        if (!DocumentActions::resolveSafeTaskFile(session.taskDocsDir(), resolvedFn, &targetPath, &err)) {
             sr.outcome = StepOutcome::Fail;
             sr.reasonCode = QStringLiteral("INVALID_TASK_PATH");
             sr.observed = err;
