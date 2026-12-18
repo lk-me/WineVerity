@@ -31,6 +31,8 @@
 7. [结果判定、报告模板与环境清理](#report-contract)
 8. [Qt5 + C++17 技术栈与支持矩阵](#support-matrix)
 9. [分阶段开发路线图与验收用例](#milestones)
+10. [按应用回归库、产品规格与 Wine 模块联动架构（v0.2 第四轮扩展）](#10-按应用回归库产品规格与-wine-模块联动架构v02-第四轮扩展)
+11. [第七轮架构升级：A1–A5 执行可信化体系与 Schema 0.3](#review7-architecture)
 
 ---
 
@@ -846,3 +848,431 @@ wineverity/
 - **触发 API 精准归属与时钟失配保候选（R7）**：`parseWineRelayLog()` 在时钟未对齐或非业务进程角色时一律保留 `candidate`；`buildWineTestsDocument()` 按 `triggerApiPrefixes` 逐条记录筛选后才生成 `linked_case_ids`/`linked_requirement_ids` 与 `matched_call_links`，杜绝同模块无关 API 串用例。
 - **全字段增量同步与显式规格身份核验（R8）**：`spec-sync` 比较前置条件、适用版本、优先级、操作、断言和禁止动作并自动追加新增需求为 `pending_review`；`evaluatePlanCoverage()` 对显式 `--requirements` 同样执行产品与入口身份核验。
 - **业务效果断言与跳过探测显式未知（R9）**：`click` 支持 `expect_title_change`/`expected_title_regex`/`require_observable_effect` 并标注 `effect_verification_scope`；跳过 `window_ping` 时记录 `post_click_ping_status="unknown_skipped"` 与 `post_click_responsive=null`；HIGH 探索观察到点击标题/画面变化时自动向导出的 LOW 用例附带业务断言，缺少业务变化者单列 `dispatch_only_unverified_cases`。
+
+---
+
+<a id="review7-architecture"></a>
+
+## 11. 第七轮架构升级：A1–A5 执行可信化体系与 Schema 0.3
+
+> **设计背景（2026-12-18 第七轮复核）**  
+> 前六轮（M1c + 第四/五/六轮 R1–R9）解决了“已有测试链路判错”的问题，但在 Debian 11 真实 Office 2024 运行中暴露出更根本的信任缺口：**“绝大部分用例实际上没有测到，但报告表面看起来通过率 100%”**（典型如 179 条计划用例仅 14 条走到有效断言、165 条在 8–12 ms 内记为 `SKIP`，头部却展示 `8/8 100%`）。  
+> 为避免继续靠分散特判打补丁，本章定义 **A1–A5 五项结构性重构**、**结果 Schema 0.3 与旧版 0.2 兼容契约**、**GUI `RunDocument` 抽象**以及**真实应用验收门禁**。**在 A1–A5 完成并通过真实应用门禁之前，暂停新增功能模块，聚焦核心“执行 + 验证”链路可信化。**
+
+### 11.0 总体架构演进与缺口映射
+
+```mermaid
+flowchart TD
+    IN["输入 .deb / .desktop / .exe"] --> S1["阶段 1：静态计划 (FIXED 模板冻结)"]
+    S1 --> ENV["L1 准备（含 xattr 恢复与实际 Wine 解析 · F9/F11）"]
+    ENV --> SK["A1 StateKeeper + AppSessionGuard\n（稳定主窗就绪 / 状态识别与恢复 / 受控重启）"]
+    SK --> DISC["阶段 2：运行时发现 → CapabilityReport (A3)"]
+    DISC --> DYN["阶段 3：动态编排 & 能力过滤/改写\n（不可支持项直接 NOT_SUPPORTED · F7）"]
+    DYN --> EXEC["CaseExecutor + StepExecutor"]
+    EXEC <--> LOC["A4 LocatorChain\n（Win32树 → KeyTips → 离线OCR → 视觉SoM）"]
+    EXEC <--> SK
+    EXEC --> HM["A5 RunHealthMonitor（熔断）+ FailureAttributor（四类归因）"]
+    EXEC --> RES["A2 Schema 0.3 结果模型\n（Dispatch × Verification 分离 + 7 态 + 实际执行/有效验证率）"]
+    RES --> FINAL["RunFinalizer / ResultAggregator / ReportWriter / R1-R9 门禁"]
+    FINAL --> DOC["GUI RunDocument（实时运行与历史报告共用 · U9）"]
+```
+
+| 架构项 | 核心职责 | 新增/重构核心模块 | 根治的 F/U 项 |
+| --- | --- | --- | --- |
+| **A1** | 应用状态模型、`StateKeeper` 与 `AppSessionGuard` | `src/core/engine/state_keeper.{h,cpp}`、`gui_lifecycle.cpp`、`profiles/*.json` | F2、F3、F4、F6、F10、F13 |
+| **A2** | 结果 Schema 0.3（派发与验证分离）、7 态收紧、双主指标 | `types.{h,cpp}`、`step_result.h`、`result_aggregator.{h,cpp}`、`report_writer.cpp` | F1、F5、F8、F12 |
+| **A3** | 两段式编排与运行时 `CapabilityReport` 能力预检 | `capability_report.{h,cpp}`、`plan_compiler.{h,cpp}`、`test_runner.cpp`、`app_case_author.cpp` | F7、F12 |
+| **A4** | 多策略 `LocatorChain`（控件树 → KeyTips → 离线 OCR → 视觉 SoM）+ Unicode 输入 | `src/core/probe/locator_chain.{h,cpp}`、`xvfb_display_driver.cpp`、`ui_actions.cpp` | F4、F7（及 WPS/钉钉扩展） |
+| **A5** | 四类失败归因（`APP`/`ENV`/`FRAMEWORK`/`TEST_DESIGN`）、熔断器与真实 Wine 指纹 | `failure_attributor.{h,cpp}`、`run_health_monitor.{h,cpp}`、`prepared_package.cpp`、`arch_probe.cpp` | F2、F8、F9、F10、F11 |
+| **GUI** | 抽离 `RunDocument` 统一实时与历史报告、12 项布局与 QSS 修复 | `src/gui/models/run_document.{h,cpp}`、`main_window.{h,cpp}`、`apple_theme.cpp` | U1–U12 |
+
+---
+
+### 11.1 A1：应用状态模型、`StateKeeper` 与 `AppSessionGuard`
+
+#### 1. 声明式应用状态枚举与识别判据
+
+新增统一状态枚举 `AppState`（定义于 `src/core/engine/state_keeper.h`）：
+
+| `AppState` | 含义 | 默认识别信号（模板可在 `state_signatures` 中覆盖） |
+| --- | --- | --- |
+| `UNKNOWN` | 无法确认状态（驱动未启动或抓帧异常） | 默认初态 / 探测异常 |
+| `EXITED` | 应用已退出或无存活业务进程/主窗口 | 业务进程数 = 0 或无已映射顶层主窗 |
+| `SPLASH` | 启动闪屏 / 过渡小窗 | EWMH `_NET_WM_WINDOW_TYPE_SPLASH`、或标题命中 `splash_title_regex`（如 `^正在打开\|^Starting\|^Loading`）、或尺寸低于模板 `min_main_width × min_main_height`（如 Office `800×500`）或屏幕面积占比阈值 |
+| `LOGIN_GATE` | 登录 / 认证 / 扫码弹窗 | `PrivacyGuard` 命中登录窗口标题或客户区敏感控件（排除顶部标题栏右上角账户装饰区 `y < 42 && x > w - 280`） |
+| `START_SCREEN` | 启动欢迎页 / 新建卡片页（尚未进入文档编辑区） | 标题匹配模板 `start_screen_title_regex`（如仅 `^Excel$`/`^Word$` 无文档名）且控件树/OCR 命中 `空白工作簿`/`Blank workbook`/`新建` 等卡片特征 |
+| `BACKSTAGE` | 后台全屏视图（如 Office 文件/另存为页） | 窗口内出现 `另存为`/`信息`/`打印`/`导出` 左侧导航栏特征或 `Ctrl+S`/`文件` 触发后的全屏视图切换 |
+| `MODAL_DIALOG` | 模态对话框（如“保存更改？”、文件对话框、异常弹窗） | 存在瞬态/对话框窗口（`_NET_WM_WINDOW_TYPE_DIALOG` / `WM_TRANSIENT_FOR` 指向主窗）或活跃窗口 ID `!= mainWindow.windowId` |
+| `DOCUMENT` | 主工作区就绪（文档/表格/画布可交互） | 满足稳定主窗尺寸、非 `SPLASH`/`LOGIN_GATE`/`START_SCREEN`/`BACKSTAGE`/`MODAL_DIALOG`、且标题或界面满足模板 `document_state_rules`（如 `工作簿\d+`、`Document\d+` 或顶部功能区可见） |
+
+#### 2. 模板与用例契约扩展
+
+- **模板层（`profiles/*.json`）**新增可选块：
+  - `thresholds.ready_timeout_ms`（如 `office.json` 默认 **`120000`**，解决 F10；`utility_tool.json` 维持 `30000`；CLI `--ready-timeout-ms` 与 GUI 均可显式覆盖并冻结进 `effective_overrides`）。
+  - `thresholds.stable_window_ms`（默认 **`3000`**，解决 F3：候选窗口须连续 3 秒未关闭、未重绑、非闪屏且尺寸达标）。
+  - `thresholds.max_auto_relaunch`（框架默认 **`1`**，`office.json` 覆盖为 **`2`**；每次重启均须重新完整通过 `BASE-02` 稳定就绪门禁，并在 `events.jsonl` 留痕）。
+  - `thresholds.min_main_width` / `min_main_height` / `min_screen_ratio`（如 Office `min_main_width = 800, min_main_height = 500`）。
+  - `state_signatures`：声明 `splash_title_regex`、`start_screen_markers`、`backstage_markers`、`document_title_regex`、`enter_document_action`（如点击 `空白工作簿` 或发送 `Return` 并等待标题/画面变化）。
+- **用例层（`TestCaseSpec`）**新增可选字段（缺省向下兼容现有模板）：
+  - `requires_state`：`""`（默认 `any_ready`）| `"start_screen"` | `"document"` | `"exited"`。
+  - `leaves_state`：`""` | `"document"` | `"backstage"` | `"modal_dialog"` | `"exited"`。
+  - `teardown`：`""` | `"dismiss_modal"` | `"return_to_document"` | `"relaunch"`。
+- **动作注册表（`profiles/action_registry.json`）**扩展（修订第 6 条）：
+  - `destructive: true` **严格仅标记会导致应用会话丢失的动作**：关闭窗口或应用（`Alt+F4`、`Ctrl+Q`、`Ctrl+F4`、`request_graceful_exit`）、退出、注销、切换账户。
+  - **数据编辑类操作不算破坏性动作**：如“删除行”、“删除列”、“删除批注”、“删除工作表内单元格”、“清除格式”等业务数据操作**绝不**标记为 `destructive`，不能因此拒绝用例或拦截点击。
+  - **`PlanCompiler` 预检硬拦截（F2）**：仅当 `AI_PLANNED` / `AI_RUNTIME_EXPANDED` 用例包含上述**会话级破坏性动作**且未显式声明 `teardown: "relaunch"` 时，编排期直接拒绝；合法声明者强制排入计划末尾独立阶段执行，禁止混在普通功能用例中间提前杀掉会话。
+
+#### 3. `StateKeeper` 状态迁移与 `AppSessionGuard` 恢复流程
+
+```mermaid
+stateDiagram-v2
+    [*] --> SPLASH: 启动进程
+    SPLASH --> START_SCREEN: 稳定3s且非闪屏(F3)
+    SPLASH --> DOCUMENT: 直进文档区且稳定3s
+    START_SCREEN --> DOCUMENT: StateKeeper点选空白文档并验证变化
+    DOCUMENT --> BACKSTAGE: Ctrl+S / 文件
+    BACKSTAGE --> DOCUMENT: StateKeeper Esc×2 + 验证恢复
+    DOCUMENT --> MODAL_DIALOG: 对话框/保存提示
+    MODAL_DIALOG --> DOCUMENT: StateKeeper 取消/Esc + 重绑主窗
+    DOCUMENT --> EXITED: 破坏性动作(TEST_DESIGN) 或 应用崩溃(APP)
+    EXITED --> DOCUMENT: AppSessionGuard 预算内重启 + 重过BASE-02
+    EXITED --> [*]: 重启耗尽 → 后续统一 BLOCKED/APP_SESSION_LOST
+```
+
+1. **稳定主窗就绪判定（F3）**：
+   - `BASE-02` 等待候选窗口同时满足：① 非 `SPLASH`/`TOOLTIP`/`TRANSIENT`；② 标题不命中 `splash_title_regex`；③ 宽高满足模板下限（或占屏幕比例达标）；④ 画面非空白；⑤ **连续 `stable_window_ms`（默认 3 s）未被关闭或重绑**。
+   - 若等待期间闪屏关闭并出现后继窗口，继续等待后继窗口，禁止对闪屏判 `PASS`；最终归档的 `BASE-02` 证据截图必须来自稳定绑定后的主窗口，就绪耗时包含闪屏全过程。
+   - 超时时（F10）自动截 root 全屏并区分 `READY_TIMEOUT_NO_WINDOW`（始终无窗）与 `READY_TIMEOUT_NOT_STABLE`（有窗但不满足就绪条件，记录最后窗口标题与尺寸）。
+2. **`StateKeeper` 对话框处理“不掩盖”原则（修订第 4 条）**：
+   - 处理**任何**对话框或覆盖层之前，必须先**截图并记录对话框的标题、可读文本（控件树/OCR）、窗口类与归属 PID** 写入 `events.jsonl` 与证据目录。
+   - **仅当对话框可明确追溯到测试动作且属于预期交互框**（如保存/关闭后出现的“保存更改？”提示框、“另存为”对话框、Backstage 视图）时，才允许 `StateKeeper` 自动关闭/取消并恢复到目标状态。
+   - **非预期对话框**（如应用报错弹窗、Wine `program error` 异常框、“已停止工作 / 遇到严重问题需要关闭”、DLL 缺失报错）**严禁静默关闭**：必须先按归因规则记为 `APP` 缺陷（或已知环境错误记为 `ENV`），关联截图与文本证据，之后再做安全收尾或清理。
+3. **用例前 `AppSessionGuard` 三项健康检查（F2）**：
+   - 每条非 `BASE-01/BASE-02` 用例执行前，必检：① **业务进程存活**；② **主窗口存在且已映射**；③ **主窗口抓帧非空**。
+   - 任一项失败即进入恢复流水线：
+     1. **现场取证（F8，同根因去重）**：立即截取 root 全屏、保存当前窗口列表（id/标题/尺寸/类）与业务进程列表。
+     2. **归因定责（反掩盖铁律）**：
+        - 若上一条/近期（`<= 2000 ms`）执行了标有 `destructive=true` 的会话级破坏性动作，或动作触发了预期关闭 → 记为 `TEST_DESIGN` 导致的会话丢失，记录 `root_cause_case` / `root_cause_step`。
+        - 若应用在无会话破坏性动作下自发退出、崩溃（检查进程退出码与 Wine 异常日志）或彻底无响应 → **立即写入一条 `APP` 归因的应用缺陷（P0/P1，附退出码与 Wine 日志摘录）**，禁止用重启掩盖崩溃。
+     3. **尝试重绑与状态恢复**：仅在遵循上述“不掩盖”原则完成取证与归因后，处理预期模态框并扫描同 PID 树后继窗口。
+     4. **预算内受控重启**：若重绑失败且 `autoRelaunchCount < maxAutoRelaunch`（框架默认 `1`，`office.json` 覆盖为 `2`，可通过 CLI/选项设为 `0` 禁用），重启原入口并**完整重跑 `BASE-02` 稳定主窗就绪检查**；每次重启及就绪结果必须写入 `events.jsonl`（`SESSION_RELAUNCH_ATTEMPT` / `SESSION_RECOVERED_BY_RELAUNCH`）。
+     5. **短路阻断**：若重启预算耗尽或重启就绪失败，标记会话不可恢复，后续所有依赖活会话的用例统一记为 `BLOCKED` + `reason_code = APP_SESSION_LOST` + `root_cause_case` / `root_cause_step`，报告 defects/blockers 中仅聚合为**单一根因条目**，杜绝 160 条连锁伪失败。
+4. **两段遥测（F13）**：
+   - `BASE-04/05` 拆分为 `steady_baseline`（就绪后稳态采样，不含闪屏期）与 `active_operation`（在 `RunSession` 后台线程或用例间隙持续采样，贯穿全部业务用例至 `BASE-06` 前），最终结果同时输出两段 RSS/PSS 峰值、增长斜率与 CPU/ANR 评估。
+
+---
+
+### 11.2 A2：结果模型 Schema 0.3（派发与验证分离）与口径体系
+
+#### 1. `StepResult` 二维拆分：派发态 × 验证态
+
+`src/core/engine/step_result.h` 中 `StepResult` 不再只用单一 `StepOutcome` 混淆“动作发出”与“业务生效”，拆分为正交两维：
+
+| 字段 | 枚举值 | 语义 |
+| --- | --- | --- |
+| `dispatch_status` | `NOT_RUN` / `DISPATCHED` / `DISPATCH_FAILED` / `BLOCKED_PRECHECK` | 动作本身是否成功发送到目标窗口/系统 |
+| `verification_status` | `NOT_APPLICABLE` / `VERIFIED` / `UNVERIFIED` / `CONTRADICTED` | 业务后置条件是否得到客观证据验证 |
+| `attribution` | `NONE` / `APP` / `ENV` / `FRAMEWORK` / `TEST_DESIGN` | 仅当失败或受阻时非 `NONE`（由 A5 判定） |
+| `before_frame_thumb` / `after_frame_thumb` | 相对证据路径（可选） | 交互动作前后两帧缩略图（F5） |
+| `locator_used` / `locator_confidence` | 定位策略名与 `[0, 1]` 置信度 | 由 A4 `LocatorChain` 写入 |
+
+- **快捷键业务断言补齐（F5）**：`hotkey` 与 `key_combo` 新增 `expect_title_change`、`expected_title_regex`、`expect_new_window`、`expect_state_transition`、`min_visual_diff_ratio`、`expect_file_created`、`require_observable_effect` 参数，与 `click` 保持对称。
+  - 例：`Ctrl+N` 新建文档后必须等待可观察状态变化（新窗口 / 标题变化 / 像素差异达阈值），否则直接返回 `BLOCKED / NEW_DOC_NOT_OPENED`（F4），不得 0 ms 直接开始输入。
+  - 例：`Ctrl+S` 若仅发出热键而未校验保存对话框/Backstage/产物文件变化，则 `dispatch_status = DISPATCHED`、`verification_status = UNVERIFIED`，用例最终态记为 `DISPATCHED_UNVERIFIED` 而非 `PASS`。
+
+#### 2. 统一 `CaseStatus`（7 态 + `N/A`）与状态判定铁律
+
+彻底删除 `case_executor.cpp` 中 11 处 `spec.required ? CaseStatus::Blocked : CaseStatus::Skip` 的分叉逻辑，改为严格按事实语义分类：
+
+| `CaseStatus` | 精确语义 | 是否计入适用分母 | 是否计入实际执行率 | 是否计入有效验证率 | 是否计入应用缺陷 |
+| --- | --- | :---: | :---: | :---: | :---: |
+| `PASS` | 已执行且 **≥ 1 条业务断言 `VERIFIED`**，无失败/反证，通过 50 ms 无证据门禁 | 是 | 是 | **是** | 否 |
+| `FAIL` | 有效业务断言 `CONTRADICTED`，或确认应用崩溃/非预期退出（`attribution == APP`） | 是 | 是 | 否 | **是（按缺陷去重）** |
+| `DISPATCHED_UNVERIFIED` | 动作已送达但无有效业务验证证据（含缺少业务断言的 `FIXED`/`AI_PLANNED` 动作类用例） | 是 | 否（未达有效断言） | 否 | 否 |
+| `BLOCKED` | 已进入执行或因前置条件/上游失败/会话丢失/目标缺失无法完成（**必测与非必测同态**，`required` 字段区分定级影响） | 是 | 否 | 否 | 否（记录根因） |
+| `NOT_SUPPORTED` | **编排/预检期**判定当前运行时、模型或驱动缺少必需能力（如纯文本模型 + 空控件树），执行期 0 派发 | 是 | 否 | 否 | 否（头部汇总原因） |
+| `ENV_BLOCKED` | 环境或框架异常导致无法执行被测应用（如 `WINE_REPARSE_XATTR_MISSING`、沙箱/显示故障） | 是 | 否 | 否 | **否（归类 `ENV`/`FRAMEWORK`）** |
+| `SKIP` | **仅限计划内不执行**：① 用户主动筛除/配置跳过（`USER_FILTERED` / `login_strategy=skip` → 不进入 `selected` 分母，单列 `user_excluded_count`）；② 运行中途取消（`CANCELLED` → **保留在 `selected` 分母内**） | 是 | 否 | 否 | 否 |
+| `N/A` | 目标平台或应用生命周期不适用（如 `CLI` 应用跳过 `GUI` 窗口用例） | **否** | 否 | 否 | 否 |
+
+> **防虚假通过硬约束（反 10 ms 假绿门禁）**：
+> 1. `CaseExecutor` 与 `ResultAggregator` 双重校验：若一条交互/渲染/文档/生命周期运行用例耗时 `< 50 ms` 且 `evidence_paths` 为空且无客观状态变更/文件/进程验证记录，**禁止置为 `PASS`**，自动降级为 `DISPATCHED_UNVERIFIED`（`reason_code = FAST_PASS_NO_EVIDENCE_GUARD`）。
+> 2. 任一用例**首次出现非 `PASS`**（`FAIL` / `BLOCKED` / `ENV_BLOCKED` / `DISPATCHED_UNVERIFIED`），框架自动截取并关联现场三件套（root 全屏截图 + 窗口列表 JSON + 业务进程列表 JSON）；同一根因（如 `APP_SESSION_LOST` 连锁）复用同一份现场快照路径，避免磁盘膨胀（F8）。
+> 3. **渲染用例一致性（F6）**：`CAT_RENDER` 用例在 `validate_profiles.py` 与 `PlanCompiler` 双侧校验必须包含“打开/准备样本文档”前置与 `assert_visual_match` 基线比对步骤；无样本或前置未满足时一律记 `BLOCKED / PRECONDITION_NOT_MET`，禁止仅凭开始页 `assert_frame_not_blank` 判 `PASS`。
+
+#### 3. 三层分母口径、报告与 GUI 首行指标、来源三分与总结论 `Verdict`（修订第 1、2 条）
+
+- **三层分母口径**（严格递增收缩，报告同时展示各层数字与 `user_excluded_count`）：
+  1. **`planned`（计划总数）**：冻结计划内全部用例数。
+  2. **`applicable`（适用总数）** = `planned - N/A`（剔除平台/生命周期不适用的 `N/A`）。
+  3. **`selected`（选中适用数，主分母）** = `applicable - user_excluded_skip`（仅剔除用户主动筛除或策略配置跳过的计划内 `SKIP`，**运行中途产生的 `CANCELLED` 留在 `selected` 内**）。
+- **主口径（置于报告与 GUI 摘要条第一行，优先于执行通过率）**：
+  - **实际执行率 (`actual_execution_rate`)** = **`(PASS + FAIL) / selected`**（严格只计产出确定断言结论的 `PASS + FAIL`；例：旧报告 `…ae6e3c0b` 中 `selected = 179`、`PASS = 8`、`FAIL = 0`，回放重算严格为 **`8/179 (4.5%)`**）。
+  - **有效验证率 (`effective_verification_rate`)** = **`verified_pass_count / selected`**（状态为 `PASS` 且含 `VERIFIED` 业务证据的用例占比）。
+  - **阻塞根因 Top3 (`top_block_reasons`)**：按 `(reason_code, attribution, root_cause_case)` 聚合前 3 项及受影响用例数。
+  - **执行通过率 (`exec_pass_rate`)** = `PASS / (PASS + FAIL)`：降级为次级指标展示，避免出现 `8/8 (100%)` 掩盖 `8/179 (4.5%)`。
+- **低覆盖阈值与真实应用门禁阈值分离配置**：
+  - **报告低覆盖告警阈值（`low_coverage_verdict_threshold`，默认 `0.50` = 50%）**：用于判定报告结论标签是否为 `INCOMPLETE_LOW_COVERAGE`；
+  - **真实应用 CI/验收门禁阈值（`real_app_gate_min_exec_rate`，第一阶段默认 `0.40` = 40%，随迭代逐轮抬升）**：独立于报告结论标签配置，避免两者互相牵制。
+- **来源三分（F12）**：`summary.by_source` 强制将 **`FIXED`**（静态固定模板）、**`AI_PLANNED`**（AI 文档/界面规划）、**`DYNAMIC`**（运行期动态探索新增）分开统计各自的 `planned / applicable / selected / user_excluded / executed / pass / fail / blocked / not_supported / dispatched_unverified / skip / env_blocked`，报告头部表格按来源分行展示。
+- **`Verdict` 终态判定顺序（匹配首项）**：
+  1. `FAIL`：存在 ≥ 1 条归因为 `APP` 的有效断言失败或确认应用崩溃。
+  2. `ENV_BLOCKED`：无 `APP` 失败，但存在致命 `ENV`/`FRAMEWORK` 阻塞导致核心运行前置未就绪（如 `WINE_REPARSE_XATTR_MISSING`）。
+  3. `INCOMPLETE_LOW_COVERAGE`：无 `APP` 失败与致命环境阻塞，但 `actual_execution_rate < low_coverage_verdict_threshold`（默认 `0.50`）或触发 `run_anomaly == true`。
+  4. `INCOMPLETE`：无 `APP` 失败、实际执行率达标，但存在必测项未 `PASS`、运行取消/框架错、必需证据缺失或清理失败。
+  5. `CONDITIONAL_PASS`：必测项全部 `PASS` 且无 `APP` 失败，但 `selected` 内仍存在可选项未完成/`DISPATCHED_UNVERIFIED`/`NOT_SUPPORTED`、探索提前停止或告警。
+  6. `PASS`：**`selected` 内全部用例均为带证据 `PASS`**（`selected > 0`，用户主动筛除项单独记于 `user_excluded_count`），无 `DISPATCHED_UNVERIFIED`/`ENV_BLOCKED`/`NOT_SUPPORTED`/`RUN_ANOMALY`，证据与清理完好。
+
+#### 4. Schema `0.3` 核心 JSON 契约（增量示意）
+
+```json
+{
+  "schema_version": "0.3",
+  "run_id": "microsoft-office-2024_...",
+  "run_status": "COMPLETED",
+  "run_anomaly": false,
+  "run_anomaly_reason": "",
+  "capability_report": {
+    "control_tree_controls_count": 13,
+    "ribbon_controls_count": 0,
+    "control_tree_usable": false,
+    "keytips_available": true,
+    "offline_ocr_available": true,
+    "tesseract_available": true,
+    "tesseract_chi_sim_available": true,
+    "vision_model_available": false,
+    "som_available": false,
+    "unicode_input_mode": "xtest_keysym_batched",
+    "effective_wine_path": "/opt/exeharbor-apps/.../wine/bin/wine",
+    "effective_wine_version": "wine-11.16",
+    "system_wine_version": "wine-5.0.3",
+    "xattr_health": "OK"
+  },
+  "plan_phases": {
+    "static_plan_sha256": "...",
+    "static_case_count": 11,
+    "dynamic_plan_sha256": "...",
+    "dynamic_added_count": 48,
+    "not_supported_filtered_count": 120
+  },
+  "summary": {
+    "verdict": "INCOMPLETE_LOW_COVERAGE",
+    "low_coverage_verdict_threshold": 0.50,
+    "planned_count": 179,
+    "applicable_count": 179,
+    "selected_count": 179,
+    "user_excluded_count": 0,
+    "actual_execution_count": 8,
+    "actual_execution_rate": 0.0447,
+    "actual_execution_rate_text": "8/179 (4.5%)",
+    "effective_verification_count": 6,
+    "effective_verification_rate": 0.0335,
+    "effective_verification_rate_text": "6/179 (3.4%)",
+    "fixed_exec_pass_rate_text": "6/8 (75.0%)",
+    "top_block_reasons": [
+      { "reason_code": "APP_SESSION_LOST", "attribution": "TEST_DESIGN", "root_cause_case": "TC-LIFE-012", "count": 102 },
+      { "reason_code": "CAPABILITY_MISSING", "attribution": "ENV", "root_cause_case": "", "count": 63 }
+    ],
+    "by_source": {
+      "FIXED": { "planned": 11, "applicable": 11, "selected": 11, "user_excluded": 0, "executed": 8, "pass": 6, "fail": 2, "blocked": 2, "not_supported": 0, "dispatched_unverified": 1, "skip": 0, "env_blocked": 0 },
+      "AI_PLANNED": { "planned": 168, "applicable": 168, "selected": 168, "user_excluded": 0, "executed": 0, "pass": 0, "fail": 0, "blocked": 0, "not_supported": 168, "dispatched_unverified": 0, "skip": 0, "env_blocked": 0 },
+      "DYNAMIC": { "planned": 0, "applicable": 0, "selected": 0, "user_excluded": 0, "executed": 0, "pass": 0, "fail": 0, "blocked": 0, "not_supported": 0, "dispatched_unverified": 0, "skip": 0, "env_blocked": 0 }
+    },
+    "defects_by_attribution": { "APP": 0, "ENV": 1, "FRAMEWORK": 0, "TEST_DESIGN": 1 }
+  },
+  "cases": [
+    {
+      "case_id": "TC-LIFE-006",
+      "source": "AI_PLANNED",
+      "status": "DISPATCHED_UNVERIFIED",
+      "dispatch_status": "DISPATCHED",
+      "verification_status": "UNVERIFIED",
+      "attribution": "TEST_DESIGN",
+      "reason_code": "NO_BUSINESS_ASSERTION",
+      "root_cause_case": "",
+      "locator_used": "keytips_accelerator",
+      "locator_confidence": 0.0,
+      "duration_ms": 118,
+      "evidence": ["assets/screenshots/TC-LIFE-006_before.png", "assets/screenshots/TC-LIFE-006_after.png"]
+    }
+  ]
+}
+```
+
+---
+
+### 11.3 A3：两段式编排与运行时 `CapabilityReport`
+
+彻底改变此前“应用未启动（0.22 s）就把 AI 凭文档编造的 168 条点击用例合进冻结计划”的反模式，改为**双阶段编排 + 双冻结点**：
+
+1. **第一段：静态计划冻结（应用启动前）**：
+   - 仅编译 `FIXED` 模板用例（`BASE-01..06` + `PROFILE_*` 核心用例），按现有机制冻结并记录 `static_plan_sha256`。
+   - 启动 L1 沙箱 → 执行 `BASE-01`、`BASE-02`（经 `StateKeeper` 通过稳定主窗门禁）→ 执行稳态基线 `BASE-03` 与 `BASE-04/05` 稳态段。
+2. **中间阶段：运行时发现与 `CapabilityReport` 生成**：
+   - 在已就绪的真实窗口上执行一次性轻量发现，产出 `CapabilityReport`（写入 `result.json` 与 `replay_bundle/capability_report.json`）：
+     - **控件树能力**：运行 `wv-win32-probe`，统计 `control_tree_controls_count` 与顶部 `ribbon_controls_count`（排除通用容器 `role=="control"`），对比可配阈值（默认 `min_controls = 8`、`min_ribbon_controls = 4`）得出 `control_tree_usable`。
+     - **键盘路径能力**：检查模板是否配置 `keytips_map` / 标准菜单加速键 → `keytips_available`。
+     - **离线 OCR 能力（可选依赖）**：`tesseract-ocr` 与 `tesseract-ocr-chi-sim` 在 `.deb` 中保留为 **`Recommends`**（不放 `Depends`，确保 Debian 10 打包门禁与最小安装不受阻塞）；运行期检查二者可用性并分别写入 `tesseract_available`、`tesseract_chi_sim_available` 与 `offline_ocr_available`，缺失时如实上报不报错。
+     - **视觉模型与 SoM 能力**：核对 `AiConfig` 中模型是否具备多模态视觉能力（如 `deepseek-chat`、`isLikelyTextOnlyModel()` 明确置 `vision_model_available = false`）→ `som_available`。
+     - **Unicode 输入能力**：记录实际生效输入模式 `unicode_input_mode`（`xtest_keysym` / `xclip_paste_verified` / `ascii_only`）。
+     - **环境健康与真实 Wine 指纹**：记录 `xattr_health`（F9）与启动链实测 `effective_wine_path/version`（F11）。
+3. **第二段：动态编排、能力改写与预检过滤（发现阶段之后冻结）**：
+   - **AI 编排硬门禁（F7）**：向 AI 发送的上下文**必须包含真实发现的控件树摘要 / OCR 树或脱敏截图 + `CapabilityReport`**，禁止仅依据产品文档生成点击用例后直接入队。若 `deep_ui_crawl.ok == false` 且可用定位手段不足，禁止将 AI 语义点击用例合入可执行队列。
+   - **能力适配决策（`PlanCompiler::resolveDynamicPlan`）**：
+     - 含语义 `click` 的用例按 `CapabilityReport` 逐条裁决：
+       1. `control_tree_usable == true` → 保持 `win32_control_tree` 定位；
+       2. 否则若模板存在对应菜单路径的 **KeyTips 序列映射**（如 Office `插入 > 表格` → `["Alt", "N", "T"]`）→ 显式改写为 `keytips_accelerator` 定位（保留原菜单路径元数据）；
+       3. 否则若 `offline_ocr_available == true` 且目标标签在当前/已发现 OCR 树中可定位 → 绑定 `offline_ocr` 策略；
+       4. 否则若 `vision_model_available && som_available` → 绑定 `vision_som` 策略；
+       5. **以上均不可用**（典型如 `deepseek-chat` + Office 空控件树且无 KeyTips/OCR 命中）→ **编排期直接标记为 `NOT_SUPPORTED / CAPABILITY_MISSING`**，在 `plan_phases.not_supported_filtered_count` 与报告头部汇总原因与条数，执行期跳过派发（0 ms 阻塞、不产生 168 条运行期报错）。
+   - 裁决完成后冻结第二段动态计划并写入 `dynamic_plan_sha256`；两段计划摘要分别归档，确保回放与 `ParityComparator` 可完全追溯。
+
+---
+
+### 11.4 A4：多策略 `LocatorChain` 与 Unicode 输入契约
+
+#### 1. `ILocatorStrategy` 与四级定位链
+
+在 `src/core/probe/locator_chain.{h,cpp}` 抽象统一接口，替代散落在 `ui_actions.cpp` 与 `control_probe.cpp` 中的硬编码定位：
+
+```cpp
+struct LocatorQuery {
+    QString targetName;
+    QString targetRole;
+    QString targetClass;
+    QString targetPath;          // 如 "插入 > 表格 > 插入列"
+    QString preferredStrategy;   // 回放时优先尝试源运行使用的策略
+    bool allowVisionFallback = false;
+};
+
+struct LocatorResult {
+    bool found = false;
+    QString strategyUsed;        // "win32_control_tree" | "keytips_accelerator" | "offline_ocr" | "vision_som"
+    double confidence = 0.0;     // [0.0, 1.0]
+    QRect targetRect;            // 屏幕坐标（click 策略产出）
+    QStringList keytipSequence;  // 键序列（keytips_accelerator 策略产出）
+    int matchCount = 0;          // >1 时判歧义，禁止盲点（维持 R9）
+    QString reasonCode;          // CLICK_TARGET_NOT_FOUND / CLICK_TARGET_AMBIGUOUS / CAPABILITY_MISSING
+    QString detail;
+};
+```
+
+按优先级依次尝试（若 `preferredStrategy` 非空且在当前 `CapabilityReport` 中可用，则将其置顶）：
+
+1. **`Win32TreeLocator`（`win32_control_tree`）**：调用 `IControlProbe` 实时 Win32 HWND + HMENU + MSAA 树，维持 R9 唯一语义匹配要求（多匹配即 `CLICK_TARGET_AMBIGUOUS` 阻断）。
+2. **`KeyTipsLocator`（`keytips_accelerator`，修订第 3 条）**：
+   - 读取模板 `keytips_map`（每张映射表必须显式标注适用的 **`office_version`** 与 **`ui_language`**，如 `office_2024 / zh_CN` 与 `office_2024 / en_US`，版本或语言不匹配时不得盲用）。
+   - **禁止固定置信度 `1.0`**：按下 `Alt` 后必须**逐级核验**——每发一键前/后校验是否通过离线 OCR 识别出对应 KeyTip 字母徽章，或者截图差异/标题/应用状态出现预期迁移，**只有当前层级核验通过才发送下一键**，置信度按实测核验层级占比动态计算（例如全部层级 OCR/状态核验通过为 `0.85–0.95`，仅局部画面变化核验为 `0.60–0.75`）。
+   - 若无法完成任何逐级核验（无 OCR 且无状态/画面变化），在编排期标记为 `NOT_SUPPORTED`，或在执行期严格记为 `DISPATCHED_UNVERIFIED`（绝不记 `PASS`）。
+3. **`OfflineOcrLocator`（`offline_ocr`）**：基于本机可选的离线 Tesseract（`chi_sim+eng`；缺失时 `CapabilityReport` 如实标 `offline_ocr_available=false` 并平滑跳过，不阻塞打包或运行）；对顶部 Ribbon 2× 放大与下拉区 1.5× 放大识别，去除边角标点与图标误识噪点；唯一匹配目标框且置信度 ≥ 阈值（默认 `0.55`）才放行，多匹配同样按歧义阻断。
+4. **`VisionSomLocator`（`vision_som`）**：仅当 `CapabilityReport.vision_model_available && som_available` 且经 `PrivacyGuard::checkScreenContext` 放行后触发，绘制 Set-of-Mark 编号图请求多模态模型返回目标框编号并做边界校验。
+
+- **回放不变量（R5 / R9）**：每次定位成功的 `strategyUsed` 与 `confidence` 写入 `events.jsonl`、`dynamic_cases.json` 与 `stress_recipe.json`；回放时优先复用同策略并重新语义验证，**绝不退化为历史绝对坐标盲点**。
+
+#### 2. F4 Unicode 中文输入与 R4 剪贴板哨兵零冲突协议
+
+在 `XvfbDisplayDriver::sendText()`（及 Xephyr 共享基类）实现双轨 Unicode 输入：
+- **主路径（a）`xtest_keysym_batched`（批量分块映射）**：由于每次 `xcb_change_keyboard_mapping` 都会触发 Wine `x11drv` 重新加载整张键盘映射表，严禁逐字修改映射；改为一次性收集一段文本中所需的全部唯一非 ASCII 码点，**批量映射到多个空闲 keycode（按可用空闲槽位分块，如每块 32–64 个唯一码点）**，每块仅修改一次映射并连续用 XTest 发送该块所有字符，发送结束后统一恢复原 keymap。**实施时在 Wine 5.0 / 10.0 / 11.x 上实测样本编辑框正确性与长文本输入耗时**；若某 Wine 版本无法正确接收 `0x01000000|cp` 或耗时异常，自动切换至路径（b）并在 `CapabilityReport.unicode_input_mode` 如实记录。
+- **回退/主备路径（b）`xclip_paste_verified`**：
+  1. 读取并暂存当前 X11 剪贴板原文（`savedClipboard`）；
+  2. 通过 `xclip -selection clipboard` 写入目标 UTF-8 文本，发送 `Ctrl+V`；
+  3. **粘贴后强制回读验证**（验证剪贴板读取一致且编辑区画面或后续文件回读匹配）；
+  4. 立即恢复 `savedClipboard`（或清空为非业务中性占位），**确保在第六轮 R4 `close_and_reopen_document` 写入剪贴板哨兵之前已完成恢复**，绝不让输入文本污染 R4 哨兵判定。
+
+---
+
+### 11.5 A5：四类失败归因层、运行健康监控（熔断）与环境指纹
+
+#### 1. 四类失败归因器 `FailureAttributor`
+
+每条非 `PASS` 用例与异常事件均经过 `FailureAttributor::classify(...)` 归入唯一大类：
+
+| 归因类别 | 英文枚举 | 典型触发规则与原因码 | 是否计入应用 `defects[]` |
+| --- | --- | --- | :---: |
+| **应用缺陷** | `APP` | 有效业务断言 `CONTRADICTED`（如文档回读不一致、导出文件为空、视觉基线超差）；应用无破坏性动作下自发退出/崩溃（附退出码与 Wine 崩溃栈）；主窗口 ANR 超时无响应；正常退出拒绝关闭且非模态确认阻塞 | **是（按 `defect_id` 去重）** |
+| **环境问题** | `ENV` | `WINE_REPARSE_XATTR_MISSING`（F9）；`bwrap`/userns/Xvfb/Xephyr/openbox 不可用；依赖 DLL 或打包容器自身环境缺失；`CAPABILITY_MISSING`（如纯文本模型缺视觉能力且控件树为空） | **否（记 `ENV_BLOCKED` / `NOT_SUPPORTED` 并给修复建议）** |
+| **框架问题** | `FRAMEWORK` | 探针进程超时崩溃；显示驱动内部抓图/连接异常；`FAST_PASS_NO_EVIDENCE_GUARD` 触发；框架内部 JSON/归档错 | **否（记入 `framework_issues[]`）** |
+| **测试设计问题** | `TEST_DESIGN` | 测试用例发出破坏性动作导致会话丢失（如 AI 用例 `Alt+F4` 无 teardown）；交互用例未配业务断言（`NO_BUSINESS_ASSERTION`）；渲染用例缺样本文档（F6）；不合理短超时（可在证据中区分） | **否（记入 `test_design_issues[]`）** |
+
+- **F9 ExeHarbor `user.WINEREPARSE` 修复与兜底**：
+  - 在 `PreparedPackage`（L1 准备阶段）解析包内 `DEBIAN/postinst` 中的 `setfattr -n user.WINEREPARSE` 或扫描已知 ExeHarbor 0 字节 reparse 占位点，在任务可读模板释放阶段复现对应 xattr 恢复（若文件系统不支持 xattr 则记录明确原因），同时支持显式受控的“使用已安装只读 `/opt` 目录”模式（仅在用户明确指定时启用，不破坏原 L1 隔离规则）。
+  - 一旦在 Wine 日志或预检中检测到 `WINE_REPARSE_XATTR_MISSING` / `AppVIsvSubsystems32.dll` 因缺失 xattr 加载失败，归因层立即判为 `ENV` → `verdict = ENV_BLOCKED`，**绝不产生应用 P0 缺陷**，并在报告给出可操作修复建议。
+- **F11 真实 Wine 指纹解析**：
+  - `LaunchCommand` 与运行期监控从以下实际启动链依次解析真实 Wine：① 包装脚本 / `WINELOADER` / `WINESERVER` 环境变量；② 包内 `install-manifest.txt` 的 `Bundled-Wine` 与 `<APP_ROOT>/wine/bin/wine`；③ 运行时实际业务进程或 `wineserver` 的 `/proc/<pid>/exe` 软链目标，并执行 `<effective_wine> --version` 取得真实版本。
+  - 报告与 `result.json` 中 `effective_wine_path` / `effective_wine_version` 作为主指纹，宿主 `system_wine_path` / `system_wine_version` 明确标注为“系统默认 Wine（参考）”。
+
+#### 2. 运行健康监控与熔断器 `RunHealthMonitor`
+
+在 `TestRunner` 用例循环中挂载 `RunHealthMonitor`（`src/core/engine/run_health_monitor.{h,cpp}`），每次用例结束后更新滑窗：
+
+- **熔断阈值（可配）与排除规则（修订第 5 条）**：
+  - **明确排除出熔断计数的条目**：① 上游失败导致的依赖链阻塞（`UPSTREAM_FAILED`，以及 `PRECONDITION_NOT_MET` 中属于上游用例未产出前置条件的依赖链部分）；② 编排期预检已标定的 `NOT_SUPPORTED`；③ 用户主动筛除或策略跳过的 `SKIP` 与用户主动 `CANCELLED`。
+  - **触发条件（仅统计排除后的真实运行期样本）**：
+    - `consecutive_same_reason_limit = 5`：连续 5 条真实运行用例出现相同非 `PASS` `reason_code`；
+    - `fast_fail_window_sec = 60`、`fast_fail_min_samples = 6`、`fast_fail_ratio = 0.80`、`fast_fail_ms = 50`：60 秒滑窗内 ≥ 80%（且至少 6 个样本）的真实运行用例在 `< 50 ms` 内非 `PASS` 结束。
+  - 例：单个上游用例失败带出 10 条 `UPSTREAM_FAILED` / 依赖链 `PRECONDITION_NOT_MET` 阻塞时，**绝不触发熔断**。
+- **熔断执行序列**：
+  1. 立即暂停派发后续用例；
+  2. 保存现场三件套（root 全屏截图 + 窗口列表 + 进程列表，同根因仅落盘 1 份）；
+  3. 调用 `StateKeeper` + `AppSessionGuard` 尝试一次状态恢复或受控重启；
+  4. 若恢复成功 → 重置连续计数器并在事件流记录 `CIRCUIT_BREAKER_RECOVERED` 后继续；
+  5. 若恢复失败 → 终止本阶段剩余受影响用例并批量归因至单一根因（`BLOCKED / RUN_ANOMALY_CIRCUIT_OPEN`），置 `result.runAnomaly = true` 与 `run_anomaly_reason`，最终结论进入 `INCOMPLETE_LOW_COVERAGE`（或存在致命环境问题时进入 `ENV_BLOCKED`）。
+
+---
+
+### 11.6 Schema 0.2 → 0.3 兼容方案与 R1–R9 零削弱保证
+
+#### 1. 旧版 Schema 0.2 报告只读兼容层（`RunResultLoader`）
+
+- 统一提供 `RunResultLoader::loadFromReportDir(reportDir, &docOut)`（供 CLI `compare` / `approve-baseline` / `select-regression` 以及 GUI `RunDocument` 历史报告加载共用）：
+  - 若 `result.json` 的 `schema_version` 为 `"0.2"`（或缺失）：
+    1. **绝不修改磁盘上的历史 `0.2` 文件**；
+    2. 在内存结构体中标注 `legacySchemaVersion = "0.2"`、`isLegacyReport = true`，GUI 与对比报告顶部显示“历史 Schema 0.2 报告（兼容读取，原报告未区分派发与业务验证）”提示；
+    3. 按兼容规则补算 `actual_execution_rate = (PASS + FAIL) / selected` 与 `effective_verification_rate` 展示值：识别 `0.2` 报告中因运行态失败被旧版误记为 `SKIP` 的用例（如 `reason_code` 为 `CLICK_TARGET_NOT_FOUND`/`WINDOW_ACTIVATE_FAILED`/`DISPLAY_CAPTURE_FAILED`/`TEXT_INPUT_FAILED`），将其留在 `selected` 分母中按定义重算（例如回放 `…ae6e3c0b` 时，`PASS=8, FAIL=0, selected=179`，首行严格显示 **实际执行 8/179（4.5%）**），同时保留原始 `0.2` 字段供审计核对；
+    4. 缺失 `capability_report`、`by_source`、`attribution` 时以显式 `"legacy_unavailable"` / 推导值填充，不填伪零。
+
+#### 2. 前六轮 R1–R9 拦截零削弱对照表（修订第 7、9 条）
+
+| 既有护栏 | Schema 0.3 升级后的兼容与加固策略 | 禁止退化底线 |
+| --- | --- | --- |
+| **R1（基线审批交叉校验与事务回滚）** | `approveBaseline()` 继续一律拒收 `FAIL`、`BLOCKED`、`DISPATCHED_UNVERIFIED`、`ENV_BLOCKED`、`INCOMPLETE`、`INCOMPLETE_LOW_COVERAGE`、`CONDITIONAL_PASS`、`run_anomaly=true` 与诊断跑；对两段编排同时核验 `static_plan_sha256`、`dynamic_plan_sha256` 与 `source_run_id` 一致性。对于含 `NOT_SUPPORTED` 的运行，默认仍拒收，**仅当显式传入 `--accept-partial-scope`** 且其余全部 `selected` 用例均 `PASS` 时允许生成**部分范围基线**（`baseline_scope="partial_scope"`），在基线清单与 `approved_baseline.json` 中显式固化 `approved_scope_case_ids` 与 `excluded_not_supported_cases`（含原因） | 无 `--accept-partial-scope` 时 100% 保持原严苛度；`DISPATCHED_UNVERIFIED`/`ENV_BLOCKED`/`INCOMPLETE_LOW_COVERAGE`/`run_anomaly` 永不放行；两段计划摘要失配必拒；写盘失败全量回滚 |
+| **R2（逐项 `MATCH_PASS` 放行门禁）** | `ParityComparator` 支持 `0.3 vs 0.3`、`0.2 vs 0.2` 及 `0.2 vs 0.3`（跨版本附 `SCHEMA_VERSION_MISMATCH_LEGACY_0_2` 提示）；`DISPATCHED_UNVERIFIED` / `NOT_SUPPORTED` / `ENV_BLOCKED` / `BLOCKED` 均归为 `INCOMPLETE_SIDE` 或 `NON_COMPARABLE`，绝不计为 `MATCH_PASS`；面对部分范围基线时，**仅在 `approved_scope_case_ids` 内判 `MATCH_PASS`**，范围外与 `NOT_SUPPORTED` 用例单独列于 `out_of_approved_scope_cases` 且**绝不算作放行** | 选中目标须全部落于批准范围内、可比且逐项 `MATCH_PASS` 才放行；共同失败仍单列 `common_fail_cases` |
+| **R3（单调时钟压测节拍器）** | `StressPacer` 起点间距与观察窗口折算逻辑完全保留；压测用例结果接入 Schema 0.3 `dispatch/verification` | 零负载/不足负载压测永不判 `PASS` |
+| **R4（关闭独立证据与剪贴板哨兵）** | F4 若走 `xclip` 粘贴输入中文，严格在 R4 关闭哨兵之前完成输入并恢复原剪贴板；R4 仍以独立关闭态证据 + 探针后重采基线验证 | 剪贴板哨兵与中文输入零串扰，旧编辑区残留仍 100% 拦截 |
+| **R5（离线回放身份/摘要/预算强门槛）** | `replay-stress` 兼容 0.2/0.3 `stress_recipe.json`；保留 64 位规范 `recipe_sha256`、`app_id`/`entry_id`/`app_build` 核验与预算 ≥ 目标数预检；两段编排下**同时核验配方的 `source_run_id` 与 `static_plan_sha256` / `dynamic_plan_sha256` 一致性**；若引用部分范围基线，仅允许回放 `approved_scope_case_ids` 内步骤；仅新增可选 `preferred_locator` 提示 | 跨应用/跨版本/缺摘要/两段计划摘要失配/篡改配方仍 0 派发阻断 |
+| **R6（变更选测与原生 Wine C 测试）** | `select-regression` 复用 `RunResultLoader` 与 `loadAndAuditStressRecipe()`，保留 `--name-status -M` 与未覆盖告警 | 未映射模块/共享核心/截断配方必触发扩大范围告警 |
+| **R7（诊断 `+relay` 时钟对齐与调用栈配对）** | 保持 `CLOCK_MONOTONIC_RAW` 对齐、仅业务进程归属与 `candidate` 保守策略 | 绝不把未对齐或异步调用提升为已证实 Wine 缺陷 |
+| **R8（产品规格身份绑定与 `spec-sync`）** | 保持应用+入口强身份绑定、SHA-256 漂移回退 `pending_review` 与全字段增量同步 | 禁止凭通用模板跨产品挂接规格 |
+| **R9（动态用例稳定 ID 与唯一语义重定位）** | `LocatorChain` 每一级（Win32 树 / OCR / SoM）均维持唯一重定位门禁，多匹配必报 `CLICK_TARGET_AMBIGUOUS`；未观察到业务变化者正式落入 Schema 0.3 的 `DISPATCHED_UNVERIFIED` | 绝不退化回历史裸坐标盲点；稳定语义 ID 与 F2 `-2` 后缀不变 |
+
+---
+
+### 11.7 GUI `RunDocument` 抽象、布局收敛与真实应用门禁
+
+1. **`RunDocument` 模型抽离（解决 `main_window.cpp` 过重与 U9 历史报告加载）**：
+   - 新增 `src/gui/models/run_document.{h,cpp}`，封装一次运行的全部只读展示数据（`RunResult`、`AppManifest` 摘要、来源统计、事件流、报告 Markdown/HTML 文本、报告目录路径、是否为历史只读报告 / Legacy 0.2 标识）。
+   - **实时运行态**（`TestRunner` 回调更新）与 **历史报告加载态**（通过“打开报告目录”或“最近运行”下拉列表读取 `~/.local/share/WineVerity/reports/*`）写入同一个 `RunDocument`，所有视图（用例树表、选中用例详情面板、摘要条、HUD、报告页、AI 工作室）统一订阅 `RunDocument` 信号，消除双套状态逻辑。
+2. **界面布局重构约束（U1–U12）**：
+   - 主窗口按 `QScreen::availableGeometry()` 的 ~90% 居中初始化，最小尺寸降至 `960×640`，内容区加 `QScrollArea` 并记忆窗口几何（U1）。
+   - 顶部 4 行配置卡仅在“用例与分级树表”页完整展开，其余 5 页折叠为单行紧凑操作条（入口、强度、开始/取消、展开开关），开始测试后自动折叠；HUD / 对比 / 回归页内部改用 `QSplitter` 保障最小可视高度（U2）。
+   - 替换不支持的 CSS 边框三角与小数边框：使用内嵌浅/深色 SVG 资源实现 `QComboBox` 下拉箭头（U3）与 `QCheckBox` 对勾（U4），所有 QSS 边框改用整数像素；移除假 macOS 红黄绿交通灯占位（U7）；修复“AI 配置”按钮省略与 tooltip（U5）、导出菜单指示符与去重（U6/U10）；用例树新增选中详情面板与可拉伸原因列（U8）；摘要条首行直显“实际执行率 · 有效验证率 · 阻塞根因 Top3”（U11）。
+   - 在 `tests/gui/test_gui_workbench.cpp` 增加 **3 分辨率（1280×800、1366×768、1920×1080）× 2 主题（浅色/深色）× 2 语言（中/英）** 的自动化布局断言与截图输出（验证无越界、关键按钮无文字截断、各页内容区达最小高度，U12），并在 Debian 10（Qt 5.11.3）与 Debian 11（Qt 5.15）双环境实图确认。
+3. **新增真实应用验收门禁（每次架构改动必跑）**：
+   - 目标机：`exe-harbor-debian11`，被测包：`microsoft-office-2024` 与 `exeharbor-bundle-microsoft-office`，被测入口：Excel 与 Word，各跑 LOW 与 HIGH 一次。
+   - 门禁指标：
+     - 报告头部展示实际执行率、有效验证率、来源三分表与阻塞根因 Top3（实际执行率首阶段门禁 ≥ 40%，逐轮提高）；
+     - `run_anomaly == false`，零“耗时 < 50 ms 且无证据却 PASS”用例；
+     - `BASE-02` 截图为主窗口而非闪屏；`TC-OFF-001` 完成中英混合 token 输入并回读一致；
+     - `deepseek-chat` 下不可定位的语义点击用例在编排期标为 `NOT_SUPPORTED` 并汇总；
+     - `exeharbor-bundle` 包可启动，或受阻时标为 `ENV_BLOCKED` 且应用 P0 缺陷数为 `0`；
+     - 同步保留既有 19/19 CTest、第四/五/六轮验收脚本、`cli-noxcb` 及 Debian 10 打包门禁全绿。
+
+### 11.8 第七轮分批实施计划（先红再修）
+
+| 批次 | 实施范围 | 先行失败测试 / 样本开关 |
+| --- | --- | --- |
+| **第零批** | **A2** 结果 Schema 0.3（含 0.2 兼容、三层分母、R1 部分范围基线与 R1/R5 双计划摘要核验）+ **A5** 四类归因与熔断器（含依赖链排除）+ **A1** 状态模型、`StateKeeper`（含对话框不掩盖）、`AppSessionGuard` + **GUI 最小适配**（`CaseTreeModel`、状态筛选框、摘要条识别 7 态与主口径，`test_gui_workbench` 同步） | 补失败单测：旧报告 `ae6e3c0b` 回放校验按定义算得 `8/179 (4.5%)`、三层分母、50 ms 无证据拦截、上游失败带 10 条依赖阻塞不触发熔断、非预期弹窗不掩盖、数据删除不判破坏性、R1 部分范围基线与双计划摘要反例、GUI 7 态适配 |
+| **第一批** | 在 A1/A2/A5 上落地 **F1–F5、F8** + **A3** 两段编排与能力预检（**F7**） | Win32 样本新增开关：自关闭热键、`--splash 3s`、中英文编辑框；确认全部先红再修复；Wine 5/10/11 验证 Unicode 输入 |
+| **第二批** | **A4** `LocatorChain`（Win32 树 → KeyTips → 离线 OCR → 视觉 SoM）+ **F6、F9–F13** | 渲染缺样本拦截单测、xattr 恢复与 `ENV_BLOCKED` 单测、真实 Wine 指纹单测、两段遥测单测 |
+| **第三批** | **U1–U12** 布局与 QSS 重构 + 抽离 GUI **`RunDocument`**（含历史报告加载） | `test_gui_workbench` 新增 3 分辨率 × 2 主题 × 2 语言文字截断与最小高度先红测试，Debian 10/11 双版本截图复核 |
+| **收口门禁** | 全量 19+ CTest、第四/五/六轮验收脚本、`cli-noxcb`、Debian 10 打包门禁、`exe-harbor-debian11` Office 2024（Excel/Word × LOW/HIGH × 双包）真实应用门禁 | 输出全部要求证据并逐项核验后汇报 |
