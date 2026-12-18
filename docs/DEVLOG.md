@@ -312,3 +312,36 @@
   - ELF 门禁校验：`wineverity`、`wineverity-cli`、`libstdc++.so.6` 最高仅要求 **`GLIBC_2.17`**，`libgcc_s.so.1` 为 **`GLIBC_2.14`**，便携包 `libxcb-*` 最高 `GLIBC_2.14`；
   - 宿主机全量 CTest 回归：**18/18 PASS**；
   - 拷贝并实机验证于本机 Debian 11 虚拟机（`exe-harbor-debian11`，`GLIBC 2.31` + `Qt 5.15.2`）：`.deb` / `.tar.gz` SHA-256 通过、`ldd` 零缺失库、`wineverity-cli probe-host` 通过、`Xvfb` 真实 X11 GUI 启动存活通过，并已生成可直接双击的 `/home/loongson/桌面/WineVerity.desktop`。
+
+---
+
+### 2026-12-18（第七轮架构重构：A1–A5、F1–F13、U1–U12 与 DeepSeek / 主动视觉探测实机闭环）
+
+- **架构设计先行（`docs/ARCHITECTURE.md` 第 11 章，commit `aca90f5`）**：
+  - 完整定义 A1 状态模型与 `StateKeeper`、A2 Schema `0.3`（动作派发与业务验证分离、三层分母 `planned`/`applicable`/`selected`、`< 50 ms` 无证据防假 PASS 守卫与旧 0.2 只读兼容重算）、A3 两段编排与 `CapabilityReport`、A4 四级 `LocatorChain`、A5 四类失败归因与滑动窗熔断，以及 9 项口径与 R1/R5 `--accept-partial-scope` / 双计划 SHA-256 修订。
+- **第零批（`0ce1542`）**：
+  - 新增 `src/core/engine/failure_attributor.{h,cpp}`、`run_health_monitor.{h,cpp}`、`state_keeper.{h,cpp}`、`src/core/report/run_result_loader.{h,cpp}`；
+  - 升级 `types.{h,cpp}`、`result_aggregator.{h,cpp}`、`report_writer.{h,cpp}`、`regression_pack.{h,cpp}`、`parity_comparator.{h,cpp}` 与 GUI 7 状态筛选/主指标摘要条；新增 `tests/unit/test_review7_batch0.cpp`。
+- **第一批（`126012b` + `6921e5f`）**：
+  - 完成 F1–F5、F8 与 A3 两段编排及 `CapabilityProbe`（`src/core/probe/capability_probe.{h,cpp}`）；
+  - 更新 DeepSeek 官方预设为 `deepseek-flash`（默认）与 `deepseek-v4-pro`（`src/core/ai/ai_gateway.cpp`），废除模型名猜测，改为纯像素 5×7 点阵 64×64 PNG 随机 4 位数字主动视觉探测（无头 `QCoreApplication` CLI 安全，遇敏感屏自动延后）；报告区分 `ai_parsed_case_count` 与 `doc_derived_case_count`，并在启用视觉时头部声明 `截图已经过 PrivacyGuard 脱敏，并上传给 <模型名>`；
+  - 新增 `tests/unit/test_review7_batch1.cpp` 与 `fixture_app.c` 实机测试开关（`--splash`、`--self-close-hotkey`、`--crash-after-clicks`、`--unicode-edit`、`--no-new-doc`）。
+- **第二批（`74d43f1` + `0a2d792`）**：
+  - 实现 A4 四级 `LocatorChain`（`src/core/probe/locator_chain.{h,cpp}`：`win32_control_tree` → 逐级核验动态置信度的 `keytips_accelerator`（带 Office 版本/语言前缀校验）→ `offline_ocr`（保留 R9 歧义拦截）→ PrivacyGuard 门控 `vision_som`）；
+  - 完成 F6（无参考基线图时渲染用例记 `BLOCKED / REFERENCE_IMAGE_MISSING`）、F9（`PreparedPackage::restoreXattrsFromDeb` 安全还原 `user.WINEREPARSE` + `--use-installed-opt` + 缺失时归因 `ENV_BLOCKED` 且 0 应用 P0 缺陷）、F10（`resolvedReadyTimeoutMs` 遵守 `office.json` 120s/3s 并区分 `READY_TIMEOUT_NO_WINDOW` / `READY_TIMEOUT_UNSTABLE_WINDOW`）、F11（`ArchProbe::resolveEffectiveWine` 区分 `effective_wine` 与 `system_wine`）、F12/F13（三来源分桶表与 `steady_baseline`/`active_operation` 两阶段遥测）；新增 `tests/unit/test_review7_batch2.cpp`。
+- **第三批（`1ce14a7` + `77b73d3`）**：
+  - 抽取 `RunDocument`（`src/gui/models/run_document.{h,cpp}`）统一实时运行与历史 0.2/0.3 报告只读加载；
+  - 修复 U1–U12：`940×620` 最小尺寸、可折叠任务配置卡（非首屏与运行态自动收起）、嵌入式高分抗锯齿 PNG 图标（`src/gui/resources/icons.qrc` + `Q_INIT_RESOURCE`，零 `libqt5svg5` 依赖）替代损坏 CSS 三角与 `1.5px` 小数边框、移除假红黄绿信号灯、树表底部增加选中用例详情/证据面板、顶部“打开报告...”与“最近运行”下拉、中英文热切换保留已加载历史报告行；
+  - 扩充 `tests/gui/test_gui_workbench.cpp`（20/20 PASS），覆盖 3 分辨率（`1280×800`、`1366×768`、`1920×1080`）× 浅/深色 × 中/英文共 12 组合全 6 页按钮无截断检查与历史 `ae6e3c0b` 只读重算校验。
+- **实机加固与验证（`f19276e`、`9e2f17d`、`4da0367`）**：
+  - 针对真实 Office 2024 实测暴露问题补齐：`control_probe.cpp` 保护原生 Win32 控件树不被跳过、`display_driver_base.cpp` 剪贴板粘贴后等待 500ms 避免过早杀死 `xclip`、`arch_probe.cpp` 反向解析 Wine 11 `lib/wine/x86_64-unix/wine-preloader` 至 `bin/wine`、`document_actions.cpp` 适配 Microsoft Office `F12`/`Ctrl+F12` 与 `.xlsx` 映射、`gui_lifecycle.cpp`/`test_runner.cpp` 排除 `winedbg` 崩溃框并清理残留进程后再重启、`cli/main.cpp` 在 `--ai-provider` 匹配已存服务商时自动保留 API Key。
+  - **跨版本 Wine 中文长文本基准（27 字 / 124 字混排）**：
+    - `xclip_paste_verified`：Wine 5.0.3（1008ms / 1018ms）、Wine 10.0（990ms / 990ms）、Wine 11.16（1033ms / 1060ms）全部 **100% 精准回读且 R4 哨兵完好**；
+    - `xtest_keysym_batched`：Wine 5/10/11 长文本耗时 2864–2899ms，但 Wine `winex11.drv` 均丢弃 `keyc2vkey==0` 的 CJK keysym，实证 `xclip_paste_verified` 为唯一可靠默认通路。
+  - **本地回归与打包门禁**：CTest **22/22 PASS**、`run_round4_phase1_acceptance.py` **7/7 PASS**、`run_round4_pilot_demo.py` **7/7 PASS**（R1–R9 零削弱）、`cli-noxcb` 编译通过、Debian 10 打包门禁通过（`max GLIBC 2.17`，`tesseract-ocr` / `tesseract-ocr-chi-sim` 保持在 `Recommends:`）。
+  - **Debian 11 (`exe-harbor-debian11`) 真实应用门禁**：
+    - `microsoft-office-2024` Excel LOW（`8/10 80.0%` 实执 / `6/10 60.0%` 有效验证）、Word LOW（`8/10 80.0%` / `6/10 60.0%`），`BASE-02` 实拍均为 `1280×800` 业务主窗口（避开 400×248 闪屏），`effective_wine_version` 准确识别为 `wine-11.16`，并真实捕获到 Wine 11.16 下 Excel/Word `TC-OFF-001` 崩溃框与受控重启续跑证据；
+    - `microsoft-office-2024` Excel HIGH（`deepseek-v4-pro` + 179 用例）：实执由旧报告 `8/179 (4.5%)` 提升至 **`44/179 (24.6%)`**（有效验证 `43/179`），编排期预过滤 **`59` 条 `NOT_SUPPORTED`**；Word HIGH（`deepseek-v4-pro`）：实执 **`39/179 (21.8%)`**（有效验证 `38/179`），预过滤 **`60` 条 `NOT_SUPPORTED`**；
+    - `microsoft-office-2024` Excel HIGH（`deepseek-flash` 多模态）：主动 64×64 视觉探测实机通过（**853 ms**，`PROBED_SUPPORTED`），实执 **`9/12 (75.0%)`** / 有效验证 **`6/12 (50.0%)`**，报告头部输出 `截图已经过 PrivacyGuard 脱敏，并上传给 deepseek-flash`；
+    - `exeharbor-bundle-microsoft-office` Excel/Word 的 LOW 与 HIGH 共 4 组全部准确判 **`ENV_BLOCKED`（`WINE_REPARSE_XATTR_MISSING`），去重应用缺陷 0**；
+    - Debian 11 实拍 12 组合 GUI 截图（3 分辨率 × 浅/深 × 中/英）与加载真实历史 0.2 报告 `ae6e3c0b`（重算 `8/179 (4.5%)`、`INCOMPLETE_LOW_COVERAGE`）全部目视验收无截断无错位。
