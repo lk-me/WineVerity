@@ -1069,6 +1069,12 @@ void TestGuiWorkbench::testReview7Batch3_RunDocumentAndHistoricalReportLoading()
     QVERIFY(win.runDocument().isHistorical);
     QVERIFY(win.runDocument().outcome.result.isLegacyReport);
     QCOMPARE(win.caseTreeModel()->totalCaseCount(), 179);
+    // Regression: switching UI language while viewing a historical report MUST NOT wipe the case tree!
+    wv::I18n::instance().setLanguage(wv::UiLanguage::EnUS);
+    QCOMPARE(win.caseTreeModel()->totalCaseCount(), 179);
+    QVERIFY2(win.summaryBannerText().contains(QStringLiteral("Legacy 0.2 Recalculated")), qPrintable(win.summaryBannerText()));
+    wv::I18n::instance().setLanguage(wv::UiLanguage::ZhCN);
+    QCOMPARE(win.caseTreeModel()->totalCaseCount(), 179);
     const QString legacyBanner = win.summaryBannerText();
     QVERIFY2(legacyBanner.contains(QStringLiteral("8/179")), qPrintable(legacyBanner));
     QVERIFY2(legacyBanner.contains(QStringLiteral("4.5%")), qPrintable(legacyBanner));

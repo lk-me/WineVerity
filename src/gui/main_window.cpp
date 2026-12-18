@@ -509,9 +509,10 @@ void MainWindow::setupUi() {
     m_treeView->setMinimumHeight(140);
     // U8: Cap Name column & make Reason/Evidence column stretchable so it is NEVER clipped off-screen!
     m_treeView->header()->setStretchLastSection(true);
-    m_treeView->header()->setSectionResizeMode(CaseTreeModel::ColId, QHeaderView::ResizeToContents);
+    m_treeView->header()->setSectionResizeMode(CaseTreeModel::ColId, QHeaderView::Interactive);
+    m_treeView->setColumnWidth(CaseTreeModel::ColId, 145);
     m_treeView->header()->setSectionResizeMode(CaseTreeModel::ColName, QHeaderView::Interactive);
-    m_treeView->setColumnWidth(CaseTreeModel::ColName, 250);
+    m_treeView->setColumnWidth(CaseTreeModel::ColName, 195);
     m_treeView->header()->setSectionResizeMode(CaseTreeModel::ColSeverity, QHeaderView::ResizeToContents);
     m_treeView->header()->setSectionResizeMode(CaseTreeModel::ColRequired, QHeaderView::ResizeToContents);
     m_treeView->header()->setSectionResizeMode(CaseTreeModel::ColSource, QHeaderView::ResizeToContents);
@@ -902,7 +903,12 @@ void MainWindow::retranslateUi() {
     m_chkRequiredOnly->setText(trBi("仅看必测", "Required Only"));
     m_editSearch->setPlaceholderText(trBi("搜索用例 ID / 名称 / 原因码...", "Filter by Case ID / name / reason..."));
 
-    onIntensityOrAiChanged();
+    if (m_hasOutcome) {
+        if (m_treeModel) m_treeModel->refreshTranslations();
+        updateStartButtonState();
+    } else {
+        onIntensityOrAiChanged();
+    }
     updateCompactConfigSummary();
     refreshRecentRunsList();
     updateEmptyPlaceholders();
