@@ -98,6 +98,10 @@ add_library(wineverity-core STATIC
     parity/image_diff.cpp
     parity/parity_comparator.h
     parity/parity_comparator.cpp
+    windows/windows_target_adapter.h
+    windows/windows_target_adapter.cpp
+    windows/windows_replay_runner.h
+    windows/windows_replay_runner.cpp
 )
 
 target_include_directories(wineverity-core PUBLIC

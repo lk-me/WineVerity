@@ -4,6 +4,8 @@ add_library(wineverity-drivers STATIC
     display/xvfb_display_driver.cpp
     display/xephyr_display_driver.h
     display/xephyr_display_driver.cpp
+    vnc/rfb_client.h
+    vnc/rfb_client.cpp
 )
 
 target_include_directories(wineverity-drivers PUBLIC
@@ -13,6 +15,7 @@ target_include_directories(wineverity-drivers PUBLIC
 target_link_libraries(wineverity-drivers PUBLIC
     Qt5::Core
     Qt5::Gui
+    Qt5::Network
 )
 
 if(WINEVERITY_ENABLE_XCB)

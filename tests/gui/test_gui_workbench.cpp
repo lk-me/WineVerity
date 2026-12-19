@@ -13,6 +13,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMenu>
+#include <QPainter>
 #include <QPixmap>
 #include <QProcess>
 #include <QTemporaryDir>
@@ -42,6 +43,7 @@ private slots:
     void testReview7Batch0SevenStatesAndPrimaryMetrics();
     void testReview7Batch3_LayoutAndQssRegressionMatrix();
     void testReview7Batch3_RunDocumentAndHistoricalReportLoading();
+    void testM3_SideBySideDiffAndWindowsReplayPanel();
 };
 
 void TestGuiWorkbench::testBilingualHotSwitching() {
@@ -1122,6 +1124,114 @@ void TestGuiWorkbench::testReview7Batch3_RunDocumentAndHistoricalReportLoading()
     QVERIFY2(detailTxt.contains(QStringLiteral("assets/tc_off_001.png")), qPrintable(detailTxt));
 
     qunsetenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG");
+}
+
+void TestGuiWorkbench::testM3_SideBySideDiffAndWindowsReplayPanel() {
+    QTemporaryDir td;
+    QVERIFY(td.isValid());
+
+    auto writeVisualRun = [&](const QString &name, const QString &platform, const QColor &boxColor) -> QString {
+        const QString dir = td.filePath(name);
+        QString err;
+        if (!wv::ReportWriter::ensureReportTree(dir, &err)) return {};
+        QImage img(320, 200, QImage::Format_RGB32);
+        img.fill(QColor(245, 247, 250));
+        {
+            QPainter p(&img);
+            p.fillRect(0, 0, 320, 30, QColor(36, 90, 175));
+            p.fillRect(30, 60, 140, 60, boxColor);
+        }
+        const QString shotRel = QStringLiteral("assets/screenshots/base02.png");
+        img.save(dir + QLatin1Char('/') + shotRel, "PNG");
+
+        wv::RunResult r;
+        r.schemaVersion = QStringLiteral("0.3");
+        r.runId = name;
+        r.entryId = QStringLiteral("m3-demo-app");
+        r.targetPlatform = platform;
+        r.executionMode = (platform == QLatin1String("WINDOWS")) ? QStringLiteral("windows_replay") : QStringLiteral("standard_low");
+        r.manifest.inputSha256 = QStringLiteral("aabbccddeeff0011");
+        r.plan.appProfile = QStringLiteral("PROFILE_UTILITY_TOOL");
+        r.plan.templateVersion = QStringLiteral("0.2");
+        r.telemetry.firstReadyMs = 900;
+
+        wv::TestCaseSpec spec;
+        spec.caseId = QStringLiteral("BASE-02");
+        spec.name = QStringLiteral("Ready");
+        spec.severity = wv::Severity::P0;
+        spec.platforms = QStringList{QStringLiteral("WINE"), QStringLiteral("WINDOWS")};
+        r.plan.cases = {spec};
+
+        wv::CaseResult cr;
+        cr.caseId = QStringLiteral("BASE-02");
+        cr.name = QStringLiteral("Ready");
+        cr.severity = wv::Severity::P0;
+        cr.status = wv::CaseStatus::Pass;
+        cr.dispatchStatus = wv::DispatchStatus::Dispatched;
+        cr.verificationStatus = wv::VerificationStatus::Verified;
+        cr.businessAssertionVerified = true;
+        cr.assertionsPassed = 1;
+        cr.evidencePaths = QStringList{shotRel};
+        r.cases = {cr};
+        r.summary = wv::ResultAggregator::aggregate(r);
+        if (!wv::ReportWriter::publish(dir, r, &err)) return {};
+        return dir;
+    };
+
+    const QString dirWine = writeVisualRun(QStringLiteral("m3-wine"), QStringLiteral("WINE"), QColor(45, 160, 85));
+    const QString dirWin = writeVisualRun(QStringLiteral("m3-win"), QStringLiteral("WINDOWS"), QColor(215, 75, 65));
+    QVERIFY(!dirWine.isEmpty() && !dirWin.isEmpty());
+
+    class GuiMockIp5Transport final : public wv::IAiTransport {
+    public:
+        bool checkHealth(const wv::AiConfig &, QString *, const std::atomic<bool> *) override { return true; }
+        bool listModels(const wv::AiConfig &, QStringList *, QString *, const std::atomic<bool> *) override { return true; }
+        wv::AiRawResponse chatCompletion(const wv::AiConfig &, const QString &, const QString &, const QString &,
+                                         const QByteArray &, const std::atomic<bool> *) override {
+            wv::AiRawResponse r;
+            r.ok = true;
+            r.content = QStringLiteral(
+                "{\"summary\":\"Detected green vs red panel color difference between Wine and Windows.\","
+                "\"environment_differences\":[\"WINE vs WINDOWS\"],"
+                "\"layout_differences\":[\"Box color delta at (30,60)\"],"
+                "\"suspected_compat_gaps\":[],\"recommended_checks\":[\"Verify theme palette\"]}");
+            return r;
+        }
+    };
+
+    wv::AiConfig aiCfg;
+    aiCfg.enabled = true;
+    aiCfg.endpoint = QStringLiteral("https://mock.local/v1");
+    aiCfg.model = QStringLiteral("deepseek-flash");
+    wv::AiGateway gw(aiCfg, std::make_shared<GuiMockIp5Transport>());
+
+    wv::MainWindow win(QStringLiteral(WV_SOURCE_DIR) + QStringLiteral("/profiles"));
+    win.resize(1280, 800);
+    win.show();
+    win.selectWorkspacePage(3, false);
+    win.parityWidget()->setRunDirs(dirWine, dirWin);
+
+    QString err;
+    QVERIFY2(win.parityWidget()->runComparisonNow(&err, &gw), qPrintable(err));
+    const wv::ComparisonReport &rep = win.parityWidget()->lastReport();
+    QVERIFY(rep.crossPlatformMode);
+    QCOMPARE(rep.platformA, QStringLiteral("WINE"));
+    QCOMPARE(rep.platformB, QStringLiteral("WINDOWS"));
+    QVERIFY(rep.visualComparable);
+    QVERIFY(rep.aiDiffAnalysis.value(QLatin1String("ok")).toBool());
+
+    // Verify 3-panel Side-by-Side + IP-5 box are populated and adapter config defaults cleanly
+    const auto winCfg = win.parityWidget()->currentWindowsConfig();
+    QCOMPARE(wv::toString(winCfg.adapterType), QStringLiteral("direct_vnc"));
+    QCOMPARE(winCfg.vncPort, quint16(5900));
+
+    bool sawIp5Box = false;
+    for (QPlainTextEdit *ed : win.parityWidget()->findChildren<QPlainTextEdit *>()) {
+        if (ed->isVisible() && ed->toPlainText().contains(QStringLiteral("green vs red"))) {
+            sawIp5Box = true;
+        }
+    }
+    QVERIFY2(sawIp5Box, "IP-5 advisory box was not shown/populated in ParityCompareWidget");
 }
 
 QTEST_MAIN(TestGuiWorkbench)

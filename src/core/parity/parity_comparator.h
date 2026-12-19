@@ -1,11 +1,14 @@
 #pragma once
 
+#include "ai/ai_gateway.h"
 #include "parity/image_diff.h"
 
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
 #include <QString>
+
+#include <atomic>
 
 namespace wv {
 
@@ -24,17 +27,23 @@ struct CaseComparisonItem {
     QString visualNonComparableReason;
     double visualSsim = 0.0;
     double visualDiffRatio = 0.0;
+    int visualHamming = -1;
+    QString screenshotAPath;
+    QString screenshotBPath;
     QString diffImageRelPath;
 
     QJsonObject toJson() const;
 };
 
 struct ComparisonReport {
-    QString schemaVersion = QStringLiteral("0.2");
+    QString schemaVersion = QStringLiteral("0.3");
     QString runIdA;
     QString runIdB;
     QString reportDirA;
     QString reportDirB;
+    QString platformA;
+    QString platformB;
+    bool crossPlatformMode = false;
     QString envSummaryA;
     QString envSummaryB;
 
@@ -60,6 +69,7 @@ struct ComparisonReport {
     QString regressionGateReason;
 
     QJsonObject performanceComparison;
+    QJsonObject aiDiffAnalysis; // IP-5 advisory cross-platform diff analysis (read-only)
     QList<CaseComparisonItem> cases;
 
     QJsonObject toJson() const;
@@ -73,7 +83,9 @@ public:
                             ComparisonReport *reportOut,
                             QString *errorOut,
                             bool allowLegacyUnmarked = false,
-                            const QStringList &selectedCaseIds = {});
+                            const QStringList &selectedCaseIds = {},
+                            AiGateway *aiGateway = nullptr,
+                            const std::atomic<bool> *cancelFlag = nullptr);
 
     static QString renderMarkdown(const ComparisonReport &report);
 };

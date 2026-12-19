@@ -418,6 +418,7 @@ QJsonObject RunResult::toJson() const {
         {"finished_at", finishedAtIso},
         {"duration_ms", durationMs},
         {"display_mode", displayMode},
+        {"target_platform", targetPlatform},
         {"intensity", toString(intensity)},
         {"ai_enabled", aiEnabled},
         {"ai_model", aiModel},

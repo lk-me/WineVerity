@@ -436,3 +436,32 @@
 | Excel HIGH (`173`) | `mo24_excel_high_flash_v4_doc` (`50174eb6`) | `FAIL` | `22/173 (12.7%)` | `10/173 (5.8%)` | `10/12/150/0/1/0` | **未通过（<40%）** | `SESSION_UNOBSERVABLE` 由 150 降至 **0**；随后实机触发 4 次 Wine 11.16 `APP_CRASH` 耗尽 2 次重启额度 |
 
 - **宿主机回归与分支合入**：CTest **23/23 PASS**（含 `test_review7_followup` 14/14 PASS）、`build/cli-noxcb` 通过、Debian 10 打包门禁通过（`max GLIBC 2.17`）。将 `review7-base` 合并至 `main` 并推送至 `origin/main`。
+
+---
+
+### 2026-12-19（M3 里程碑：Windows VNC / QEMU / VirtualBox / VMware 自动复测、IP-5 AI 差异分析与三联并排 Diff 视图）
+
+严格对齐 `docs/ARCHITECTURE.md` §4.7、§5.1（IP-5）与 §9.1 完成 M3 跨平台对比复测闭环，保持零外部新增共享库依赖与 Debian 10 `GLIBC <= 2.28` 兼容：
+
+- **纯 Qt5 RFB 3.8 客户端（`src/drivers/vnc/rfb_client.{h,cpp}`）**：
+  - 基于 `QTcpSocket` 实现 RFB 3.3/3.7/3.8 握手、SecurityType `None(1)` 与 `VncAuth(2)`（内置 RFC 6143 位反转密钥 56-bit DES ECB 加密，零 OpenSSL / `libvncclient` 依赖）、`Raw` / `CopyRect` / `DesktopSize(-223)` 帧缓冲解码与防整数溢出矩形边界校验、`PointerEvent`、`KeyEvent` 组合键及 `ClientCutText`；
+  - 实测与真实 `Xvfb + x11vnc` 互通抓帧与键鼠下发通过。
+- **四类 Windows 目标适配器（`src/core/windows/windows_target_adapter.{h,cpp}`）**：
+  - `DirectVncAdapter`（纯 RFB 交互桌面 + 可选 `wv-win-agent` HTTP 探测，纯视觉模式明确声明 `process_telemetry=false`，绝不伪造进程指标）；
+  - `QemuAdapter`（Unix Socket / TCP `QMP` JSON-RPC 握手、`query-status` 与带字符集校验的 `loadvm` 快照恢复 + `QGA` `guest-ping` / 分块 Base64 `guest-file-*` 文件收发 / `guest-exec` + RFB VNC）；
+  - `VirtualBoxAdapter`（`VBoxManage showvminfo / snapshot restore / guestcontrol copyto|copyfrom|start` + RFB VNC）；
+  - `VmwareAdapter`（`vmrun listSnapshots / revertToSnapshot / copyFileFromHostToGuest|GuestToHost / runProgramInGuest` + RFB VNC）。
+- **独立 Windows 复测引擎（`src/core/windows/windows_replay_runner.{h,cpp}`）**：
+  - 严格只读加载源 Wine 报告（校验源包 SHA-256，默认拒绝摘要不符的同版本回放，原 Wine 报告字节级不可变）；
+  - 在独立目录发布 Schema `0.3` 报告（`target_platform=WINDOWS`，`execution_mode=windows_replay`，经 `ReportWriter::publish` 原子发布）；Wine 专属沙箱或缺失 `process_telemetry` 的用例诚实记 `NOT_SUPPORTED` / `BLOCKED`，交互与渲染用例按 Review-7 语义规则执行真实视觉差分验证；
+  - 同步补齐 `RunResult::toJson()` 与 `RunResultLoader::loadFromJson()` 的 `target_platform` 与完整 `plan.cases` / `thresholds` 无损往返。
+- **IP-5 跨平台 AI 差异分析与对比引擎升级（`src/core/ai/ai_gateway.{h,cpp}` + `src/core/parity/parity_comparator.{h,cpp}`）**：
+  - 新增 `AiGateway::analyzeCrossPlatformDiff`（支持 VLM 三联截图输入并在纯文本模型/隐私受限时回退文本分析，严格 `advisory_only=true`，绝不篡改确定性可比性、SSIM 或发布门禁判定）；
+  - `ParityComparator::compareRuns` 放行 `windows_replay <-> standard_low/high` 跨平台对比，保留完整 R1/R2/R5/T3 规则校验，记录 `platform_a/b`、`cross_platform_mode`、成对 `screenshot_a/b`、`visual_hamming` 与 `ai_diff_analysis`（Markdown 新增第 3 节 IP-5 解释）。
+- **CLI 与 GUI 完整接入**：
+  - `src/cli/main.cpp`：新增 `wineverity-cli windows-replay <wine_report_dir> ...` 子命令并为 `compare` 增加 `--ai` IP-5 选项；
+  - `src/gui/widgets/parity_compare_widget.{h,cpp}`：升级为 **三联并排视觉 Diff 视图**（`运行 A | 运行 B | 差异热力图`，支持三联 / 左右 / 仅热力图三种模式、SSIM/像素差异/pHash 指标条与 IP-5 只读解释框）并内置可折叠的 **Windows VM / VNC 复测配置面板**（后台异步预检与一键复测对比，`QPointer` + 析构线程等待防悬空指针）。
+- **验证与打包**：
+  - 新增 `tests/unit/test_m3_windows_parity.cpp`（7/7 PASS，覆盖真实 TCP VncAuth + 越界矩形拒绝、真实 Unix QMP+QGA+VNC、VirtualBox/VMware CLI、完整 WindowsReplayRunner+IP-5+原报告零修改校验、以及真实 `Xvfb + x11vnc` 互通）；
+  - `tests/gui/test_gui_workbench.cpp` 新增 `testM3_SideBySideDiffAndWindowsReplayPanel`（21/21 PASS，3 分辨率 × 浅/深 × 中/英全 6 页按钮零截断）；
+  - 全量 CTest **24/24 PASS**、`build/cli-noxcb` 通过、Debian 10 打包门禁通过（`max GLIBC 2.17`，零新增外部运行时库依赖）。

@@ -149,6 +149,9 @@ void MainWindow::setAiConfig(const AiConfig &cfg) {
     if (m_aiStudioWidget) {
         m_aiStudioWidget->setAiSettings(m_chkAiEnabled && m_chkAiEnabled->isChecked(), m_aiConfig);
     }
+    if (m_parityWidget) {
+        m_parityWidget->setAiConfig(m_aiConfig);
+    }
 }
 
 void MainWindow::setReportBaseDirForTesting(const QString &dir) {
@@ -635,6 +638,7 @@ void MainWindow::setupUi() {
 
     // Page 3: Cross-Environment Parity Compare
     m_parityWidget = new ParityCompareWidget(m_stack);
+    m_parityWidget->setAiConfig(m_aiConfig);
 
     // Page 4: Product Specs, Regression Pack, Fixed Stress & Wine Trace
     m_regSpecWidget = new RegressionSpecWidget(m_stack);

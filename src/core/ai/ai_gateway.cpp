@@ -552,6 +552,22 @@ QJsonObject AiDiagnosticReport::toJson() const {
     };
 }
 
+QJsonObject AiDiffAnalysis::toJson() const {
+    return QJsonObject{
+        {"ok", ok},
+        {"used_vision", usedVision},
+        {"advisory_only", advisoryOnly},
+        {"model_used", modelUsed},
+        {"analyzed_case_id", analyzedCaseId},
+        {"reason_code", reasonCode},
+        {"summary", summary},
+        {"environment_differences", toJsonStringArray(environmentDifferences)},
+        {"layout_differences", toJsonStringArray(layoutDifferences)},
+        {"suspected_compat_gaps", toJsonStringArray(suspectedCompatGaps)},
+        {"recommended_checks", toJsonStringArray(recommendedChecks)},
+    };
+}
+
 bool HttpAiTransport::listModels(const AiConfig &cfg,
                                  QStringList *modelsOut,
                                  QString *detailOut,
@@ -1263,6 +1279,86 @@ AiVisualReview AiGateway::reviewVisualKeyframe(const QImage &frame,
     rev.ok = true;
     rev.detail = QStringLiteral("IP-4 advisory review returned %1 finding(s)").arg(rev.findings.size());
     return rev;
+}
+
+AiDiffAnalysis AiGateway::analyzeCrossPlatformDiff(const QJsonObject &redactedComparisonSummary,
+                                                   const QImage &sideBySideDiffImage,
+                                                   const QString &caseId,
+                                                   const std::atomic<bool> *cancelFlag) {
+    AiDiffAnalysis out;
+    out.advisoryOnly = true;
+    out.analyzedCaseId = caseId;
+    if (!m_config.enabled) {
+        out.reasonCode = QStringLiteral("AI_DISABLED");
+        out.summary = QStringLiteral("AI disabled; IP-5 cross-platform diff analysis skipped");
+        return out;
+    }
+
+    const QJsonObject safeSummary = PrivacyGuard::redactJson(redactedComparisonSummary);
+    const QString summaryJson = QString::fromUtf8(QJsonDocument(safeSummary).toJson(QJsonDocument::Compact)).left(6000);
+
+    bool useVision = false;
+    QByteArray pngBytes;
+    if (!sideBySideDiffImage.isNull() && m_config.shouldSendVisionImage() && !m_sessionVisionUnsupported) {
+        const PrivacyCheckResult priv = PrivacyGuard::checkScreenContext(caseId, nullptr, summaryJson.left(500));
+        if (priv.safeToSend) {
+            pngBytes = encodeImageToPng(sideBySideDiffImage);
+            useVision = !pngBytes.isEmpty();
+        } else {
+            out.reasonCode = QStringLiteral("PRIVACY_REDACTED_TEXT_FALLBACK");
+        }
+    }
+    out.usedVision = useVision;
+    out.modelUsed = useVision
+        ? (m_config.visionModel.isEmpty() ? m_config.model : m_config.visionModel)
+        : m_config.model;
+
+    const QString systemPrompt = QStringLiteral(
+        "You are WineVerity IP-5 Cross-Platform Diff Analyst (advisory only). Compare Run A and Run B "
+        "metrics/statuses%1 without altering deterministic verdicts or claiming unverified Wine bugs. "
+        "Output ONLY JSON: "
+        "{\"summary\":\"...\",\"environment_differences\":[],\"layout_differences\":[],"
+        "\"suspected_compat_gaps\":[],\"recommended_checks\":[]}.")
+        .arg(useVision ? QStringLiteral(" and the aligned 3-panel screenshot (Run A | Run B | Diff Heatmap)")
+                       : QString());
+    const QString userPrompt = QStringLiteral("Target Case: %1\nComparison Summary:\n%2\n")
+                                   .arg(caseId.isEmpty() ? QStringLiteral("OVERALL") : caseId, summaryJson);
+
+    QJsonObject parsed;
+    bool schemaOk = false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const AiRawResponse raw = invokeWithBudget(useVision, systemPrompt, userPrompt, pngBytes, cancelFlag);
+        if (!raw.ok) {
+            // If vision call was rejected as text-only, cleanly fall back to text-only IP-5 once
+            if (useVision && (raw.errorCode == QLatin1String("AI_VISION_UNSUPPORTED") || m_sessionVisionUnsupported)) {
+                useVision = false;
+                pngBytes.clear();
+                out.usedVision = false;
+                out.modelUsed = m_config.model;
+                continue;
+            }
+            out.reasonCode = raw.errorCode;
+            out.summary = raw.errorDetail;
+            return out;
+        }
+        if (extractJsonObject(raw.content, &parsed) && parsed.contains(QLatin1String("summary"))) {
+            schemaOk = true;
+            break;
+        }
+    }
+    if (!schemaOk) {
+        out.reasonCode = QStringLiteral("AI_SCHEMA_INVALID");
+        out.summary = QStringLiteral("IP-5 diff analysis output failed JSON schema validation");
+        return out;
+    }
+
+    out.ok = true;
+    out.summary = parsed.value(QLatin1String("summary")).toString();
+    out.environmentDifferences = fromJsonStringArray(parsed.value(QLatin1String("environment_differences")).toArray());
+    out.layoutDifferences = fromJsonStringArray(parsed.value(QLatin1String("layout_differences")).toArray());
+    out.suspectedCompatGaps = fromJsonStringArray(parsed.value(QLatin1String("suspected_compat_gaps")).toArray());
+    out.recommendedChecks = fromJsonStringArray(parsed.value(QLatin1String("recommended_checks")).toArray());
+    return out;
 }
 
 AiDiagnosticReport AiGateway::diagnoseFailures(const QJsonObject &redactedRunSummary,

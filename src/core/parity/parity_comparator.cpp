@@ -242,6 +242,9 @@ QJsonObject CaseComparisonItem::toJson() const {
         {"visual_non_comparable_reason", visualNonComparableReason},
         {"visual_ssim", visualComparable ? QJsonValue(visualSsim) : QJsonValue(QJsonValue::Null)},
         {"visual_diff_ratio", visualComparable ? QJsonValue(visualDiffRatio) : QJsonValue(QJsonValue::Null)},
+        {"visual_hamming", visualComparable ? QJsonValue(visualHamming) : QJsonValue(QJsonValue::Null)},
+        {"screenshot_a", screenshotAPath},
+        {"screenshot_b", screenshotBPath},
         {"diff_image", diffImageRelPath},
     };
 }
@@ -255,6 +258,9 @@ QJsonObject ComparisonReport::toJson() const {
         {"run_id_b", runIdB},
         {"report_dir_a", reportDirA},
         {"report_dir_b", reportDirB},
+        {"platform_a", platformA},
+        {"platform_b", platformB},
+        {"cross_platform_mode", crossPlatformMode},
         {"env_summary_a", envSummaryA},
         {"env_summary_b", envSummaryB},
         {"functional_comparable", functionalComparable},
@@ -284,6 +290,9 @@ QJsonObject ComparisonReport::toJson() const {
     if (!schemaCompatibilityNotice.isEmpty()) {
         obj.insert(QStringLiteral("schema_compatibility_notice"), schemaCompatibilityNotice);
     }
+    if (!aiDiffAnalysis.isEmpty()) {
+        obj.insert(QStringLiteral("ai_diff_analysis"), aiDiffAnalysis);
+    }
     return obj;
 }
 
@@ -293,7 +302,9 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
                                    ComparisonReport *reportOut,
                                    QString *errorOut,
                                    bool allowLegacyUnmarked,
-                                   const QStringList &selectedCaseIds) {
+                                   const QStringList &selectedCaseIds,
+                                   AiGateway *aiGateway,
+                                   const std::atomic<bool> *cancelFlag) {
     if (reportOut) *reportOut = ComparisonReport{};
     if (errorOut) errorOut->clear();
 
@@ -324,6 +335,9 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
     rep.runIdB = resB.value(QLatin1String("run_id")).toString();
     rep.reportDirA = QFileInfo(reportDirA).absoluteFilePath();
     rep.reportDirB = QFileInfo(reportDirB).absoluteFilePath();
+    rep.platformA = resA.value(QLatin1String("target_platform")).toString(QStringLiteral("WINE"));
+    rep.platformB = resB.value(QLatin1String("target_platform")).toString(QStringLiteral("WINE"));
+    rep.crossPlatformMode = (rep.platformA.compare(rep.platformB, Qt::CaseInsensitive) != 0);
     rep.envSummaryA = envOneLine(resA);
     rep.envSummaryB = envOneLine(resB);
 
@@ -365,9 +379,14 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
     }
     const QString modeA = resA.value(QLatin1String("execution_mode")).toString();
     const QString modeB = resB.value(QLatin1String("execution_mode")).toString();
+    auto isCrossPlatformReplayPair = [](const QString &a, const QString &b) {
+        return (a == QLatin1String("windows_replay") && (b == QLatin1String("standard_low") || b == QLatin1String("standard_high")))
+            || (b == QLatin1String("windows_replay") && (a == QLatin1String("standard_low") || a == QLatin1String("standard_high")));
+    };
     if (!modeA.isEmpty() && !modeB.isEmpty() && modeA != modeB
         && !(modeA == QLatin1String("fixed_stress_replay") && modeB == QLatin1String("standard_high"))
-        && !(modeB == QLatin1String("fixed_stress_replay") && modeA == QLatin1String("standard_high"))) {
+        && !(modeB == QLatin1String("fixed_stress_replay") && modeA == QLatin1String("standard_high"))
+        && !isCrossPlatformReplayPair(modeA, modeB)) {
         nonCompReasons.append(QStringLiteral("EXECUTION_MODE_MISMATCH (%1 vs %2)").arg(modeA, modeB));
     }
     const bool traceA = resA.value(QLatin1String("trace_enabled")).toBool(false);
@@ -438,6 +457,29 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
     // Prepare output directory (independent from original reports so originals are NEVER overwritten)
     if (valA.isLegacyUnmarked || valB.isLegacyUnmarked) {
         rep.attributionNote += QStringLiteral(" [Legacy unmarked archive mode enabled; verify archive integrity manually.]");
+    }
+
+    // M3 IP-5: Optional advisory AI cross-platform diff analysis (STRICTLY read-only; NEVER mutates verdicts!)
+    if (aiGateway && aiGateway->config().enabled) {
+        QString targetCase = rep.firstDivergenceCaseId;
+        QImage diffImg;
+        double lowestSsim = 2.0;
+        for (const auto &c : rep.cases) {
+            if (!c.diffImageRelPath.isEmpty() && !outputDir.isEmpty()) {
+                if (c.caseId == targetCase) {
+                    diffImg = QImage(outputDir + QLatin1Char('/') + c.diffImageRelPath);
+                    break;
+                }
+                if (c.visualComparable && c.visualSsim < lowestSsim) {
+                    lowestSsim = c.visualSsim;
+                    if (targetCase.isEmpty()) targetCase = c.caseId;
+                    diffImg = QImage(outputDir + QLatin1Char('/') + c.diffImageRelPath);
+                }
+            }
+        }
+        const AiDiffAnalysis ip5 = aiGateway->analyzeCrossPlatformDiff(
+            rep.toJson(), diffImg, targetCase, cancelFlag);
+        rep.aiDiffAnalysis = ip5.toJson();
     }
 
     if (!outputDir.isEmpty()) {
@@ -566,19 +608,22 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
         // Visual comparison when both sides have screenshot evidence and case rules are equivalent
         const QString evA = firstImageEvidence(oA);
         const QString evB = firstImageEvidence(oB);
+        if (!evA.isEmpty()) item.screenshotAPath = QFileInfo(reportDirA + QLatin1Char('/') + evA).absoluteFilePath();
+        if (!evB.isEmpty()) item.screenshotBPath = QFileInfo(reportDirB + QLatin1Char('/') + evB).absoluteFilePath();
         if (!item.ruleComparable) {
             item.visualComparable = false;
             item.visualNonComparableReason = !runLevelComparable
                 ? nonCompReasons.join(QStringLiteral("; "))
                 : QStringLiteral("CASE_RULE_MISMATCH (%1)").arg(item.ruleDiffs.join(QStringLiteral(", ")));
         } else if (!evA.isEmpty() && !evB.isEmpty()) {
-            const QImage imgA(reportDirA + QLatin1Char('/') + evA);
-            const QImage imgB(reportDirB + QLatin1Char('/') + evB);
+            const QImage imgA(item.screenshotAPath);
+            const QImage imgB(item.screenshotBPath);
             const ImageDiffResult diff = ImageDiff::compare(imgA, imgB);
             if (diff.comparable) {
                 item.visualComparable = true;
                 item.visualSsim = diff.ssim;
                 item.visualDiffRatio = diff.pixelDiffRatio;
+                item.visualHamming = diff.hammingDistance;
                 comparableVisualCount += 1;
                 if (!outputDir.isEmpty() && !diff.diffHeatmap.isNull()) {
                     const QString rel = QStringLiteral("diff_images/%1_diff.png").arg(cid);
@@ -687,6 +732,29 @@ bool ParityComparator::compareRuns(const QString &reportDirA,
         rep.attributionNote += QStringLiteral(" [Legacy unmarked archive mode enabled; verify archive integrity manually.]");
     }
 
+    // M3 IP-5: Optional advisory AI cross-platform diff analysis (STRICTLY read-only; NEVER mutates verdicts!)
+    if (aiGateway && aiGateway->config().enabled) {
+        QString targetCase = rep.firstDivergenceCaseId;
+        QImage diffImg;
+        double lowestSsim = 2.0;
+        for (const auto &c : rep.cases) {
+            if (!c.diffImageRelPath.isEmpty() && !outputDir.isEmpty()) {
+                if (c.caseId == targetCase) {
+                    diffImg = QImage(outputDir + QLatin1Char('/') + c.diffImageRelPath);
+                    break;
+                }
+                if (c.visualComparable && c.visualSsim < lowestSsim) {
+                    lowestSsim = c.visualSsim;
+                    if (targetCase.isEmpty()) targetCase = c.caseId;
+                    diffImg = QImage(outputDir + QLatin1Char('/') + c.diffImageRelPath);
+                }
+            }
+        }
+        const AiDiffAnalysis ip5 = aiGateway->analyzeCrossPlatformDiff(
+            rep.toJson(), diffImg, targetCase, cancelFlag);
+        rep.aiDiffAnalysis = ip5.toJson();
+    }
+
     if (!outputDir.isEmpty()) {
         QFile jf(outputDir + QStringLiteral("/comparison_result.json"));
         if (!jf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -746,6 +814,29 @@ QString ParityComparator::renderMarkdown(const ComparisonReport &report) {
                        ssimCell, c.diffImageRelPath.isEmpty() ? QStringLiteral("-") : c.diffImageRelPath);
     }
     md += QLatin1Char('\n');
+    if (!report.aiDiffAnalysis.isEmpty()) {
+        const QJsonObject &ai = report.aiDiffAnalysis;
+        md += QStringLiteral("## 3. AI 跨平台差异分析（IP-5，仅供参考，不改变确定性判定）\n\n");
+        md += QStringLiteral("- **分析状态**：`%1` | **使用视觉**：`%2` | **模型**：`%3` | **分析用例**：`%4`\n")
+                  .arg(ai.value(QLatin1String("ok")).toBool() ? QStringLiteral("OK") : QStringLiteral("SKIPPED_OR_FAILED"),
+                       ai.value(QLatin1String("used_vision")).toBool() ? QStringLiteral("true") : QStringLiteral("false"),
+                       ai.value(QLatin1String("model_used")).toString(QStringLiteral("-")),
+                       ai.value(QLatin1String("analyzed_case_id")).toString(QStringLiteral("OVERALL")));
+        md += QStringLiteral("- **摘要**：%1\n").arg(ai.value(QLatin1String("summary")).toString());
+        auto emitBullets = [&](const QString &title, const QString &key) {
+            const QJsonArray arr = ai.value(key).toArray();
+            if (arr.isEmpty()) return;
+            md += QStringLiteral("- **%1**：\n").arg(title);
+            for (const QJsonValue &v : arr) {
+                md += QStringLiteral("  - %1\n").arg(v.toString());
+            }
+        };
+        emitBullets(QStringLiteral("环境差异"), QStringLiteral("environment_differences"));
+        emitBullets(QStringLiteral("排版/视觉差异"), QStringLiteral("layout_differences"));
+        emitBullets(QStringLiteral("疑似兼容差距（待验证）"), QStringLiteral("suspected_compat_gaps"));
+        emitBullets(QStringLiteral("建议核查步骤"), QStringLiteral("recommended_checks"));
+        md += QLatin1Char('\n');
+    }
     return md;
 }
 

@@ -73,6 +73,7 @@ bool RunResultLoader::loadFromJson(const QJsonObject &rootObj,
     r.finishedAtIso = rootObj.value(QLatin1String("finished_at")).toString();
     r.durationMs = static_cast<qint64>(rootObj.value(QLatin1String("duration_ms")).toDouble(0.0));
     r.displayMode = rootObj.value(QLatin1String("display_mode")).toString(QStringLiteral("headless_xvfb"));
+    r.targetPlatform = rootObj.value(QLatin1String("target_platform")).toString(QStringLiteral("WINE"));
     r.executionMode = rootObj.value(QLatin1String("execution_mode")).toString();
     r.traceEnabled = rootObj.value(QLatin1String("trace_enabled")).toBool(false);
     r.aiEnabled = rootObj.value(QLatin1String("ai_enabled")).toBool(false);
@@ -178,7 +179,17 @@ bool RunResultLoader::loadFromJson(const QJsonObject &rootObj,
     if (parseLifecycleType(planObj.value(QLatin1String("lifecycle")).toString(), &lc)) {
         r.plan.lifecycle = lc;
     }
-    // Parse frozen plan.cases steps lightly so semantic pass guard can inspect step definitions on replay!
+    // Parse frozen plan.cases steps & metadata so semantic pass guard and M3 Windows replay preserve exact plan contract!
+    r.plan.effectiveOverrides = planObj.value(QLatin1String("effective_overrides")).toObject();
+    const QJsonObject thObj = planObj.value(QLatin1String("thresholds")).toObject();
+    if (!thObj.isEmpty()) {
+        if (thObj.contains(QLatin1String("ready_timeout_ms"))) r.plan.thresholds.readyTimeoutMs = thObj.value(QLatin1String("ready_timeout_ms")).toInt(r.plan.thresholds.readyTimeoutMs);
+        if (thObj.contains(QLatin1String("cross_arch_ready_timeout_ms"))) r.plan.thresholds.crossArchReadyTimeoutMs = thObj.value(QLatin1String("cross_arch_ready_timeout_ms")).toInt(r.plan.thresholds.crossArchReadyTimeoutMs);
+        if (thObj.contains(QLatin1String("stable_window_ms"))) r.plan.thresholds.stableWindowMs = thObj.value(QLatin1String("stable_window_ms")).toInt(r.plan.thresholds.stableWindowMs);
+        if (thObj.contains(QLatin1String("anr_timeout_ms"))) r.plan.thresholds.anrTimeoutMs = thObj.value(QLatin1String("anr_timeout_ms")).toInt(r.plan.thresholds.anrTimeoutMs);
+        if (thObj.contains(QLatin1String("graceful_exit_timeout_ms"))) r.plan.thresholds.gracefulExitTimeoutMs = thObj.value(QLatin1String("graceful_exit_timeout_ms")).toInt(r.plan.thresholds.gracefulExitTimeoutMs);
+        if (thObj.contains(QLatin1String("max_auto_relaunch"))) r.plan.thresholds.maxAutoRelaunch = thObj.value(QLatin1String("max_auto_relaunch")).toInt(r.plan.thresholds.maxAutoRelaunch);
+    }
     QHash<QString, TestCaseSpec> planSpecById;
     for (const QJsonValue &pv : planObj.value(QLatin1String("cases")).toArray()) {
         if (!pv.isObject()) continue;
@@ -190,6 +201,11 @@ bool RunResultLoader::loadFromJson(const QJsonObject &rootObj,
         (void)parseSeverity(po.value(QLatin1String("severity")).toString(), &sp.severity);
         sp.required = po.value(QLatin1String("required")).toBool(true);
         (void)parseCaseSource(po.value(QLatin1String("source")).toString(), &sp.source);
+        (void)parseIntensity(po.value(QLatin1String("intensity")).toString(), &sp.intensity);
+        sp.dependsOn = parseStringList(po.value(QLatin1String("depends_on")).toArray());
+        sp.platforms = parseStringList(po.value(QLatin1String("platforms")).toArray());
+        sp.requiresCaps = parseStringList(po.value(QLatin1String("requires")).toArray());
+        sp.preconditions = parseStringList(po.value(QLatin1String("preconditions")).toArray());
         for (const QJsonValue &sv : po.value(QLatin1String("steps")).toArray()) {
             if (!sv.isObject()) continue;
             const QJsonObject so = sv.toObject();
@@ -201,6 +217,7 @@ bool RunResultLoader::loadFromJson(const QJsonObject &rootObj,
         }
         if (!sp.caseId.isEmpty()) {
             planSpecById.insert(sp.caseId, sp);
+            r.plan.cases.append(sp);
         }
     }
 

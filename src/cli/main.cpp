@@ -13,6 +13,7 @@
 #include "report/report_writer.h"
 #include "spec/requirements_spec.h"
 #include "util/qt_compat.h"
+#include "windows/windows_replay_runner.h"
 #include "wine_trace/wine_call_index.h"
 
 #include <QCoreApplication>
@@ -55,7 +56,8 @@ void printUsage() {
         "  wineverity-cli approve-baseline <archived_run_dir> --repo <regression_root> [--note <text>] [--accept-partial-scope] [--json]\n"
         "  wineverity-cli replay-stress <stress_recipe.json> <input> [--profiles-dir <dir>] [--report-dir <dir>] [--display <xvfb|xephyr>] [--ready-timeout-ms <N>] [--exit-timeout-ms <N>] [--allow-target-override] [--allow-candidate-recipe] [--expected-recipe-sha256 <hex>] [--trace-wine-api] [--trace-modules <csv>] [--change <desc>] [--json]\n"
         "  wineverity-cli select-regression --repo <regression_root> [--changed-files f1,f2,...] [--wine-repo <dir> --git-diff <rev>] [--json]\n"
-        "  wineverity-cli compare <report_dir_a> <report_dir_b> [--out <dir>] [--cases <csv>] [--allow-legacy-unmarked] [--json]\n"
+        "  wineverity-cli compare <report_dir_a> <report_dir_b> [--out <dir>] [--cases <csv>] [--allow-legacy-unmarked] [--ai] [--ai-provider <id>] [--ai-model <name>] [--ai-config <path>] [--json]\n"
+        "  wineverity-cli windows-replay <wine_report_dir> [--adapter <direct_vnc|qemu|virtualbox|vmware>] [--vnc-host <host>] [--vnc-port <port>] [--vnc-password <pwd>] [--qmp <sock|tcp:h:p>] [--qga <sock|tcp:h:p>] [--vm <name|vmx>] [--snapshot <name>] [--revert-snapshot] [--guest-user <u>] [--guest-password <p>] [--guest-exe <path>] [--launch-guest] [--win-agent <url>] [--payload <path>] [--allow-payload-mismatch] [--out-dir <dir>] [--compare-out <dir>] [--cases <csv>] [--ai] [--ai-provider <id>] [--ai-model <name>] [--ai-config <path>] [--json]\n"
         "  wineverity-cli export-report <report_dir|file.md> --out <out.html|out.pdf> [--format <html|pdf>] [--title <text>] [--json]\n"
         "  wineverity-cli md2pdf <file.md> <out.pdf> [--title <text>] [--json]\n"
         "  wineverity-cli ai-test [--ai-provider <deepseek|openai|dashscope|zhipu|moonshot|siliconflow|ollama|custom>] [--ai-endpoint <url>] [--ai-model <name>] [--ai-vision-model <name>] [--ai-api-key <key>] [--ai-api-key-file <path>] [--ai-api-key-env <VAR>] [--ai-text-only] [--ai-config <path>] [--save] [--json]\n"
@@ -798,6 +800,8 @@ int main(int argc, char **argv) {
         QStringList selectedCases;
         bool jsonMode = false;
         bool allowLegacyUnmarked = false;
+        bool enableAi = false;
+        CliAiOverrides aiOv;
         for (int i = 4; i < args.size(); ++i) {
             if (args[i] == QLatin1String("--out")) {
                 if (i + 1 >= args.size()) {
@@ -817,14 +821,40 @@ int main(int argc, char **argv) {
                 jsonMode = true;
             } else if (args[i] == QLatin1String("--allow-legacy-unmarked")) {
                 allowLegacyUnmarked = true;
+            } else if (args[i] == QLatin1String("--ai")) {
+                enableAi = true;
+            } else if (args[i] == QLatin1String("--ai-provider") && i + 1 < args.size()) {
+                aiOv.providerId = args[++i];
+            } else if (args[i] == QLatin1String("--ai-model") && i + 1 < args.size()) {
+                aiOv.model = args[++i];
+                aiOv.hasModel = true;
+            } else if (args[i] == QLatin1String("--ai-endpoint") && i + 1 < args.size()) {
+                aiOv.endpoint = args[++i];
+                aiOv.hasEndpoint = true;
+            } else if (args[i] == QLatin1String("--ai-config") && i + 1 < args.size()) {
+                aiOv.configPath = args[++i];
+            } else if (args[i] == QLatin1String("--ai-api-key") && i + 1 < args.size()) {
+                aiOv.apiKey = args[++i];
             } else {
                 std::fprintf(stderr, "ERROR: unknown compare option '%s'\n", qPrintable(args[i]));
                 return 2;
             }
         }
+        std::unique_ptr<wv::AiGateway> aiGw;
+        if (enableAi) {
+            wv::AiConfig aiCfg;
+            QString aiErr;
+            if (!resolveCliAiConfig(aiOv, &aiCfg, &aiErr)) {
+                printJson(QJsonObject{{"ok", false}, {"error", aiErr}});
+                return 2;
+            }
+            aiCfg.enabled = true;
+            aiGw = std::make_unique<wv::AiGateway>(aiCfg);
+        }
         wv::ComparisonReport rep;
         QString err;
-        if (!wv::ParityComparator::compareRuns(args[2], args[3], outDir, &rep, &err, allowLegacyUnmarked, selectedCases)) {
+        if (!wv::ParityComparator::compareRuns(args[2], args[3], outDir, &rep, &err,
+                                               allowLegacyUnmarked, selectedCases, aiGw.get(), &g_cancelFlag)) {
             printJson(QJsonObject{{"ok", false}, {"error", err}});
             return 1;
         }
@@ -837,6 +867,140 @@ int main(int argc, char **argv) {
             std::fwrite(md.constData(), 1, static_cast<size_t>(md.size()), stdout);
         }
         return 0;
+    }
+
+    if (args[1] == QLatin1String("windows-replay")) {
+        if (args.size() < 3 || args[2] == QLatin1String("-h") || args[2] == QLatin1String("--help")) {
+            printUsage();
+            return (args.size() < 3) ? 2 : 0;
+        }
+        wv::WindowsReplayOptions wopts;
+        wopts.sourceWineReportDir = args[2];
+        wopts.cancelFlag = &g_cancelFlag;
+        bool jsonMode = false;
+        bool enableAi = false;
+        CliAiOverrides aiOv;
+        for (int i = 3; i < args.size(); ++i) {
+            const QString &a = args[i];
+            auto nextVal = [&](QString *dst) -> bool {
+                if (i + 1 >= args.size()) {
+                    std::fprintf(stderr, "ERROR: missing value for %s\n", qPrintable(a));
+                    return false;
+                }
+                *dst = args[++i];
+                return true;
+            };
+            QString tmp;
+            if (a == QLatin1String("--adapter")) {
+                if (!nextVal(&tmp)) return 2;
+                if (!wv::parseWindowsAdapterType(tmp, &wopts.targetConfig.adapterType)) {
+                    std::fprintf(stderr, "ERROR: unknown --adapter '%s'\n", qPrintable(tmp));
+                    return 2;
+                }
+            } else if (a == QLatin1String("--vnc-host")) {
+                if (!nextVal(&wopts.targetConfig.vncHost)) return 2;
+            } else if (a == QLatin1String("--vnc-port")) {
+                if (!nextVal(&tmp)) return 2;
+                wopts.targetConfig.vncPort = static_cast<quint16>(tmp.toInt());
+            } else if (a == QLatin1String("--vnc-password")) {
+                if (!nextVal(&wopts.targetConfig.vncPassword)) return 2;
+            } else if (a == QLatin1String("--qmp")) {
+                if (!nextVal(&wopts.targetConfig.qmpEndpoint)) return 2;
+            } else if (a == QLatin1String("--qga")) {
+                if (!nextVal(&wopts.targetConfig.qgaEndpoint)) return 2;
+            } else if (a == QLatin1String("--vm")) {
+                if (!nextVal(&wopts.targetConfig.vmIdentifier)) return 2;
+            } else if (a == QLatin1String("--snapshot")) {
+                if (!nextVal(&wopts.targetConfig.snapshotName)) return 2;
+            } else if (a == QLatin1String("--revert-snapshot")) {
+                wopts.revertSnapshotBeforeRun = true;
+            } else if (a == QLatin1String("--guest-user")) {
+                if (!nextVal(&wopts.targetConfig.guestUser)) return 2;
+            } else if (a == QLatin1String("--guest-password")) {
+                if (!nextVal(&wopts.targetConfig.guestPassword)) return 2;
+            } else if (a == QLatin1String("--guest-exe")) {
+                if (!nextVal(&wopts.targetConfig.guestExePath)) return 2;
+            } else if (a == QLatin1String("--launch-guest")) {
+                wopts.launchGuestAppBeforeRun = true;
+            } else if (a == QLatin1String("--win-agent")) {
+                if (!nextVal(&wopts.targetConfig.winAgentUrl)) return 2;
+            } else if (a == QLatin1String("--payload")) {
+                if (!nextVal(&wopts.localPayloadPath)) return 2;
+            } else if (a == QLatin1String("--allow-payload-mismatch")) {
+                wopts.allowPayloadMismatch = true;
+            } else if (a == QLatin1String("--out-dir")) {
+                if (!nextVal(&wopts.outputReportBaseDir)) return 2;
+            } else if (a == QLatin1String("--compare-out")) {
+                if (!nextVal(&wopts.compareOutputDir)) return 2;
+            } else if (a == QLatin1String("--cases")) {
+                if (!nextVal(&tmp)) return 2;
+                for (const QString &c : tmp.split(QLatin1Char(','), wv::kSkipEmptyParts)) {
+                    wopts.selectedCaseIds.append(c.trimmed());
+                }
+            } else if (a == QLatin1String("--ai")) {
+                enableAi = true;
+            } else if (a == QLatin1String("--ai-provider")) {
+                if (!nextVal(&aiOv.providerId)) return 2;
+            } else if (a == QLatin1String("--ai-model")) {
+                if (!nextVal(&aiOv.model)) return 2;
+                aiOv.hasModel = true;
+            } else if (a == QLatin1String("--ai-endpoint")) {
+                if (!nextVal(&aiOv.endpoint)) return 2;
+                aiOv.hasEndpoint = true;
+            } else if (a == QLatin1String("--ai-config")) {
+                if (!nextVal(&aiOv.configPath)) return 2;
+            } else if (a == QLatin1String("--ai-api-key")) {
+                if (!nextVal(&aiOv.apiKey)) return 2;
+            } else if (a == QLatin1String("--json")) {
+                jsonMode = true;
+            } else {
+                std::fprintf(stderr, "ERROR: unknown windows-replay option '%s'\n", qPrintable(a));
+                return 2;
+            }
+        }
+        std::unique_ptr<wv::AiGateway> aiGw;
+        if (enableAi) {
+            wv::AiConfig aiCfg;
+            QString aiErr;
+            if (!resolveCliAiConfig(aiOv, &aiCfg, &aiErr)) {
+                printJson(QJsonObject{{"ok", false}, {"error", aiErr}});
+                return 2;
+            }
+            aiCfg.enabled = true;
+            aiGw = std::make_unique<wv::AiGateway>(aiCfg);
+            wopts.aiGateway = aiGw.get();
+        }
+        const wv::WindowsReplayOutcome wout = wv::WindowsReplayRunner::run(wopts);
+        if (jsonMode) {
+            QJsonObject out{
+                {"ok", wout.ok},
+                {"error", wout.errorMessage},
+                {"payload_verification_status", wout.payloadVerificationStatus},
+                {"capabilities", wout.capabilities.toJson()},
+                {"windows_report_dir", wout.windowsReportDir},
+                {"windows_verdict", wv::toString(wout.windowsResult.summary.verdict)},
+                {"windows_summary", wout.windowsResult.summary.toJson()},
+                {"comparison_executed", wout.comparisonExecuted},
+                {"comparison_dir", wout.comparisonDir},
+            };
+            if (wout.comparisonExecuted) {
+                out.insert(QStringLiteral("comparison"), wout.comparisonReport.toJson());
+            }
+            printJson(out);
+        } else {
+            std::printf("Windows Replay : %s\n", wout.ok ? "OK" : "FAILED");
+            std::printf("Capabilities   : %s\n", qPrintable(wout.capabilities.summary));
+            std::printf("Report Dir     : %s\n", qPrintable(wout.windowsReportDir));
+            if (!wout.errorMessage.isEmpty()) {
+                std::printf("Error          : %s\n", qPrintable(wout.errorMessage));
+            }
+            if (wout.comparisonExecuted) {
+                std::printf("Compare Dir    : %s (gate=%s)\n",
+                            qPrintable(wout.comparisonDir),
+                            wout.comparisonReport.regressionGatePassed ? "PASS" : "BLOCKED");
+            }
+        }
+        return wout.ok ? 0 : 1;
     }
 
     if (args[1] == QLatin1String("ai-test")) {

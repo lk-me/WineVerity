@@ -199,6 +199,24 @@ struct AiDiagnosticReport {
     QJsonObject toJson() const;
 };
 
+// IP-5: Advisory cross-platform (Wine vs Windows / Wine A vs Wine B) diff analysis.
+// Strictly read-only: NEVER overrides deterministic comparability, SSIM, or release-gate verdicts!
+struct AiDiffAnalysis {
+    bool ok = false;
+    bool usedVision = false;
+    bool advisoryOnly = true;
+    QString modelUsed;
+    QString analyzedCaseId;
+    QString reasonCode;
+    QString summary;
+    QStringList environmentDifferences;
+    QStringList layoutDifferences;
+    QStringList suspectedCompatGaps;
+    QStringList recommendedChecks;
+
+    QJsonObject toJson() const;
+};
+
 // Central M2 AI Gateway enforcing PrivacyGuard, strict budgets, <=2 schema retries,
 // scoped caching, and strict separation between AI proposals and deterministic engine verdicts.
 class AiGateway {
@@ -257,6 +275,12 @@ public:
                                         const ControlTreeSnapshot *controls,
                                         const QString &contextTag,
                                         const std::atomic<bool> *cancelFlag = nullptr);
+
+    // IP-5: Advisory cross-platform diff analysis on aligned side-by-side screenshot + diff heatmap + metrics
+    AiDiffAnalysis analyzeCrossPlatformDiff(const QJsonObject &redactedComparisonSummary,
+                                            const QImage &sideBySideDiffImage,
+                                            const QString &caseId,
+                                            const std::atomic<bool> *cancelFlag = nullptr);
 
     // IP-6: Fault diagnosis on failed runs (read-only advice, never executes repair commands)
     AiDiagnosticReport diagnoseFailures(const QJsonObject &redactedRunSummary,
