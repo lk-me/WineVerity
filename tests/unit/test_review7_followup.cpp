@@ -869,6 +869,61 @@ private slots:
         }
         const QString freshCrash = wv::StateKeeper::extractWineBacktraceFromLog(wineLog, relaunchOffset);
         QVERIFY(freshCrash.contains(QLatin1String("0x80000100")));
+
+        // A real winedbg crash backtrace mentioning "in appvisvsubsystems32" MUST be APP_CRASH (APP),
+        // NEVER misclassified as WINE_REPARSE_XATTR_MISSING (PACKAGE)!
+        const auto crashDec = wv::StateKeeper::evaluateSessionHealth(
+            false, false, false,
+            QStringLiteral("TC-OFF-001"), QStringLiteral("s3"), QStringLiteral("save_document_to_task_dir"), {},
+            200, -1,
+            QStringLiteral("Unhandled exception: page fault\nBacktrace:\n=>0 comdlg32\n  5 0x7488b257 in appvisvsubsystems32 (+0x3b257)"),
+            2, 2, false);
+        QCOMPARE(crashDec.reasonCode, QStringLiteral("APP_CRASH"));
+        QCOMPARE(wv::toString(crashDec.attribution), QStringLiteral("APP"));
+        QVERIFY(crashDec.recordAppCrashDefect);
+    }
+
+    // Step-1 Office HIGH improvement tests:
+    // (a) Passive top-right "登录" titlebar pill in 1280x800 document workspace is destructive (never clicked)
+    //     but does NOT poison PrivacyGuard; real login dialog / "密码" STILL blocks!
+    // (b) 3-level Office doc path ("开始 > 字体 > 加粗") resolves via office.json keytips_map.
+    void test12_TopBarLoginPillPrivacyAndOfficeKeyTipsPathCollapse() {
+        // TSV format: level page block par line word left top width height conf text
+        // Scaled 2x crop of 1280x235 Ribbon => crop size = 2560x470; "登录" at unscaled (1050, 46)
+        const QByteArray docTsv =
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+            "5\t1\t1\t1\t1\t1\t2100\t92\t96\t32\t95\t登录\n"
+            "5\t1\t2\t1\t1\t1\t100\t120\t80\t28\t95\t开始\n";
+        const QList<wv::ControlNode> docNodes = wv::ControlTreeSnapshot::parseTesseractTsv(
+            docTsv, QPoint(0, 0), QSize(2560, 470), QStringLiteral("0x100"), 2.0, 0);
+        QVERIFY(docNodes.size() >= 2);
+        bool sawLoginPill = false;
+        for (const auto &n : docNodes) {
+            if (n.name == QStringLiteral("登录")) {
+                sawLoginPill = true;
+                QVERIFY(n.destructive);
+                QVERIFY(!n.sensitive);
+            }
+        }
+        QVERIFY(sawLoginPill);
+
+        // Real password/login dialog (compact 420x300 window or "密码" label) MUST still be sensitive!
+        const QList<wv::ControlNode> dlgNodes = wv::ControlTreeSnapshot::parseTesseractTsv(
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+            "5\t1\t1\t1\t1\t1\t120\t180\t80\t28\t95\t密码\n",
+            QPoint(0, 0), QSize(420, 300), QStringLiteral("0x101"), 2.0, 0);
+        QVERIFY(!dlgNodes.isEmpty());
+        QVERIFY(dlgNodes.first().sensitive);
+
+        // Verify office.json has expanded KeyTips map including 3-level collapsed binding "开始 > 加粗"
+        QFile offFile(QStringLiteral(WV_SOURCE_DIR "/profiles/office.json"));
+        QVERIFY(offFile.open(QIODevice::ReadOnly));
+        const QJsonObject offObj = QJsonDocument::fromJson(offFile.readAll()).object();
+        const QJsonObject bindings = offObj.value(QLatin1String("keytips_map")).toObject()
+                                         .value(QLatin1String("bindings")).toObject();
+        QVERIFY(bindings.contains(QStringLiteral("开始 > 加粗")));
+        QVERIFY(bindings.contains(QStringLiteral("文件 > 选项")));
+        QVERIFY(bindings.contains(QStringLiteral("公式 > 插入函数")));
     }
 };
 

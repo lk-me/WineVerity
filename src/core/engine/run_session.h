@@ -132,6 +132,7 @@ public:
     qint64 lastActionMonoMs = -1;
     int autoRelaunchCount = 0;
     qint64 wineLogRelaunchOffset = 0;
+    bool needsDocumentStateReset = false;
     bool sessionLostUnrecoverable = false;
     QString sessionLostRootCauseCase;
     QString sessionLostRootCauseStep;

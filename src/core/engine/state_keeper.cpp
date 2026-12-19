@@ -461,9 +461,12 @@ SessionHealthDecision StateKeeper::evaluateSessionHealth(bool businessProcessAli
         || wineLogExcerpt.contains(QLatin1String("stack smashing detected"), Qt::CaseInsensitive);
     const bool hasEnvXattrErr = wineLogExcerpt.contains(QLatin1String("WINEREPARSE"), Qt::CaseInsensitive)
         || wineLogExcerpt.contains(QLatin1String("resolve_reparse_point"), Qt::CaseInsensitive)
-        || wineLogExcerpt.contains(QLatin1String("AppVIsvSubsystems"), Qt::CaseInsensitive);
+        || (wineLogExcerpt.contains(QLatin1String("AppVIsvSubsystems"), Qt::CaseInsensitive)
+            && (wineLogExcerpt.contains(QLatin1String("import_dll"), Qt::CaseInsensitive)
+                || wineLogExcerpt.contains(QLatin1String("Loading library"), Qt::CaseInsensitive)
+                || wineLogExcerpt.contains(QLatin1String("not found"), Qt::CaseInsensitive)));
 
-    if (hasEnvXattrErr) {
+    if (hasEnvXattrErr && !hasCrashLog && !hasWineDbgWindow) {
         dec.attribution = FailureAttribution::Package;
         dec.recordAppCrashDefect = false;
         dec.reasonCode = QStringLiteral("WINE_REPARSE_XATTR_MISSING");

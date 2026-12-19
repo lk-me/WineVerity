@@ -357,6 +357,23 @@ StepResult executeSaveDocument(const StepSpec &step,
     ctx.postCloseTitle.clear();
     ctx.postReopenTitle.clear();
     ctx.reopenFrameDiffRatio = -1.0;
+
+    // Spreadsheet inline cell-edit commit: Excel / WPS Spreadsheets ignore Ctrl+S and F12 while
+    // actively editing a cell inline (formula bar open). Commit the cell with Return first.
+    {
+        const QString exeLower = session.selectedEntry.targetExeRel.toLower();
+        const QString titleLower = preCloseTitle.toLower();
+        const bool isSpreadsheet = exeLower.contains(QLatin1String("excel"))
+            || exeLower.endsWith(QLatin1String("/et.exe"))
+            || exeLower.endsWith(QLatin1String("\\et.exe"))
+            || titleLower.contains(QLatin1String("excel"))
+            || titleLower.contains(QStringLiteral("工作簿"));
+        if (isSpreadsheet) {
+            (void)display->sendKeyCombo({QStringLiteral("Return")}, session.mainWindow.windowId, session.options().cancelFlag);
+            QThread::msleep(150);
+        }
+    }
+
     const KeyComboResult combo = display->sendKeyCombo(
         saveHotkey, session.mainWindow.windowId, session.options().cancelFlag);
     if (!combo.ok) {

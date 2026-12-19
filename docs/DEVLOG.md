@@ -412,3 +412,27 @@
 | Word HIGH (`168`) | `ehb_word_high_v4pro` (`f30cfbc2`) | `ENV_BLOCKED` | `1/168 (0.6%)` | `1/168 (0.6%)` | `1/0/105/0/61/1` | `APP:0, PKG:1` | **未通过（<40%）** | ExeHarbor `PACKAGE` 阻断 |
 
     - **诚实结论**：LOW 组 `microsoft-office-2024`（Excel 50%–60%、Word 40%）达到 40% 门禁，但 **Excel HIGH（最高 4.6%）、Word HIGH（最高 3.0%）及 `exeharbor-bundle` 全部（0.6%–10.0%）均未通过 40% 真实应用门禁**，主因系真实 Wine 11.16 下 Office 2024 自身频繁触发 `comdlg32/itemdlg.c:4811` 与 `oleacc!CreateStdAccessibleProxyW` 崩溃、Excel Ribbon 非 Win32 控件树在连续点击下定位命中率不足，以及 ExeHarbor 打包缺失 `user.WINEREPARSE` 扩展属性。
+
+---
+
+### 2026-12-19（补测 WPS 12 实机门禁与 Office HIGH 定位/SDI 增强，合入 `main`）
+
+- **Office / WPS 定位与多窗 SDI 增强**：
+  - `profiles/office.json` 与 `src/core/probe/locator_chain.cpp`：扩展 55+ 条 Office 2024 中英文功能区 KeyTips 绑定，支持三级路径（`开始 > 字体 > 加粗` → `开始 > 加粗`）折叠匹配，KeyTips 渲染等待提升至 180 ms；`locateViaVisionSom` 在原生控件树缺失或仅含少量外壳节点时自动用实时 OCR 补标 SoM 候选框并经 `PrivacyGuard::redactImageRegions` 脱敏后再外发。
+  - `src/core/probe/control_probe.cpp`：区分主文档右上角被动账号按钮（`登录` / `Sign in` 标为 `destructive=true` 不点击，但不再将整个文档区误判为登录屏），真实扫码/密码窗仍 100% 触发 `PrivacyGuard` 拦截；同步全库扫描修复 19 处非 ASCII 中文 `QLatin1String` 误用为 `QStringLiteral`。
+  - `src/core/engine/document_actions.cpp`：表格应用（Excel / WPS ET）执行 `save_document_to_task_dir` 前自动发 `Return` 提交单元格内联编辑态，避免 `Ctrl+S` / `F12` 被吞。
+  - `src/core/engine/ui_actions.cpp` & `src/core/engine/test_runner.cpp`：新增用例间无掩盖 Backstage/对话框 `Escape` 复位（`STATE_RESET_TO_DOCUMENT`）；`Ctrl+N` 最长 1.2 s 轮询并立即重绑新建 SDI 窗口；`ensureSessionHealthyOrRecover` 在主窗被同应用新工作簿遮挡时倒序重绑顶层非空白 SDI 窗口，彻底消除 Excel HIGH 中 150 条 `SESSION_UNOBSERVABLE` 误短路。
+  - `src/core/engine/state_keeper.cpp`：修正 `WINE_REPARSE_XATTR_MISSING` 关键字判定，避免真实崩溃调用栈中的 `in appvisvsubsystems32` 栈帧盖过 `APP_CRASH` 归因。
+- **Debian 11 虚拟机补测结果（WPS 12 + Office Excel v3/v4）**：
+
+| 组别（统一分母） | 运行名称（Run ID 尾缀） | 结论 | 实际执行率 | 有效验证率 | P/F/B/U/NS/EB | 40% 门禁判定 | 实机观测要点 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| WPS LOW (`10`) | `wps12_low` (`5cf74fc8`) | `FAIL` | `7/10 (70.0%)` | `5/10 (50.0%)` | `5/2/3/0/0/0` | **通过（≥40%）** | 首次启动弹出 WPS 自绘“微信扫码登录”窗；`wine-11.16` 识别准确 |
+| WPS HIGH-基础 (`12`) | `wps12_high_flash` (`2c27609b`) | `FAIL` | `7/12 (58.3%)` | `5/12 (41.7%)` | `5/2/4/1/0/0` | **通过（≥40%）** | `PrivacyGuard` 准确拦截真实扫码登录窗并记 `DEFERRED_PRIVACY_SENSITIVE`（零像素外发） |
+| WPS HIGH-文档 (`131`) | `wps12_high_flash_doc` (`dfda4bd2`) | `FAIL` | `28/131 (21.4%)` | `5/131 (3.8%)` | `5/23/102/0/1/0` | **未通过（<40%）** | 未登录无法进入编辑器，视觉受隐私保护禁用 |
+| Excel LOW (`10`) | `mo24_excel_low_v3` (`aed2717e`) | `FAIL` | `7/10 (70.0%)` | `5/10 (50.0%)` | `5/2/3/0/0/0` | **通过（≥40%）** | 表格回车提交与 `TC-OFF-004=RENDER_SAMPLE_MISSING` 正常 |
+| Excel HIGH-基础 (`12`) | `mo24_excel_high_flash_v3` (`786c409d`) | `FAIL` | `7/12 (58.3%)` | `5/12 (41.7%)` | `5/2/4/1/0/0` | **通过（≥40%）** | 主动视觉探测 `PROBED_SUPPORTED (1508 ms)`，0 假 PASS |
+| Excel HIGH (`173`) | `mo24_excel_high_flash_v3_doc` (`a7e6612a`) | `FAIL` | `18/173 (10.4%)` | `11/173 (6.4%)` | `11/7/154/0/1/0` | **未通过（<40%）** | `CLICK_TARGET_NOT_FOUND` 由 21 降至 **0**，三级定位器全部实机命中；暴露 `工作簿5` 遮挡 `工作簿2` |
+| Excel HIGH (`173`) | `mo24_excel_high_flash_v4_doc` (`50174eb6`) | `FAIL` | `22/173 (12.7%)` | `10/173 (5.8%)` | `10/12/150/0/1/0` | **未通过（<40%）** | `SESSION_UNOBSERVABLE` 由 150 降至 **0**；随后实机触发 4 次 Wine 11.16 `APP_CRASH` 耗尽 2 次重启额度 |
+
+- **宿主机回归与分支合入**：CTest **23/23 PASS**（含 `test_review7_followup` 14/14 PASS）、`build/cli-noxcb` 通过、Debian 10 打包门禁通过（`max GLIBC 2.17`）。将 `review7-base` 合并至 `main` 并推送至 `origin/main`。

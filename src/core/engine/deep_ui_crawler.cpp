@@ -56,7 +56,7 @@ QString moduleNameForElement(const DiscoveredUiElement &el) {
         const QStringList segs = el.parentPath.split(QStringLiteral(">"), wv::kSkipEmptyParts);
         for (const QString &seg : segs) {
             const QString t = seg.trimmed();
-            if (!t.isEmpty() && t != QLatin1String("顶部选项卡") && t != QLatin1String("功能区")) {
+            if (!t.isEmpty() && t != QStringLiteral("顶部选项卡") && t != QStringLiteral("功能区")) {
                 return t;
             }
         }
@@ -69,16 +69,16 @@ QString moduleNameForElement(const DiscoveredUiElement &el) {
 
 CategoryId categoryForElement(const DiscoveredUiElement &el) {
     const QString low = (el.fullPath + QLatin1Char(' ') + el.name).toLower();
-    if (low.contains(QLatin1String("视图")) || low.contains(QLatin1String("缩放"))
+    if (low.contains(QStringLiteral("视图")) || low.contains(QStringLiteral("缩放"))
         || low.contains(QLatin1String("view")) || low.contains(QLatin1String("zoom"))
-        || low.contains(QLatin1String("主题")) || low.contains(QLatin1String("样式"))
-        || low.contains(QLatin1String("颜色")) || low.contains(QLatin1String("图表"))
-        || low.contains(QLatin1String("布局")) || low.contains(QLatin1String("打印"))) {
+        || low.contains(QStringLiteral("主题")) || low.contains(QStringLiteral("样式"))
+        || low.contains(QStringLiteral("颜色")) || low.contains(QStringLiteral("图表"))
+        || low.contains(QStringLiteral("布局")) || low.contains(QStringLiteral("打印"))) {
         return CategoryId::Render;
     }
-    if (low.contains(QLatin1String("网络")) || low.contains(QLatin1String("云"))
-        || low.contains(QLatin1String("同步")) || low.contains(QLatin1String("更新"))
-        || low.contains(QLatin1String("链接")) || low.contains(QLatin1String("network"))
+    if (low.contains(QStringLiteral("网络")) || low.contains(QStringLiteral("云"))
+        || low.contains(QStringLiteral("同步")) || low.contains(QStringLiteral("更新"))
+        || low.contains(QStringLiteral("链接")) || low.contains(QLatin1String("network"))
         || low.contains(QLatin1String("http")) || low.contains(QLatin1String("share"))) {
         return CategoryId::Network;
     }
@@ -811,7 +811,7 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
                 // Top-level Ribbon tabs live at depth 1; never nest them under another tab/dropdown
                 if (onlyNewlyRevealed
                     && (c.role == QLatin1String("tab_item")
-                        || c.parentPath.trimmed() == QLatin1String("顶部选项卡"))) {
+                        || c.parentPath.trimmed() == QStringLiteral("顶部选项卡"))) {
                     continue;
                 }
                 QString effParent = c.parentPath.trimmed();

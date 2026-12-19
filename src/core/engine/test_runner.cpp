@@ -822,35 +822,46 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
             const QImage curFrame = session.display()->captureWindow(session.mainWindow.windowId);
             const FrameBlankAnalysis ba = IDisplayDriver::analyzeBlankness(curFrame);
             frameNonBlank = (ba.valid && !ba.isBlank);
-            // Multi-window SDI apps (e.g. Excel Ctrl+N -> "工作簿2 - Excel" occluding "工作簿1 - Excel"):
-            // under non-composited Xvfb, capturing the occluded old workbook returns blank while the active
-            // foreground SDI window of the same app is fully visible and healthy. Rebind to it!
+            // Multi-window SDI apps (e.g. Excel Ctrl+N -> "工作簿5 - Excel" occluding "工作簿2 - Excel"):
+            // under non-composited Xvfb, capturing an occluded older workbook returns blank even if
+            // activeWindow still points to it. Probe activeWindow first, then scan sibling SDI windows
+            // from newest/topmost backwards and rebind to the first visible non-blank workbook!
             if (!frameNonBlank) {
+                const QList<WindowInfo> allWins = session.display()->listWindows();
                 const quint64 actId = session.display()->activeWindow();
-                if (actId != 0 && actId != session.mainWindow.windowId) {
-                    for (const WindowInfo &w : session.display()->listWindows()) {
-                        if (w.windowId != actId) continue;
-                        const bool sameClass = !session.mainWindow.wmClass.isEmpty()
-                            && w.wmClass.compare(session.mainWindow.wmClass, Qt::CaseInsensitive) == 0;
-                        const bool samePid = (session.mainWindow.pid > 0 && w.pid == session.mainWindow.pid);
-                        if ((sameClass || samePid)
-                            && w.geometry.width() >= 500 && w.geometry.height() >= 360
-                            && !StateKeeper::isWineCrashDialogWindow(w)) {
-                            const QImage actFrame = session.display()->captureWindow(actId);
-                            const FrameBlankAnalysis aba = IDisplayDriver::analyzeBlankness(actFrame);
-                            if (aba.valid && !aba.isBlank) {
-                                const quint64 oldId = session.mainWindow.windowId;
-                                session.mainWindow = w;
-                                frameNonBlank = true;
-                                recorder.recordEvent(
-                                    QStringLiteral("lifecycle"), {}, {}, QStringLiteral("WINDOW_REBOUND"), {},
-                                    QStringLiteral("Window 0x%1 occluded by active same-app SDI window '%2' (0x%3); rebound")
-                                        .arg(oldId, 0, 16)
-                                        .arg(w.title)
-                                        .arg(actId, 0, 16));
-                            }
+                QList<WindowInfo> candidates;
+                for (const WindowInfo &w : allWins) {
+                    if (w.windowId == actId && w.windowId != session.mainWindow.windowId) {
+                        candidates.append(w);
+                    }
+                }
+                for (int wi = allWins.size() - 1; wi >= 0; --wi) {
+                    const WindowInfo &w = allWins.at(wi);
+                    if (w.windowId == session.mainWindow.windowId || w.windowId == actId) continue;
+                    candidates.append(w);
+                }
+                for (const WindowInfo &w : candidates) {
+                    const bool sameClass = !session.mainWindow.wmClass.isEmpty()
+                        && w.wmClass.compare(session.mainWindow.wmClass, Qt::CaseInsensitive) == 0;
+                    const bool samePid = (session.mainWindow.pid > 0 && w.pid == session.mainWindow.pid);
+                    if ((sameClass || samePid)
+                        && w.geometry.width() >= 500 && w.geometry.height() >= 360
+                        && !StateKeeper::isWineCrashDialogWindow(w)) {
+                        const QImage sibFrame = session.display()->captureWindow(w.windowId);
+                        const FrameBlankAnalysis sba = IDisplayDriver::analyzeBlankness(sibFrame);
+                        if (sba.valid && !sba.isBlank) {
+                            const quint64 oldId = session.mainWindow.windowId;
+                            session.mainWindow = w;
+                            frameNonBlank = true;
+                            (void)session.display()->activateWindow(w.windowId);
+                            recorder.recordEvent(
+                                QStringLiteral("lifecycle"), {}, {}, QStringLiteral("WINDOW_REBOUND"), {},
+                                QStringLiteral("Window 0x%1 occluded by visible same-app SDI window '%2' (0x%3); rebound")
+                                    .arg(oldId, 0, 16)
+                                    .arg(w.title)
+                                    .arg(w.windowId, 0, 16));
+                            break;
                         }
-                        break;
                     }
                 }
             }
@@ -869,6 +880,46 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         const bool hasCrashBt = !dedicatedCrashBt.isEmpty();
 
         if (bizAlive && winMapped && frameNonBlank && !hasWineDbgWin && !hasCrashBt) {
+            // Non-masking state reset between functional cases: if the previous functional case left the app
+            // stuck inside Office Backstage ("文件") or a test-opened expected dialog/submenu, send Escape to
+            // return cleanly to AppState::Document so downstream cases are not poisoned (NEVER touch crash/error dialogs!).
+            if (session.needsDocumentStateReset
+                && !upcomingCaseId.startsWith(QLatin1String("BASE-"))
+                && session.display() && session.mainWindow.windowId != 0) {
+                session.needsDocumentStateReset = false;
+                bool blockedByUnexpectedDialog = false;
+                const quint64 actId = session.display()->activeWindow();
+                if (actId != 0 && actId != session.mainWindow.windowId) {
+                    for (const WindowInfo &w : session.display()->listWindows()) {
+                        if (w.windowId != actId) continue;
+                        if (StateKeeper::isWineCrashDialogWindow(w)) {
+                            blockedByUnexpectedDialog = true;
+                        } else {
+                            const DialogObservation dob = StateKeeper::inspectDialogNonMasking(
+                                w, QString(), QString(), session.lastExecutedAction, 1000, StateSignatures{});
+                            if (!dob.safeToAutoDismiss) {
+                                // Only auto-escape harmless same-app dialogs/backstage; never mask error dialogs
+                                if (dob.reasonCode == QLatin1String("UNEXPECTED_APP_ERROR_DIALOG")
+                                    || dob.reasonCode == QLatin1String("UNEXPECTED_ENV_DIALOG")) {
+                                    blockedByUnexpectedDialog = true;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+                if (!blockedByUnexpectedDialog) {
+                    (void)session.display()->activateWindow(session.mainWindow.windowId);
+                    (void)session.display()->sendKeyCombo({QStringLiteral("Escape")}, session.mainWindow.windowId, opts.cancelFlag);
+                    QThread::msleep(150);
+                    (void)session.display()->sendKeyCombo({QStringLiteral("Escape")}, session.mainWindow.windowId, opts.cancelFlag);
+                    QThread::msleep(150);
+                    recorder.recordEvent(
+                        QStringLiteral("lifecycle"), upcomingCaseId, {},
+                        QStringLiteral("STATE_RESET_TO_DOCUMENT"), {},
+                        QStringLiteral("Sent non-masking Escape to clear leftover Backstage/menu state before %1").arg(upcomingCaseId));
+                }
+            }
             return;
         }
 
@@ -1022,6 +1073,21 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         // A5 RunHealthMonitor circuit breaker check (excludes dependency chains, NOT_SUPPORTED, SKIP/CANCELLED)
         if (!res.cases.isEmpty() && res.cases.last().caseId == sp.caseId && !session.sessionLostUnrecoverable) {
             const CaseResult &lastCr = res.cases.last();
+            if (isBusinessWorkloadCase
+                && (lastCr.status == CaseStatus::Fail
+                    || lastCr.status == CaseStatus::Blocked
+                    || lastCr.status == CaseStatus::DispatchedUnverified)
+                && lastCr.dispatchStatus == DispatchStatus::Dispatched) {
+                session.needsDocumentStateReset = true;
+            } else if (isBusinessWorkloadCase
+                       && sp.source != CaseSource::Fixed
+                       && session.display() && session.mainWindow.windowId != 0
+                       && session.display()->activeWindow() != 0
+                       && session.display()->activeWindow() != session.mainWindow.windowId) {
+                // An AI/doc-derived case opened a modal dialog (e.g. Ctrl+1 Format Cells) and passed;
+                // reset back to Document before the next independent case (non-masking check still applies).
+                session.needsDocumentStateReset = true;
+            }
             const bool isDep = FailureAttributor::isDependencyChainBlock(lastCr.reasonCode, lastCr.detail);
             const HealthCheckResult hc = session.healthMonitor.recordCaseOutcome(lastCr, session.elapsedMs(), isDep);
             if (hc.circuitOpen) {

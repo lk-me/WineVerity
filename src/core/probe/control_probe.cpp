@@ -494,8 +494,8 @@ QList<ControlNode> ControlTreeSnapshot::parseTesseractTsv(const QByteArray &tsvB
         if (unscaledTop < 24 && (name.contains(QLatin1String("Excel"), Qt::CaseInsensitive)
                                  || name.contains(QLatin1String("Word"), Qt::CaseInsensitive)
                                  || name.contains(QLatin1String("PowerPoint"), Qt::CaseInsensitive)
-                                 || name.contains(QLatin1String("工作簿"))
-                                 || name.contains(QLatin1String("文档")))) {
+                                 || name.contains(QStringLiteral("工作簿"))
+                                 || name.contains(QStringLiteral("文档")))) {
             continue;
         }
         // Skip spreadsheet column letters (A..Z) and row numbers (1..30) in the lower document body
@@ -531,8 +531,23 @@ QList<ControlNode> ControlTreeSnapshot::parseTesseractTsv(const QByteArray &tsvB
             node.expandable = looksLikeExpandableUiLabel(name);
         }
 
-        node.sensitive = classifySensitiveCpp(node);
-        node.destructive = classifyDestructiveCpp(node);
+        const QString trimmedLower = name.trimmed().toLower();
+        const bool isPassiveTopBarLoginPill = (unscaledTop < 64)
+            && (static_cast<int>(windowSize.width() * invScale) >= 700)
+            && (localRect.left() > windowSize.width() / 2)
+            && (trimmedLower == QStringLiteral("登录")
+                || trimmedLower == QLatin1String("sign in")
+                || trimmedLower == QLatin1String("log in")
+                || trimmedLower == QLatin1String("login"));
+        if (isPassiveTopBarLoginPill) {
+            // Office/WPS main document window carries a passive top-right "登录"/"Sign in" account pill.
+            // Mark it destructive (never click!) without falsely flagging the whole document workspace as a login screen.
+            node.sensitive = false;
+            node.destructive = true;
+        } else {
+            node.sensitive = classifySensitiveCpp(node);
+            node.destructive = classifyDestructiveCpp(node);
+        }
         if (node.sensitive) {
             node.name = QStringLiteral("[REDACTED]");
             node.parentPath = QStringLiteral("[REDACTED]");

@@ -2,6 +2,7 @@
 
 #include "engine/gui_lifecycle.h"
 #include "engine/lifecycle_strategy.h"
+#include "engine/state_keeper.h"
 #include "parity/image_diff.h"
 #include "probe/control_probe.h"
 #include "probe/locator_chain.h"
@@ -468,18 +469,53 @@ StepResult UiActions::hotkey(const StepSpec &step,
     }
 
     if (requireObs || expectTitleChange || !expectedTitleRegex.isEmpty() || !ctx.caseId.startsWith(QLatin1String("BASE-"))) {
-        QThread::msleep(100);
+        QThread::msleep(isCtrlN ? 250 : 120);
     }
 
     QString afterTitle = beforeTitle;
     QSet<quint64> afterWinIds;
+    QList<WindowInfo> afterWins;
     bool mainStillPresent = false;
-    for (const WindowInfo &w : display->listWindows()) {
-        afterWinIds.insert(w.windowId);
-        if (w.windowId == session.mainWindow.windowId) {
-            mainStillPresent = true;
-            if (!w.title.isEmpty()) afterTitle = w.title;
+    WindowInfo newlyOpenedSdiWin;
+    auto pollAfterState = [&]() {
+        afterTitle = beforeTitle;
+        afterWinIds.clear();
+        afterWins = display->listWindows();
+        mainStillPresent = false;
+        newlyOpenedSdiWin = WindowInfo{};
+        for (const WindowInfo &w : afterWins) {
+            afterWinIds.insert(w.windowId);
+            if (w.windowId == session.mainWindow.windowId) {
+                mainStillPresent = true;
+                if (!w.title.isEmpty()) afterTitle = w.title;
+            } else if (!beforeWinIds.contains(w.windowId)
+                       && w.geometry.width() >= 500 && w.geometry.height() >= 360
+                       && !StateKeeper::isWineCrashDialogWindow(w)) {
+                const bool sameClass = !session.mainWindow.wmClass.isEmpty()
+                    && w.wmClass.compare(session.mainWindow.wmClass, Qt::CaseInsensitive) == 0;
+                const bool samePid = (session.mainWindow.pid > 0 && w.pid == session.mainWindow.pid);
+                if (sameClass || samePid) {
+                    newlyOpenedSdiWin = w;
+                }
+            }
         }
+    };
+    pollAfterState();
+    // Wine SDI apps (Excel/Word Ctrl+N) often take 300-1000ms to map the new workbook window.
+    if (isCtrlN && beforeWinIds == afterWinIds && afterTitle == beforeTitle) {
+        QElapsedTimer ctrlNWait;
+        ctrlNWait.start();
+        while (ctrlNWait.elapsed() < 1200 && !session.isCancelled()) {
+            QThread::msleep(150);
+            pollAfterState();
+            if (beforeWinIds != afterWinIds || afterTitle != beforeTitle) break;
+        }
+    }
+    if (newlyOpenedSdiWin.windowId != 0) {
+        session.mainWindow = newlyOpenedSdiWin;
+        mainStillPresent = true;
+        if (!newlyOpenedSdiWin.title.isEmpty()) afterTitle = newlyOpenedSdiWin.title;
+        (void)display->activateWindow(session.mainWindow.windowId);
     }
     const QImage afterFrame = mainStillPresent ? display->captureWindow(session.mainWindow.windowId) : QImage();
     const QImage afterRoot = recorder.captureRootEvidenceFrame(session.mainWindow.windowId);
@@ -491,6 +527,12 @@ StepResult UiActions::hotkey(const StepSpec &step,
         const ImageDiffResult diff = ImageDiff::compare(beforeFrame, afterFrame, QRect(), 10);
         if (diff.comparable) {
             visualDiffRatio = diff.pixelDiffRatio;
+        }
+    }
+    if (visualDiffRatio < minVisualDiff && !beforeRoot.isNull() && !afterRoot.isNull()) {
+        const ImageDiffResult rdiff = ImageDiff::compare(beforeRoot, afterRoot, QRect(), 10);
+        if (rdiff.comparable && rdiff.pixelDiffRatio > visualDiffRatio) {
+            visualDiffRatio = rdiff.pixelDiffRatio;
         }
     }
     const bool visualChanged = (visualDiffRatio >= minVisualDiff);

@@ -153,6 +153,15 @@ QStringList lookupKeyTipSequence(const QJsonObject &keytipsMap, const LocatorTar
 
     QStringList seq = extractSeq(target.targetPath.trimmed());
     if (!seq.isEmpty()) return seq;
+    // Try "Tab > Leaf" collapse for 3+ level doc paths like "开始 > 字体 > 加粗" -> "开始 > 加粗"
+    if (target.targetPath.contains(QLatin1String(">"))) {
+        const QString firstSeg = target.targetPath.section(QLatin1Char('>'), 0, 0).trimmed();
+        const QString lastSeg = target.targetPath.section(QLatin1Char('>'), -1).trimmed();
+        if (!firstSeg.isEmpty() && !lastSeg.isEmpty() && firstSeg != lastSeg) {
+            seq = extractSeq(firstSeg + QStringLiteral(" > ") + lastSeg);
+            if (!seq.isEmpty()) return seq;
+        }
+    }
     seq = extractSeq(target.targetName.trimmed());
     if (!seq.isEmpty()) return seq;
 
@@ -369,7 +378,7 @@ LocatorMatch LocatorChain::locateViaKeyTips(const LocatorTarget &target, const L
         m.detail = altRes.detail;
         return m;
     }
-    QThread::msleep(90);
+    QThread::msleep(180);
 
     const QImage afterAlt = ctx.display->captureWindow(ctx.windowId);
     const QString afterAltTitle = currentWindowTitle(ctx.display, ctx.windowId, beforeAltTitle);
@@ -422,7 +431,7 @@ LocatorMatch LocatorChain::locateViaKeyTips(const LocatorTarget &target, const L
             m.detail = QStringLiteral("KeyTips step '%1' dispatch failed: %2").arg(key, kRes.detail);
             return m;
         }
-        QThread::msleep(90);
+        QThread::msleep(180);
 
         const QImage curFrame = ctx.display->captureWindow(ctx.windowId);
         const QString curTitle = currentWindowTitle(ctx.display, ctx.windowId, prevTitle);
@@ -584,13 +593,74 @@ LocatorMatch LocatorChain::locateViaVisionSom(const LocatorTarget &target, const
     }
 
     const QImage frame = ctx.display->captureWindow(ctx.windowId);
-    if (frame.isNull() || !ctx.controlTree || !ctx.controlTree->valid) {
+    if (frame.isNull()) {
+        m.reasonCode = QStringLiteral("SOM_FRAME_UNAVAILABLE");
+        m.detail = QStringLiteral("Window frame unavailable for SoM");
+        return m;
+    }
+
+    // Build effective candidate tree: reuse live Win32 controlTree when rich, and augment/fallback
+    // with live offline OCR boxes for owner-drawn Ribbon apps (Excel/Word/WPS) so SoM always has marks!
+    ControlTreeSnapshot augmentedTree;
+    bool useAugmented = false;
+    int leafCount = 0;
+    bool hasOcrNodes = false;
+    if (ctx.controlTree && ctx.controlTree->valid) {
+        for (const auto &w : ctx.controlTree->windows) {
+            leafCount += w.controls.size();
+            for (const auto &c : w.controls) {
+                if (c.sourceLayer == QLatin1String("ocr")) hasOcrNodes = true;
+            }
+        }
+    }
+    if (!ctx.controlTree || !ctx.controlTree->valid || (!hasOcrNodes && leafCount <= 20)) {
+        QList<ControlNode> ocrNodes;
+        if (ctx.ocrOverride) {
+            ocrNodes = ctx.ocrOverride(frame, ctx.windowGeometry.topLeft());
+        } else if (ctx.capabilities.offlineOcrAvailable) {
+            ocrNodes = runTesseractOnWindowFrame(frame, ctx.windowGeometry.topLeft(), ctx.windowId);
+        }
+        if (!ocrNodes.isEmpty()) {
+            if (ctx.controlTree && ctx.controlTree->valid) {
+                augmentedTree = *ctx.controlTree;
+            } else {
+                augmentedTree.valid = true;
+                augmentedTree.probeName = QStringLiteral("ocr_som_fallback");
+                WindowControlTree wt;
+                wt.hwndHex = QStringLiteral("0x%1").arg(ctx.windowId, 0, 16);
+                wt.title = ctx.windowTitle;
+                wt.rect = ctx.windowGeometry.isValid() ? ctx.windowGeometry : frame.rect();
+                augmentedTree.windows.append(wt);
+            }
+            if (augmentedTree.windows.isEmpty()) {
+                WindowControlTree wt;
+                wt.hwndHex = QStringLiteral("0x%1").arg(ctx.windowId, 0, 16);
+                wt.title = ctx.windowTitle;
+                wt.rect = ctx.windowGeometry.isValid() ? ctx.windowGeometry : frame.rect();
+                augmentedTree.windows.append(wt);
+            }
+            augmentedTree.windows.first().controls.append(ocrNodes);
+            useAugmented = true;
+        }
+    }
+
+    const ControlTreeSnapshot *effectiveTree = useAugmented ? &augmentedTree : ctx.controlTree;
+    if (!effectiveTree || !effectiveTree->valid) {
         m.reasonCode = QStringLiteral("SOM_FRAME_UNAVAILABLE");
         m.detail = QStringLiteral("Window frame or candidate regions unavailable for SoM");
         return m;
     }
 
-    const SomAnnotationResult som = SomAnnotator::annotate(frame, *ctx.controlTree, ctx.windowGeometry.topLeft());
+    const PrivacyCheckResult augPriv = PrivacyGuard::checkScreenContext(ctx.windowTitle, effectiveTree);
+    if (!augPriv.safeToSend) {
+        m.reasonCode = QStringLiteral("PRIVACY_BLOCKED");
+        m.detail = augPriv.blockReason;
+        return m;
+    }
+
+    const QImage redactedFrame = PrivacyGuard::redactImageRegions(
+        frame, effectiveTree->allSensitiveRects(), ctx.windowGeometry.topLeft());
+    const SomAnnotationResult som = SomAnnotator::annotate(redactedFrame, *effectiveTree, ctx.windowGeometry.topLeft());
     if (som.markToControl.isEmpty()) {
         m.reasonCode = QStringLiteral("SOM_NO_MARKS");
         m.detail = QStringLiteral("No SoM markable candidates on current frame");
@@ -600,7 +670,7 @@ LocatorMatch LocatorChain::locateViaVisionSom(const LocatorTarget &target, const
     const QString wanted = !target.targetPath.isEmpty() ? target.targetPath : target.targetName;
     const QStringList hist{QStringLiteral("LOCATE_TARGET:%1").arg(wanted)};
     const AiExploreProposal prop = ctx.aiGateway->proposeExplorationStep(
-        som.annotatedImage, ctx.windowTitle, *ctx.controlTree, som.markToControl,
+        som.annotatedImage, ctx.windowTitle, *effectiveTree, som.markToControl,
         hist, 1, QStringLiteral("locator_som"), ctx.cancelFlag);
     if (!prop.ok || prop.targetMarkId <= 0 || !som.markToControl.contains(prop.targetMarkId)) {
         m.reasonCode = prop.reasonCode.isEmpty() ? QStringLiteral("VISION_SOM_NOT_FOUND") : prop.reasonCode;
