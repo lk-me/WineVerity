@@ -41,6 +41,7 @@ struct TestCaseSpec {
     bool planNotSupported = false;
     QString planNotSupportedReason;
     QString planNotSupportedDetail;
+    FailureAttribution planNotSupportedAttribution = FailureAttribution::Env;
     bool hasStressProfile = false;
     QJsonObject stressProfile;
     QList<StepSpec> steps;

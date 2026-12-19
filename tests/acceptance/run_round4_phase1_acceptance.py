@@ -161,8 +161,9 @@ def main() -> int:
         print("[1/7] F4+R4: Real Wine Office positive + --no-reopen + --no-close --no-reopen + --drop-first-copy + --wrong-reopen...")
         deb_office_ok = build_deb(td / "deb-off-ok", "wv-r4-off-ok", "--office-editor")
         rc, _, res, cases, rep_off_ok = run_cli(deb_office_ok, td / "rep-off-ok", "PROFILE_OFFICE")
-        assert rc == 0 and res["verdict"] == "PASS", f"Office positive failed: {res['verdict']} {cases.get('TC-OFF-001')}"
+        assert rc == 0 and res["verdict"] == "CONDITIONAL_PASS", f"Office positive failed: {res['verdict']} {cases.get('TC-OFF-001')}"
         assert cases["TC-OFF-001"]["status"] == "PASS", cases["TC-OFF-001"]
+        assert cases["TC-OFF-004"]["status"] == "BLOCKED", f"F6 BUG: TC-OFF-004 passed without baseline: {cases.get('TC-OFF-004')}"
         ok_close_evs = [
             json.loads(l) for l in (rep_off_ok / "events.jsonl").read_text(encoding="utf-8").splitlines()
             if l.strip() and json.loads(l).get("action") == "close_and_reopen_document"
@@ -257,12 +258,14 @@ def main() -> int:
                     "--export-dynamic-profile", str(exported_prof),
                 ],
             )
-        assert rc == 0 and res_h["verdict"] == "PASS", f"HIGH failed: {res_h['verdict']} {cases_h}"
+        assert rc == 0 and res_h["verdict"] == "CONDITIONAL_PASS", f"HIGH failed: {res_h['verdict']} {cases_h}"
         assert exported_prof.is_file(), "Exported dynamic profile not written"
         resp_dyn_ids = [cid for cid in cases_h if cid.startswith("TC-AI-RESP-")]
         clk_dyn_ids = [cid for cid in cases_h if cid.startswith("TC-AI-CLK-")]
         assert len(resp_dyn_ids) == 1 and len(clk_dyn_ids) == 1, f"Unexpected dynamic IDs: {list(cases_h.keys())}"
         resp_id, clk_id = resp_dyn_ids[0], clk_dyn_ids[0]
+        assert cases_h[resp_id]["status"] == "DISPATCHED_UNVERIFIED", f"Item#1 BUG: health-only AI case passed: {cases_h[resp_id]}"
+        assert cases_h[clk_id]["status"] == "PASS", cases_h[clk_id]
         # Check responsive dynamic case ran assert_window_responsive in events.jsonl
         ev_lines = [json.loads(l) for l in (rep_h / "events.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
         assert any(e.get("case_id") == resp_id and e.get("action") == "assert_window_responsive" for e in ev_lines), \
@@ -275,7 +278,7 @@ def main() -> int:
             profiles_dir=prof_low,
         )
         assert rc_l == 0 and res_l["verdict"] == "PASS", f"LOW replay on shifted buttons failed: {res_l}"
-        assert cases_l[resp_id]["status"] == "PASS", cases_l[resp_id]
+        assert resp_id not in cases_l, f"Item#1: unverified {resp_id} should not be exported into PASS dynamic profile!"
         assert cases_l[clk_id]["status"] == "PASS", cases_l[clk_id]
         low_evs = [json.loads(l) for l in (rep_l / "events.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
         clk_evs = [e for e in low_evs if e.get("case_id") == clk_id and e.get("action") == "click"]

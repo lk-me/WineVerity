@@ -2,6 +2,7 @@
 
 #include "ai/privacy_guard.h"
 #include "engine/lifecycle_strategy.h"
+#include "engine/state_keeper.h"
 
 #include <QElapsedTimer>
 #include <QFile>
@@ -588,7 +589,8 @@ StepResult GuiLifecycle::waitBusinessReady(const StepSpec &step,
                 const QString shotTag = (attempt >= 2)
                     ? QStringLiteral("base02_attempt%1_candidate").arg(attempt)
                     : QStringLiteral("base02_candidate_%1").arg(step.id);
-                const QString shot = recorder.saveScreenshot(shotTag, best.frame);
+                const QImage rootCand = recorder.captureRootEvidenceFrame(best.win.windowId);
+                const QString shot = recorder.saveScreenshot(shotTag, !rootCand.isNull() ? rootCand : best.frame);
                 if (!shot.isEmpty()) {
                     sr.evidencePaths.append(shot);
                     ctx.caseEvidence.append(shot);
@@ -638,9 +640,7 @@ StepResult GuiLifecycle::waitBusinessReady(const StepSpec &step,
         QThread::msleep(static_cast<unsigned long>(std::min<qint64>(200, rem)));
     }
 
-    const QImage shot = (lastCandidate.windowId != 0)
-        ? session.display()->captureWindow(lastCandidate.windowId)
-        : session.display()->captureScreen();
+    const QImage shot = recorder.captureRootEvidenceFrame(lastCandidate.windowId);
     const QString failTag = (attempt >= 2)
         ? QStringLiteral("base02_attempt%1_not_ready").arg(attempt)
         : QStringLiteral("base02_not_ready");
@@ -840,7 +840,8 @@ StepResult GuiLifecycle::assertWindowReady(const StepSpec &step,
                 const QString readyTag = (attempt >= 2)
                     ? QStringLiteral("base02_attempt%1_ready_%2").arg(attempt).arg(step.id)
                     : QStringLiteral("base02_ready_%1").arg(step.id);
-                const QString shot = recorder.saveScreenshot(readyTag, frame);
+                const QImage rootReady = recorder.captureRootEvidenceFrame(best.windowId);
+                const QString shot = recorder.saveScreenshot(readyTag, !rootReady.isNull() ? rootReady : frame);
                 if (!shot.isEmpty()) {
                     sr.evidencePaths.append(shot);
                     ctx.caseEvidence.prepend(shot);
@@ -887,9 +888,7 @@ StepResult GuiLifecycle::assertWindowReady(const StepSpec &step,
     }
 
     // Assertion failed: preserve screenshot evidence and exact planned vs observed size
-    const QImage shot = (lastWin.windowId != 0)
-        ? session.display()->captureWindow(lastWin.windowId)
-        : session.display()->captureScreen();
+    const QImage shot = recorder.captureRootEvidenceFrame(lastWin.windowId);
     const QString failTag = (attempt >= 2)
         ? QStringLiteral("base02_attempt%1_%2_failed").arg(attempt).arg(step.id)
         : QStringLiteral("base02_%1_failed").arg(step.id);
@@ -1016,6 +1015,19 @@ StepResult GuiLifecycle::requestGracefulExit(const StepSpec &step,
                               .arg(session.mainWindow.windowId, 0, 16);
             return sr;
         }
+        // For multi-window SDI apps (e.g. Excel with "工作簿1" + "工作簿2"), also send wm_close to sibling
+        // top-level document windows of the same app so closing only one workbook doesn't cause exit timeout.
+        for (const WindowInfo &w : display->listWindows()) {
+            if (w.windowId == session.mainWindow.windowId || w.windowId == 0) continue;
+            if (StateKeeper::isWineCrashDialogWindow(w) || StateKeeper::isSaveChangesDialogWindow(w)) continue;
+            const bool sameClass = !session.mainWindow.wmClass.isEmpty()
+                && w.wmClass.compare(session.mainWindow.wmClass, Qt::CaseInsensitive) == 0;
+            const bool samePid = (session.mainWindow.pid > 0 && w.pid == session.mainWindow.pid);
+            if ((sameClass || samePid) && w.geometry.width() >= 500 && w.geometry.height() >= 360) {
+                QThread::msleep(80);
+                (void)display->closeWindow(w.windowId);
+            }
+        }
     }
 
     // Check cancellation immediately after dispatch (R4: cancelDuringClose!)
@@ -1065,6 +1077,8 @@ StepResult GuiLifecycle::assertCleanExitAndZeroZombies(const StepSpec &step,
     exitTimer.start();
     const qint64 deadlineMs = session.elapsedMs() + exitTimeoutMs;
     bool exitedCleanly = false;
+    bool savePromptHandled = false;
+    int savePromptAttempts = 0;
     qint64 exitElapsed = -1;
 
     while (true) {
@@ -1082,13 +1096,83 @@ StepResult GuiLifecycle::assertCleanExitAndZeroZombies(const StepSpec &step,
         for (const auto &p : procs) {
             if (p.role == ProcessRole::Business && p.state != 'Z') bizAlive += 1;
         }
-        if (bizAlive == 0 && (!session.display() || session.display()->listWindows().isEmpty())) {
+        const QList<WindowInfo> curWins = session.display() ? session.display()->listWindows() : QList<WindowInfo>{};
+        if (bizAlive == 0 && curWins.isEmpty()) {
             exitedCleanly = true;
             exitElapsed = exitTimer.elapsed();
             if (attempt == 1 || session.result().telemetry.gracefulExitMs < 0) {
                 session.result().telemetry.gracefulExitMs = exitElapsed;
             }
             break;
+        }
+
+        // Item #4: Before failing GRACEFUL_EXIT_TIMEOUT, inspect mapped windows for a "是否保存更改" / "Save changes"
+        // confirmation dialog caused by our earlier test edits! Screenshot + inspect via StateKeeper non-masking FIRST,
+        // then choose "Don't Save" (Alt+N / Right+Return) and record as EXPECTED_TEST_DIALOG (test-action-induced).
+        if (session.display() && savePromptAttempts < 2 && exitTimer.elapsed() >= 900) {
+            WindowInfo saveDlg;
+            bool foundSaveDlg = false;
+            for (const WindowInfo &w : curWins) {
+                if (StateKeeper::isWineCrashDialogWindow(w)) {
+                    // Never mask a crash dialog during exit!
+                    foundSaveDlg = false;
+                    break;
+                }
+                if (StateKeeper::isSaveChangesDialogWindow(w)) {
+                    saveDlg = w;
+                    foundSaveDlg = true;
+                    break;
+                }
+                // Secondary smaller modal dialog spawned after graceful exit request on Office/WPS
+                if (w.windowId != session.mainWindow.windowId
+                    && w.geometry.isValid() && w.geometry.width() >= 200 && w.geometry.width() <= 720
+                    && w.geometry.height() >= 90 && w.geometry.height() <= 420) {
+                    const QString tLow = w.title.toLower();
+                    if (tLow.contains(QLatin1String("excel")) || tLow.contains(QLatin1String("word"))
+                        || tLow.contains(QLatin1String("powerpoint")) || tLow.contains(QLatin1String("wps"))
+                        || tLow.contains(QLatin1String("save")) || w.title.contains(QStringLiteral("保存"))) {
+                        saveDlg = w;
+                        foundSaveDlg = true;
+                        break;
+                    }
+                }
+            }
+            if (foundSaveDlg) {
+                ++savePromptAttempts;
+                const QImage dlgRoot = recorder.captureRootEvidenceFrame(saveDlg.windowId);
+                const QString dlgEv = recorder.saveScreenshot(
+                    QStringLiteral("base06_save_prompt_%1").arg(savePromptAttempts), dlgRoot);
+                if (!dlgEv.isEmpty()) {
+                    sr.evidencePaths.append(dlgEv);
+                    ctx.caseEvidence.append(dlgEv);
+                }
+                const DialogObservation dObs = StateKeeper::inspectDialogNonMasking(
+                    saveDlg, saveDlg.title, dlgEv,
+                    QStringLiteral("request_graceful_exit"), exitTimer.elapsed(), StateSignatures{});
+                if (dObs.safeToAutoDismiss || StateKeeper::isSaveChangesDialogWindow(saveDlg)) {
+                    recorder.recordEvent(
+                        QStringLiteral("lifecycle"), ctx.caseId, step.id,
+                        QStringLiteral("EXPECTED_TEST_DIALOG"), QStringLiteral("EXPECTED_TEST_DIALOG"),
+                        QStringLiteral("Detected save-changes prompt '%1' (%2) on exit; StateKeeper selecting Don't Save (test-action-induced)")
+                            .arg(saveDlg.title, saveDlg.wmClass),
+                        dlgEv);
+                    (void)session.display()->activateWindow(saveDlg.windowId);
+                    QThread::msleep(120);
+                    if (savePromptAttempts == 1) {
+                        (void)session.display()->sendKeyCombo(
+                            {QStringLiteral("Alt"), QStringLiteral("N")}, saveDlg.windowId, session.options().cancelFlag);
+                    } else {
+                        (void)session.display()->sendKeyCombo(
+                            {QStringLiteral("Right")}, saveDlg.windowId, session.options().cancelFlag);
+                        QThread::msleep(100);
+                        (void)session.display()->sendKeyCombo(
+                            {QStringLiteral("Return")}, saveDlg.windowId, session.options().cancelFlag);
+                    }
+                    savePromptHandled = true;
+                    QThread::msleep(400);
+                    continue;
+                }
+            }
         }
 
         const qint64 rem = session.remainingBudgetMs(deadlineMs);
@@ -1130,14 +1214,16 @@ StepResult GuiLifecycle::assertCleanExitAndZeroZombies(const StepSpec &step,
 
     sr.extra.insert(QStringLiteral("residual_business_procs"), residualBiz);
     sr.extra.insert(QStringLiteral("zombie_procs"), zombies);
+    sr.extra.insert(QStringLiteral("save_prompt_handled"), savePromptHandled);
     sr.assertionExecuted = true;
     if (exitedCleanly && residualBiz == 0 && zombies == 0) {
         sr.durationMs = exitElapsed;
         sr.extra.insert(QStringLiteral("graceful_exit_ms"), exitElapsed);
         sr.outcome = StepOutcome::Pass;
-        sr.observed = QStringLiteral("Exited cleanly in %1 ms with 0 residual business procs and 0 zombies (attempt=%2)")
+        sr.observed = QStringLiteral("Exited cleanly in %1 ms with 0 residual business procs and 0 zombies (attempt=%2%3)")
                           .arg(exitElapsed)
-                          .arg(attempt);
+                          .arg(attempt)
+                          .arg(savePromptHandled ? QStringLiteral(", save_prompt=dismissed_dont_save") : QString());
         return sr;
     }
 

@@ -231,32 +231,73 @@ EffectiveWineInfo ArchProbe::resolveEffectiveWine(const CandidateEntry &entry,
                                                   const HostEnvironment &hostEnv,
                                                   bool useInstalledAppRoot) {
     EffectiveWineInfo out;
+    QString manifestVersionHint;
+
+    // F11 (Item #8): Strictly require an absolute executable regular FILE (NEVER a directory or bare version label!)
+    auto isExecFile = [](const QString &path) -> bool {
+        if (!path.startsWith(QLatin1Char('/'))) return false;
+        const QFileInfo fi(path);
+        return fi.exists() && fi.isFile() && fi.isExecutable();
+    };
 
     auto mapToHostExec = [&](const QString &logicalPath) -> QString {
-        if (logicalPath.isEmpty()) return {};
-        if (!useInstalledAppRoot && !rootfsDir.isEmpty() && logicalPath.startsWith(QLatin1Char('/'))) {
-            const QString inRootfs = rootfsDir + logicalPath;
-            if (QFileInfo(inRootfs).isExecutable()) {
+        if (!logicalPath.startsWith(QLatin1Char('/'))) return {};
+        if (!useInstalledAppRoot && !rootfsDir.isEmpty()) {
+            const QString inRootfs = QDir::cleanPath(rootfsDir + logicalPath);
+            if (isExecFile(inRootfs)) {
                 return inRootfs;
             }
         }
-        if (QFileInfo(logicalPath).isExecutable()) {
+        if (isExecFile(logicalPath)) {
             return logicalPath;
         }
         return {};
     };
 
+    auto resolveNonEmptyVersion = [&](const QString &hostExec, const QString &logicalPath) -> QString {
+        QString ver = probeWineVersion(hostExec).trimmed();
+        if (!ver.isEmpty()) return ver;
+        if (!manifestVersionHint.isEmpty()) return manifestVersionHint;
+        static const QRegularExpression wineVerRx(QStringLiteral(R"((wine-\d+\.\d+(?:\.\d+)?))"),
+                                                  QRegularExpression::CaseInsensitiveOption);
+        const auto m = wineVerRx.match(logicalPath);
+        if (m.hasMatch()) return m.captured(1);
+        if (!hostEnv.systemWineVersion.trimmed().isEmpty()) return hostEnv.systemWineVersion.trimmed();
+        return QStringLiteral("unknown");
+    };
+
     auto tryCandidate = [&](const QString &logicalPath, const QString &source) -> bool {
-        const QString cleanPath = logicalPath.trimmed();
-        if (cleanPath.isEmpty()) return false;
+        const QString cleanPath = QDir::cleanPath(logicalPath.trimmed());
+        if (!cleanPath.startsWith(QLatin1Char('/'))) return false;
         const QString hostExec = mapToHostExec(cleanPath);
         if (hostExec.isEmpty()) return false;
         out.winePath = cleanPath;
         out.hostExecPath = hostExec;
         out.source = source;
-        out.wineVersion = probeWineVersion(hostExec);
+        out.wineVersion = resolveNonEmptyVersion(hostExec, cleanPath);
         return true;
     };
+
+    // Pre-scan ExeHarbor install-manifest.txt for Bundled-Wine version label (e.g. "wine-11.16") as fallback hint
+    if (!entry.appRoot.isEmpty()) {
+        const QString manifestLogical = entry.appRoot + QStringLiteral("/install-manifest.txt");
+        const QString manifestHost = (!useInstalledAppRoot && !rootfsDir.isEmpty())
+            ? (rootfsDir + manifestLogical)
+            : manifestLogical;
+        QFile mf(manifestHost);
+        if (mf.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            while (!mf.atEnd()) {
+                const QString line = QString::fromUtf8(mf.readLine()).trimmed();
+                if (line.startsWith(QLatin1String("Bundled-Wine:"), Qt::CaseInsensitive)) {
+                    const QString val = line.section(QLatin1Char(':'), 1).trimmed();
+                    if (!val.isEmpty() && !val.startsWith(QLatin1Char('/'))) {
+                        manifestVersionHint = val;
+                    }
+                    break;
+                }
+            }
+        }
+    }
 
     // 1. Inspect live running business / wineserver processes (/proc/<pid>/environ WINELOADER and /proc/<pid>/exe)
     for (qint64 pid : candidatePids) {
@@ -300,7 +341,7 @@ EffectiveWineInfo ArchProbe::resolveEffectiveWine(const CandidateEntry &entry,
         }
     }
 
-    // 2. Inspect ExeHarbor install-manifest.txt (Bundled-Wine: ...) and <appRoot>/wine/bin/wine
+    // 2. Inspect ExeHarbor install-manifest.txt (absolute Wine-Bin/Bundled-Wine path) and <appRoot>/wine/bin/wine
     if (!entry.appRoot.isEmpty()) {
         const QString manifestLogical = entry.appRoot + QStringLiteral("/install-manifest.txt");
         const QString manifestHost = (!useInstalledAppRoot && !rootfsDir.isEmpty())
@@ -313,22 +354,30 @@ EffectiveWineInfo ArchProbe::resolveEffectiveWine(const CandidateEntry &entry,
                 if (line.startsWith(QLatin1String("Bundled-Wine:"), Qt::CaseInsensitive)
                     || line.startsWith(QLatin1String("Wine-Bin:"), Qt::CaseInsensitive)) {
                     const QString val = line.section(QLatin1Char(':'), 1).trimmed();
-                    if (tryCandidate(val, QStringLiteral("bundled_manifest"))) {
+                    if (val.startsWith(QLatin1Char('/')) && tryCandidate(val, QStringLiteral("bundled_manifest"))) {
                         return out;
                     }
                 }
             }
         }
 
-        for (const QString &rel : {QStringLiteral("/wine/bin/wine"), QStringLiteral("/wine/bin/wine64"),
+        for (const QString &rel : {QStringLiteral("/wine/bin/wine"),
+                                   QStringLiteral("/wine/bin/wine64"),
+                                   QStringLiteral("/wine/lib/wine/x86_64-unix/wine"),
                                    QStringLiteral("/runtime/wine/bin/wine")}) {
             if (tryCandidate(entry.appRoot + rel, QStringLiteral("bundled_manifest"))) {
                 return out;
             }
         }
+        if (!manifestVersionHint.isEmpty()) {
+            const QString optCand = QStringLiteral("/opt/%1/bin/wine").arg(manifestVersionHint);
+            if (tryCandidate(optCand, QStringLiteral("bundled_manifest"))) {
+                return out;
+            }
+        }
     }
 
-    // 3. Parse launcher script for WINE_BIN= / WINELOADER= / WINE=
+    // 3. Parse launcher script for WINE_BIN= / WINELOADER= / WINE= or exec '/.../wine'
     if (!entry.resolvedLauncher.isEmpty()) {
         const QString launcherHost = (!useInstalledAppRoot && !rootfsDir.isEmpty()
                                       && entry.resolvedLauncher.startsWith(QLatin1Char('/')))
@@ -350,13 +399,32 @@ EffectiveWineInfo ArchProbe::resolveEffectiveWine(const CandidateEntry &entry,
                     return out;
                 }
             }
+            static const QRegularExpression execRx(QStringLiteral(
+                R"((?:^|\n)\s*exec\s+["']?(/[^"'\s]+/wine(?:64)?)["']?)"));
+            QRegularExpressionMatchIterator eit = execRx.globalMatch(text);
+            while (eit.hasNext()) {
+                QString val = eit.next().captured(1).trimmed();
+                if (!entry.appRoot.isEmpty()) {
+                    val.replace(QStringLiteral("$APP_ROOT"), entry.appRoot);
+                    val.replace(QStringLiteral("${APP_ROOT}"), entry.appRoot);
+                }
+                if (val.startsWith(QLatin1Char('/')) && tryCandidate(val, QStringLiteral("launcher_script"))) {
+                    return out;
+                }
+            }
         }
     }
 
-    // 4. Fallback to host system Wine
+    // 4. Fallback to host system Wine (always absolute path and non-empty version!)
     out.winePath = hostEnv.systemWinePath;
-    out.hostExecPath = hostEnv.systemWinePath;
-    out.wineVersion = hostEnv.systemWineVersion;
+    if (!out.winePath.startsWith(QLatin1Char('/'))) {
+        const QString found = QStandardPaths::findExecutable(QStringLiteral("wine"));
+        if (!found.isEmpty()) out.winePath = found;
+    }
+    out.hostExecPath = out.winePath;
+    out.wineVersion = !hostEnv.systemWineVersion.trimmed().isEmpty()
+        ? hostEnv.systemWineVersion.trimmed()
+        : resolveNonEmptyVersion(out.hostExecPath, out.winePath);
     out.source = QStringLiteral("system_default");
     return out;
 }

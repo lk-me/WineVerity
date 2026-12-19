@@ -131,6 +131,7 @@ public:
     QJsonObject lastExecutedStepParams;
     qint64 lastActionMonoMs = -1;
     int autoRelaunchCount = 0;
+    qint64 wineLogRelaunchOffset = 0;
     bool sessionLostUnrecoverable = false;
     QString sessionLostRootCauseCase;
     QString sessionLostRootCauseStep;

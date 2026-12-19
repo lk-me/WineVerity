@@ -2,7 +2,38 @@
 
 #include "engine/failure_attributor.h"
 
+#include <QSet>
+
 namespace wv {
+
+namespace {
+
+bool isSessionOrFrameworkAnomaly(const CaseResult &cr, const QString &rcUpper) {
+    static const QSet<QString> kAnomalyReasons = {
+        QStringLiteral("WINDOW_ACTIVATE_FAILED"),
+        QStringLiteral("DISPLAY_CAPTURE_FAILED"),
+        QStringLiteral("FRAME_CAPTURE_FAILED"),
+        QStringLiteral("APP_SESSION_LOST"),
+        QStringLiteral("SESSION_UNOBSERVABLE"),
+        QStringLiteral("WINDOW_FOCUS_LOST"),
+        QStringLiteral("NO_TARGET_WINDOW"),
+        QStringLiteral("TARGET_WINDOW_MISSING"),
+        QStringLiteral("CONTROL_PROBE_CRASHED"),
+        QStringLiteral("CONTROL_PROBE_FAILED"),
+        QStringLiteral("CONTROL_PROBE_UNAVAILABLE"),
+        QStringLiteral("CLICK_TARGET_NOT_FOUND"),
+        QStringLiteral("CLICK_SEND_FAILED"),
+        QStringLiteral("TEXT_INPUT_FAILED"),
+        QStringLiteral("FAST_PASS_NO_EVIDENCE_GUARD"),
+        QStringLiteral("DISPLAY_DRIVER_ERROR"),
+    };
+    if (kAnomalyReasons.contains(rcUpper)) {
+        return true;
+    }
+    return cr.attribution == FailureAttribution::Framework;
+}
+
+} // namespace
 
 RunHealthMonitor::RunHealthMonitor(RunHealthConfig cfg)
     : m_cfg(cfg) {}
@@ -13,14 +44,21 @@ HealthCheckResult RunHealthMonitor::recordCaseOutcome(const CaseResult &cr,
     HealthCheckResult res;
     res.circuitOpen = m_circuitOpen;
 
-    // Review-7 #5: Strictly exclude plan-time NOT_SUPPORTED, N/A, user SKIP / CANCELLED,
-    // and upstream dependency-chain blocks from tripping the circuit breaker!
+    // Review-7 #5 & Follow-up Item #5:
+    // Strictly exclude DISPATCHED_UNVERIFIED, plan-time NOT_SUPPORTED, N/A, SKIP/CANCELLED,
+    // NO_BUSINESS_ASSERTION / NO_VERIFIED_ASSERTION / NO_ACTION_DISPATCHED, and dependency-chain blocks!
+    // Circuit breaker ONLY counts session or framework anomalies (activation fail, null capture, session loss).
     const QString rcUpper = cr.reasonCode.trimmed().toUpper();
-    if (cr.status == CaseStatus::NotSupported
+    if (cr.status == CaseStatus::DispatchedUnverified
+        || cr.status == CaseStatus::NotSupported
         || cr.status == CaseStatus::NotApplicable
         || cr.status == CaseStatus::Skip
         || rcUpper == QLatin1String("CANCELLED")
-        || rcUpper == QLatin1String("USER_CANCELLED")) {
+        || rcUpper == QLatin1String("USER_CANCELLED")
+        || rcUpper == QLatin1String("NO_BUSINESS_ASSERTION")
+        || rcUpper == QLatin1String("NO_VERIFIED_ASSERTION")
+        || rcUpper == QLatin1String("NO_ACTION_DISPATCHED")
+        || rcUpper == QLatin1String("NO_BUSINESS_ASSERTION_DESIGN")) {
         return res;
     }
     if (dependencyChainBlock || FailureAttributor::isDependencyChainBlock(cr.reasonCode, cr.detail)) {
@@ -37,6 +75,11 @@ HealthCheckResult RunHealthMonitor::recordCaseOutcome(const CaseResult &cr,
         m_lastReasonCode.clear();
         m_consecutiveSameReason = 0;
         m_window.append(WindowSample{monoMs, false, QString()});
+        return res;
+    }
+
+    // Ignore non-session / non-framework outcomes (e.g. normal app functional FAILs or missing baselines)
+    if (!isSessionOrFrameworkAnomaly(cr, rcUpper)) {
         return res;
     }
 

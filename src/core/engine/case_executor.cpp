@@ -1,6 +1,7 @@
 #include "engine/case_executor.h"
 
 #include "engine/failure_attributor.h"
+#include "engine/state_keeper.h"
 #include "report/result_aggregator.h"
 
 #include <QElapsedTimer>
@@ -57,9 +58,7 @@ bool isBusinessInputAction(const QString &action) {
 }
 
 bool isLivenessOnlyAssertion(const QString &action) {
-    return action == QLatin1String("assert_window_responsive")
-        || action == QLatin1String("assert_business_process_alive")
-        || action == QLatin1String("assert_frame_not_blank");
+    return ResultAggregator::isHealthOnlyAssertion(action);
 }
 
 void appendUniqueEvidence(QStringList *dst, const QStringList &src) {
@@ -102,7 +101,9 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
             0, 0, 0);
         cr.dispatchStatus = DispatchStatus::BlockedPrecheck;
         cr.verificationStatus = VerificationStatus::NotApplicable;
-        cr.attribution = FailureAttribution::Env;
+        cr.attribution = (spec.planNotSupportedAttribution != FailureAttribution::None)
+            ? spec.planNotSupportedAttribution
+            : FailureAttribution::Env;
         recorder.recordCaseResult(cr);
         return CaseStatus::NotSupported;
     }
@@ -303,13 +304,22 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
     QString failStepId, failRc, failExpected, failObserved, failMsg;
     QString lastSuccessObserved;
 
+    bool sawDestructiveStepInCase = false;
     for (const StepSpec &st : spec.steps) {
-        // Track last executed action for A1/F2 session-loss root-cause attribution
-        session.lastExecutedCaseId = spec.caseId;
-        session.lastExecutedStepId = st.id;
-        session.lastExecutedAction = st.action;
-        session.lastExecutedStepParams = st.params;
-        session.lastActionMonoMs = session.elapsedMs();
+        // Track last executed action for A1/F2 session-loss root-cause attribution.
+        // Never allow a trailing post-action health assertion in the SAME case to overwrite a just-executed
+        // session-destructive action (e.g. s1=Alt+F4 followed by s2=assert_window_responsive)!
+        const bool isDestructive = FailureAttributor::isSessionDestructiveAction(st.action, st.params);
+        if (isDestructive || !sawDestructiveStepInCase || !isLivenessOnlyAssertion(st.action)) {
+            session.lastExecutedCaseId = spec.caseId;
+            session.lastExecutedStepId = st.id;
+            session.lastExecutedAction = st.action;
+            session.lastExecutedStepParams = st.params;
+            session.lastActionMonoMs = session.elapsedMs();
+            if (isDestructive) {
+                sawDestructiveStepInCase = true;
+            }
+        }
 
         const StepResult sr = m_stepExecutor.execute(st, ctx, session, recorder);
         recorder.recordStepResult(stage, spec.caseId, sr, spec.required);
@@ -321,11 +331,20 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
             if (sr.outcome == StepOutcome::Pass) {
                 assertionsPassed += 1;
                 if (!isLivenessOnlyAssertion(sr.action)) {
-                    ctx.hadNonLivenessAssertion = true;
+                    if (sr.action == QLatin1String("assert_visible")
+                        && st.params.value(QLatin1String("reference_image")).toString().trimmed().isEmpty()) {
+                        // Plain assert_visible without reference_image is health-only non-blankness check
+                    } else {
+                        ctx.hadNonLivenessAssertion = true;
+                        ctx.hadBusinessAssertionVerified = true;
+                    }
                 }
             } else if (sr.outcome == StepOutcome::Fail) {
                 assertionsFailed += 1;
             }
+        }
+        if (sr.outcome == StepOutcome::Pass && ctx.hadObservableBusinessEffect) {
+            ctx.hadBusinessAssertionVerified = true;
         }
 
         if (sr.outcome == StepOutcome::Pass) {
@@ -370,12 +389,47 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
     }
 
     if (stepBlocked) {
+        // Item #3: Check whether a Wine crash dialog (winedbg) caused this step block; if so, promote to APP_CRASH!
+        if (session.display() && session.display()->isRunning()) {
+            const QList<ProcessSnapshot> curProcs = session.options().disableProcessTelemetry
+                ? QList<ProcessSnapshot>{}
+                : session.telemetry().scanTaskProcesses();
+            WineCrashObservation crash = StateKeeper::detectWineCrash(
+                session.display()->listWindows(), curProcs,
+                session.sandbox().paths().wineLogPath, session.wineLogRelaunchOffset);
+            if (crash.detected) {
+                crash.backtraceText = StateKeeper::waitForCompleteWineBacktrace(
+                    session.sandbox().paths().wineLogPath,
+                    crash.backtraceText,
+                    crash.hasWineDbgProcess || crash.hasWineDbgWindow,
+                    8000,
+                    session.options().cancelFlag,
+                    session.wineLogRelaunchOffset);
+                stepBlocked = false;
+                stepFailed = true;
+                failRc = QStringLiteral("APP_CRASH");
+                failExpected = QStringLiteral("Application remains stable without crashing");
+                failObserved = crash.summary;
+                failMsg = QStringLiteral("Step %1 (%2) crashed: %3").arg(failStepId, spec.caseId, crash.summary);
+                session.result().appCrashed = true;
+                if (!crash.backtraceText.isEmpty()) {
+                    ctx.crashBacktrace = crash.backtraceText;
+                    const QString btRel = recorder.saveCrashBacktrace(
+                        QStringLiteral("%1_%2_crash").arg(spec.caseId, failStepId), crash.backtraceText);
+                    if (!btRel.isEmpty()) appendUniqueEvidence(&ctx.caseEvidence, {btRel});
+                }
+            }
+        }
+    }
+
+    if (stepBlocked) {
         // F8: Automatically capture root fullscreen + windows.json + processes.json on first non-PASS per case
         appendUniqueEvidence(&ctx.caseEvidence,
                              recorder.captureFailureEvidenceTrio(QStringLiteral("%1_%2_blocked").arg(spec.caseId, failStepId)));
-        // F1: Runtime step block is ALWAYS CaseStatus::Blocked (or ENV_BLOCKED if attributed to ENV)
+        // F1: Runtime step block is ALWAYS CaseStatus::Blocked (or ENV_BLOCKED if attributed to ENV/PACKAGE)
         const AttributionDecision attrDec = FailureAttributor::classifyFailure(failRc, failMsg);
-        const CaseStatus blkStatus = (attrDec.attribution == FailureAttribution::Env)
+        const CaseStatus blkStatus = (attrDec.attribution == FailureAttribution::Env
+                                      || attrDec.attribution == FailureAttribution::Package)
             ? CaseStatus::EnvBlocked
             : CaseStatus::Blocked;
         CaseResult cr = buildBaseCaseResult(
@@ -393,24 +447,61 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
     }
 
     if (stepFailed) {
+        // Item #3: If winedbg crash dialog or Wine backtrace is present, classify as APP_CRASH (NEVER DOCUMENT_SAVE_FAILED!)
+        if (failRc != QLatin1String("APP_CRASH") && session.display() && session.display()->isRunning()) {
+            const QList<ProcessSnapshot> curProcs = session.options().disableProcessTelemetry
+                ? QList<ProcessSnapshot>{}
+                : session.telemetry().scanTaskProcesses();
+            WineCrashObservation crash = StateKeeper::detectWineCrash(
+                session.display()->listWindows(), curProcs,
+                session.sandbox().paths().wineLogPath, session.wineLogRelaunchOffset);
+            if (crash.detected) {
+                crash.backtraceText = StateKeeper::waitForCompleteWineBacktrace(
+                    session.sandbox().paths().wineLogPath,
+                    crash.backtraceText,
+                    crash.hasWineDbgProcess || crash.hasWineDbgWindow,
+                    8000,
+                    session.options().cancelFlag,
+                    session.wineLogRelaunchOffset);
+                failRc = QStringLiteral("APP_CRASH");
+                session.result().appCrashed = true;
+                if (!crash.summary.isEmpty()) {
+                    failObserved = crash.summary + QStringLiteral(" (original: ") + failObserved + QLatin1Char(')');
+                    failMsg = QStringLiteral("Step %1 crashed: %2").arg(failStepId, crash.summary);
+                }
+                if (!crash.backtraceText.isEmpty() && ctx.crashBacktrace.isEmpty()) {
+                    ctx.crashBacktrace = crash.backtraceText;
+                    const QString btRel = recorder.saveCrashBacktrace(
+                        QStringLiteral("%1_%2_crash").arg(spec.caseId, failStepId), crash.backtraceText);
+                    if (!btRel.isEmpty()) appendUniqueEvidence(&ctx.caseEvidence, {btRel});
+                }
+            }
+        }
+        if (failRc == QLatin1String("APP_CRASH")) {
+            session.result().appCrashed = true;
+        }
+
         // F8: Automatically capture failure evidence trio on FAIL/ENV_BLOCKED
         appendUniqueEvidence(&ctx.caseEvidence,
                              recorder.captureFailureEvidenceTrio(QStringLiteral("%1_%2_failed").arg(spec.caseId, failStepId)));
 
         const AttributionDecision attrDec = FailureAttributor::classifyFailure(failRc, failMsg);
-        // F9: Environment/packaging failures (e.g. WINE_REPARSE_XATTR_MISSING) MUST record ENV_BLOCKED
-        // and ENV-attributed defect ONLY — NEVER an APP P0 application defect!
-        if (attrDec.attribution == FailureAttribution::Env) {
+        // F9 / Item #9: Environment or ExeHarbor packaging failures (e.g. WINE_REPARSE_XATTR_MISSING -> PACKAGE)
+        // MUST record ENV_BLOCKED and non-APP defect ONLY — NEVER an APP P0 application defect!
+        if (attrDec.attribution == FailureAttribution::Env || attrDec.attribution == FailureAttribution::Package) {
             CaseResult cr = buildBaseCaseResult(
                 spec, CaseStatus::EnvBlocked, failRc, failMsg, durMs, assertionsPassed, assertionsFailed, ctx.caseEvidence);
             cr.dispatchStatus = anyDispatched ? DispatchStatus::Dispatched : DispatchStatus::DispatchFailed;
             cr.verificationStatus = VerificationStatus::NotApplicable;
-            cr.attribution = FailureAttribution::Env;
+            cr.attribution = attrDec.attribution;
             cr.locatorUsed = ctx.lastLocatorUsed;
             cr.locatorConfidence = ctx.lastLocatorConfidence;
             recorder.recordCaseResult(cr);
             recorder.recordDefect(spec.severity, spec.caseId, failStepId, failMsg, failExpected, failObserved,
-                                  ctx.caseEvidence, FailureAttribution::Env, failRc);
+                                  ctx.caseEvidence, attrDec.attribution, failRc);
+            if (attrDec.attribution == FailureAttribution::Package && !attrDec.fixSuggestion.isEmpty()) {
+                session.result().packageDefectAdvice = attrDec.fixSuggestion;
+            }
             if (spec.required || spec.caseId == QLatin1String("BASE-01") || spec.caseId == QLatin1String("BASE-02")) {
                 session.result().fatalEnvBlocked = true;
                 session.result().fatalEnvReason = failMsg;
@@ -433,22 +524,46 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
             ? cr.attribution
             : FailureAttribution::App;
         recorder.recordDefect(spec.severity, spec.caseId, failStepId, failMsg, failExpected, failObserved,
-                              ctx.caseEvidence, defAttr, failRc);
+                              ctx.caseEvidence, defAttr, failRc, ctx.crashBacktrace);
         return CaseStatus::Fail;
     }
 
-    // F5: Interactive non-baseline case whose steps dispatched actions WITHOUT any observable business effect
-    // AND without any non-liveness business assertion MUST be marked DISPATCHED_UNVERIFIED (NEVER PASS)!
-    if (!isBaselineCaseId(spec.caseId)
-        && ctx.hadInteractiveAction
-        && !ctx.hadObservableBusinessEffect
-        && !ctx.hadNonLivenessAssertion) {
+    // Item #2 (F6): Visual-baseline render case (TC-OFF-004 or AI render case) MUST NOT pass without visual baseline!
+    if ((spec.caseId == QLatin1String("TC-OFF-004")
+         || (spec.category == CategoryId::Render && spec.source == CaseSource::AiPlanned))
+        && !ctx.hadVisualBaselineAssertion) {
         CaseResult cr = buildBaseCaseResult(
-            spec, CaseStatus::DispatchedUnverified, QStringLiteral("NO_BUSINESS_ASSERTION"),
-            QStringLiteral("Interactive action(s) dispatched with liveness check only and no observable business state change"),
+            spec, CaseStatus::Blocked, QStringLiteral("REFERENCE_IMAGE_MISSING"),
+            QStringLiteral("Render verification case requires a sample document and visual baseline comparison (non-blank alone is insufficient)"),
             durMs, assertionsPassed, assertionsFailed, ctx.caseEvidence);
-        cr.dispatchStatus = DispatchStatus::Dispatched;
+        cr.dispatchStatus = anyDispatched ? DispatchStatus::Dispatched : DispatchStatus::NotRun;
+        cr.verificationStatus = VerificationStatus::NotApplicable;
+        cr.attribution = FailureAttribution::TestDesign;
+        recorder.recordCaseResult(cr);
+        return CaseStatus::Blocked;
+    }
+
+    // Item #1: Ban "no-action PASS" & health-only PASS on functional cases (replaces 50ms heuristic)!
+    // Functional cases MUST have BOTH >=1 DISPATCHED interaction AND >=1 VERIFIED business assertion!
+    CaseResult probeCr;
+    probeCr.caseId = spec.caseId;
+    probeCr.category = spec.category;
+    probeCr.source = spec.source;
+    const bool needsBiz = ResultAggregator::requiresBusinessActionAndAssertion(probeCr, &spec);
+    const bool dispatchedAny = (ctx.hadInteractiveAction || anyDispatched);
+    const bool verifiedBiz = (ctx.hadBusinessAssertionVerified || ctx.hadObservableBusinessEffect || ctx.hadNonLivenessAssertion);
+
+    if (needsBiz && (!dispatchedAny || !verifiedBiz)) {
+        const QString rc = !dispatchedAny ? QStringLiteral("NO_ACTION_DISPATCHED") : QStringLiteral("NO_BUSINESS_ASSERTION");
+        const QString msg = !dispatchedAny
+            ? QStringLiteral("Functional case executed zero interactive actions (health-only check cannot PASS)")
+            : QStringLiteral("Interactive action(s) dispatched with health check only and no verified business assertion");
+        CaseResult cr = buildBaseCaseResult(
+            spec, CaseStatus::DispatchedUnverified, rc, msg,
+            durMs, assertionsPassed, assertionsFailed, ctx.caseEvidence);
+        cr.dispatchStatus = dispatchedAny ? DispatchStatus::Dispatched : DispatchStatus::NotRun;
         cr.verificationStatus = VerificationStatus::Unverified;
+        cr.businessAssertionVerified = false;
         cr.attribution = FailureAttribution::TestDesign;
         cr.locatorUsed = ctx.lastLocatorUsed;
         cr.locatorConfidence = ctx.lastLocatorConfidence;
@@ -456,14 +571,15 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
         return CaseStatus::DispatchedUnverified;
     }
 
-    if (assertionsPassed <= 0) {
-        if (ctx.hadInteractiveAction || anyDispatched) {
+    if (assertionsPassed <= 0 && !verifiedBiz) {
+        if (dispatchedAny) {
             CaseResult cr = buildBaseCaseResult(
                 spec, CaseStatus::DispatchedUnverified, QStringLiteral("NO_VERIFIED_ASSERTION"),
                 QStringLiteral("Action(s) dispatched without any executed business assertion"),
                 durMs, 0, 0, ctx.caseEvidence);
             cr.dispatchStatus = DispatchStatus::Dispatched;
             cr.verificationStatus = VerificationStatus::Unverified;
+            cr.businessAssertionVerified = false;
             cr.attribution = FailureAttribution::TestDesign;
             recorder.recordCaseResult(cr);
             return CaseStatus::DispatchedUnverified;
@@ -477,18 +593,20 @@ CaseStatus CaseExecutor::executeCase(const TestCaseSpec &spec,
     if (!isBaselineCaseId(spec.caseId)) {
         session.functionalExecuted += 1;
     }
+    const int effAssertionsPassed = std::max(assertionsPassed, verifiedBiz ? 1 : 0);
     const QString passDetail = lastSuccessObserved.isEmpty()
-        ? QStringLiteral("All %1 assertion(s) passed").arg(assertionsPassed)
-        : QStringLiteral("%1 (%2 assertion(s) passed)").arg(lastSuccessObserved).arg(assertionsPassed);
+        ? QStringLiteral("All %1 assertion(s) passed").arg(effAssertionsPassed)
+        : QStringLiteral("%1 (%2 assertion(s) passed)").arg(lastSuccessObserved).arg(effAssertionsPassed);
     CaseResult passCr = buildBaseCaseResult(
-        spec, CaseStatus::Pass, {}, passDetail, durMs, assertionsPassed, assertionsFailed, ctx.caseEvidence);
-    passCr.dispatchStatus = (ctx.hadInteractiveAction || anyDispatched)
+        spec, CaseStatus::Pass, {}, passDetail, durMs, effAssertionsPassed, assertionsFailed, ctx.caseEvidence);
+    passCr.dispatchStatus = dispatchedAny
         ? DispatchStatus::Dispatched
         : DispatchStatus::NotRun;
     passCr.verificationStatus = VerificationStatus::Verified;
+    passCr.businessAssertionVerified = verifiedBiz;
     passCr.locatorUsed = ctx.lastLocatorUsed;
     passCr.locatorConfidence = ctx.lastLocatorConfidence;
-    (void)ResultAggregator::applyFastPassNoEvidenceGuard(&passCr);
+    (void)ResultAggregator::applySemanticPassGuard(&passCr, &spec, false);
     recorder.recordCaseResult(passCr);
     return passCr.status;
 }

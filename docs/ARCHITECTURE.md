@@ -1284,3 +1284,22 @@ struct LocatorResult {
 | **第二批** | **A4** `LocatorChain`（Win32 树 → KeyTips → 离线 OCR → 视觉 SoM）+ **F6、F9–F13** | 渲染缺样本拦截单测、xattr 恢复与 `ENV_BLOCKED` 单测、真实 Wine 指纹单测、两段遥测单测 |
 | **第三批** | **U1–U12** 布局与 QSS 重构 + 抽离 GUI **`RunDocument`**（含历史报告加载） | `test_gui_workbench` 新增 3 分辨率 × 2 主题 × 2 语言文字截断与最小高度先红测试，Debian 10/11 双版本截图复核 |
 | **收口门禁** | 全量 19+ CTest、第四/五/六轮验收脚本、`cli-noxcb`、Debian 10 打包门禁、`exe-harbor-debian11` Office 2024（Excel/Word × LOW/HIGH × 双包）真实应用门禁 | 输出全部要求证据并逐项核验后汇报 |
+
+### 11.9 第七轮复核跟进修订（语义 PASS 守卫、AeDebug 自动回溯与归因口径收紧）
+
+1. **禁止“无动作 PASS”（语义规则替代 50 ms 时间阈值）**：
+   - 将断言严格划分为**健康断言**（`assert_business_process_alive`、`assert_frame_not_blank`、`assert_window_responsive`、`assert_no_oom_crash`、`assert_clean_exit_and_zero_zombies`、无基线的 `assert_visible`）与**业务断言**（文档回读、文件非空、视觉基线比对、菜单/状态变更、HTTP/下载校验、带 `require_observable_effect` 的交互变化）。
+   - 非 `BASE-*` 功能类用例必须满足 **至少一次 `DISPATCHED` 交互** 且 **至少一条业务断言 `VERIFIED`（`business_assertion_verified=true`）** 才允许判 `PASS`；否则由 `CaseExecutor`、`ResultAggregator::applySemanticPassGuard` 与 `RunResultLoader` 统一降级为 `DISPATCHED_UNVERIFIED`（原因码 `NO_ACTION_DISPATCHED` / `NO_BUSINESS_ASSERTION`），同时保留旧 0.2 历史报告只读回放兼容。
+2. **F6 渲染基线强门禁**：`TC-OFF-004` 与所有渲染比对用例必须声明 `sample_document` 与 `reference_image`；执行前先校验两者均存在，缺失时直接记 `BLOCKED`（`RENDER_SAMPLE_MISSING` / `REFERENCE_IMAGE_MISSING`），零外部副作用，绝不凭画面非空判 `PASS`。
+3. **崩溃检测、`AeDebug` 自动回溯与全屏取证**：
+   - `L1Sandbox` 以只读叠层注入 `system.reg`（原生与 `Wow6432Node` 双分支 `AeDebug`: `Auto="1"`, `Debugger="cmd.exe /c winedbg --auto %ld %ld >> Z:\...\logs\winedbg_backtrace.log 2>&1"`）与 `user.reg`（`[Software\Wine\WineDbg] "ShowCrashDialog"=dword:00000000`），避免 `winedbg --auto` 卡死在 GUI 弹窗或被 `conhost` 吞掉输出；受控重启前自动轮转旧回溯文件。
+   - 检测到 `winedbg` 窗口/进程或回溯日志时统一归为 `APP_CRASH` 并附完整回溯到缺陷记录与 `report.md`；步骤证据与失败截屏统一采集根窗口全屏帧（`captureRootEvidenceFrame()`），消除叠加弹窗黑块。
+4. **归因、熔断与预检阻断口径收紧**：
+   - `CLICK_TARGET_NOT_FOUND` 归因 `FRAMEWORK`/`TEST_DESIGN`；依赖链 `PRECONDITION_NOT_MET` / `UPSTREAM_FAILED` 归因 `NONE`；
+   - 进程仍存活且无 `winedbg` 与退出码（`exitCode == -1`）的不可观测态记 `SESSION_UNOBSERVABLE`（`FRAMEWORK`，保留现场，0 APP P0 缺陷）；退出超时前先检查并由 `StateKeeper` 遵循“先截屏取证后处理”原则选择不保存关闭“是否保存更改”对话框；
+   - `RunHealthMonitor` 熔断器仅统计会话/框架异常，排除 `DISPATCHED_UNVERIFIED`、`NOT_SUPPORTED` 与 `NO_BUSINESS_ASSERTION`；
+   - AI 预检失败（HTTP 401/403 归因 `CONFIG`，超时/不可达归因 `ENV`）直接记 `Verdict::PreflightBlocked`（`PREFLIGHT_BLOCKED`），展开用例数为 `0`。
+5. **F9 `PACKAGE` 打包缺陷、ext4 沙箱选址与 F11/控件重试**：
+   - 新增 `FailureAttribution::Package`（`PACKAGE`），在 `PreparedPackage::auditTemplateReparseHealth` 中审计 0 字节 `*?` 孤儿重解析点与 `postinst` 缺失 `setfattr`，在报告中独立分节呈现并给出 `postinst` 修复建议；`L1Sandbox::chooseSandboxBaseDir()` 主动探针 `user.*` xattr 支持，非 xattr `tmpfs` 自动迁移至 `~/.cache/WineVerity/sandboxes`（ext4）；
+   - `ArchProbe::resolveEffectiveWine` 严格校验绝对路径可执行常规文件并保证 `effective_wine_version` 非空；
+   - `CapabilityProbe` 在稳定处于 `AppState::Document` 后执行最多 3 次控件树重试并保留最大交互控件数；多窗口 SDI（如 Excel `工作簿2`）在保存、健康检查与优雅退出路径同步跟踪活跃工作簿。

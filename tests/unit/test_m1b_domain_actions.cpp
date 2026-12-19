@@ -418,13 +418,17 @@ void TestM1bDomainActions::testOfficeB01RoundtripAndB04FailureIsolation() {
         opts.gracefulExitTimeoutMsOverride = 4000;
         const wv::RunOutcome out = runner.run(opts);
         QStringList defMsgs;
-    for (const auto &d : out.result.defects) defMsgs.append(d.caseIds.join(',') + ":" + d.impact + " | " + d.observed);
-    QVERIFY2(out.result.summary.verdict == wv::Verdict::Pass, qPrintable(defMsgs.join(QStringLiteral("\n"))));
+        for (const auto &d : out.result.defects) defMsgs.append(d.caseIds.join(',') + ":" + d.impact + " | " + d.observed);
+        // Item #2 (F6): Without a visual baseline needle, optional TC-OFF-004 MUST be BLOCKED -> CONDITIONAL_PASS (0 defects)!
+        QVERIFY2(out.result.summary.verdict == wv::Verdict::ConditionalPass
+                     && out.result.summary.totalUniqueDefects == 0,
+                 qPrintable(wv::toString(out.result.summary.verdict) + " | " + defMsgs.join(QStringLiteral("\n"))));
         QHash<QString, wv::CaseStatus> byId;
         for (const auto &c : out.result.cases) byId.insert(c.caseId, c.status);
         QCOMPARE(wv::toString(byId.value(QStringLiteral("TC-OFF-001"))), QStringLiteral("PASS"));
         QCOMPARE(wv::toString(byId.value(QStringLiteral("TC-OFF-002"))), QStringLiteral("PASS"));
         QCOMPARE(wv::toString(byId.value(QStringLiteral("TC-OFF-003"))), QStringLiteral("PASS"));
+        QCOMPARE(wv::toString(byId.value(QStringLiteral("TC-OFF-004"))), QStringLiteral("BLOCKED"));
     }
 
     // 2. Anti-fake B01: file saved on disk but missing unique token -> FAIL / DOCUMENT_TOKEN_MISMATCH

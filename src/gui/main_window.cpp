@@ -11,6 +11,7 @@
 #include "theme/app_icon.h"
 #include "theme/apple_theme.h"
 
+#include <QAbstractItemView>
 #include <QApplication>
 #include <QDateTime>
 #include <QDialog>
@@ -376,17 +377,23 @@ void MainWindow::setupUi() {
     row2->setSpacing(8);
     m_lblDisplay = new QLabel(m_cfgFullCard);
     m_comboDisplay = new QComboBox(m_cfgFullCard);
+    m_comboDisplay->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_comboDisplay->setMinimumContentsLength(10);
+    m_comboDisplay->setMaximumWidth(195);
     m_lblIntensity = new QLabel(m_cfgFullCard);
     m_comboIntensity = new QComboBox(m_cfgFullCard);
+    m_comboIntensity->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_comboIntensity->setMinimumContentsLength(18);
+    m_comboIntensity->setMaximumWidth(250);
     m_chkAiEnabled = new QCheckBox(m_cfgFullCard);
     m_btnAiConfig = new QPushButton(m_cfgFullCard);
     m_btnAiConfig->setCursor(Qt::PointingHandCursor);
     m_chkAutoDeleteSandbox = new QCheckBox(m_cfgFullCard);
     m_chkAutoDeleteSandbox->setChecked(true); // Default delete temp sandbox per spec
     row2->addWidget(m_lblDisplay);
-    row2->addWidget(m_comboDisplay, 1);
+    row2->addWidget(m_comboDisplay);
     row2->addWidget(m_lblIntensity);
-    row2->addWidget(m_comboIntensity, 1);
+    row2->addWidget(m_comboIntensity);
     row2->addWidget(m_chkAiEnabled);
     row2->addWidget(m_btnAiConfig);
     row2->addStretch(1);
@@ -480,6 +487,25 @@ void MainWindow::setupUi() {
     m_chkRequiredOnly = new QCheckBox(filterCard);
     m_editSearch = new QLineEdit(filterCard);
 
+    // Item #11: Cap filter dropdown widths at 1280px so the search box is never clipped to "搜···"
+    // while keeping full bilingual item labels readable inside both the button and dropdown popup!
+    m_comboFilterSev->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_comboFilterSev->setMinimumContentsLength(8);
+    m_comboFilterSev->setMaximumWidth(136);
+    if (m_comboFilterSev->view()) m_comboFilterSev->view()->setMinimumWidth(165);
+
+    m_comboFilterCat->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_comboFilterCat->setMinimumContentsLength(10);
+    m_comboFilterCat->setMaximumWidth(154);
+    if (m_comboFilterCat->view()) m_comboFilterCat->view()->setMinimumWidth(215);
+
+    m_comboFilterStatus->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_comboFilterStatus->setMinimumContentsLength(10);
+    m_comboFilterStatus->setMaximumWidth(158);
+    if (m_comboFilterStatus->view()) m_comboFilterStatus->view()->setMinimumWidth(275);
+
+    m_editSearch->setMinimumWidth(175);
+
     filterRow->addWidget(m_lblFilterSev);
     filterRow->addWidget(m_comboFilterSev);
     filterRow->addWidget(m_lblFilterCat);
@@ -487,7 +513,7 @@ void MainWindow::setupUi() {
     filterRow->addWidget(m_lblFilterStatus);
     filterRow->addWidget(m_comboFilterStatus);
     filterRow->addWidget(m_chkRequiredOnly);
-    filterRow->addWidget(m_editSearch, 1);
+    filterRow->addWidget(m_editSearch, 2);
     casesLayout->addWidget(filterCard);
 
     m_treeModel = new CaseTreeModel(this);

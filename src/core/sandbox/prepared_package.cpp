@@ -4,6 +4,7 @@
 #include "util/qt_compat.h"
 
 #include <QDir>
+#include <QDirIterator>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -127,6 +128,74 @@ bool isSafePathInsideRootfs(const QString &rootfsCanonical, const QString &absIn
 
 } // namespace
 
+bool PreparedPackage::supportsUserXattr(const QString &dirPath) {
+    if (dirPath.trimmed().isEmpty()) return false;
+    QDir().mkpath(dirPath);
+    const QString probeFile = QDir(dirPath).filePath(
+        QStringLiteral(".wv_xattr_probe_%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(12)));
+    QFile f(probeFile);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    f.close();
+    const QByteArray native = QFile::encodeName(probeFile);
+    const int rc = ::lsetxattr(native.constData(), "user.wv_probe", "1", 1, 0);
+    if (rc == 0) {
+        (void)::lremovexattr(native.constData(), "user.wv_probe");
+    }
+    QFile::remove(probeFile);
+    return rc == 0;
+}
+
+void PreparedPackage::auditTemplateReparseHealth(const QString &rootfsDir, XattrRestoreReport *report) {
+    if (!report || rootfsDir.isEmpty() || !QFileInfo(rootfsDir).isDir()) return;
+    // Scan template/drive_c subtrees for Wine 10+/11+ 0-byte '*?' NTFS reparse stubs missing user.WINEREPARSE.
+    // Bounded to 8000 entries to stay fast even on multi-GB Office bundles.
+    QDirIterator it(rootfsDir, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
+    int scanned = 0;
+    while (it.hasNext() && scanned < 25000) {
+        const QString fp = it.next();
+        ++scanned;
+        if (!fp.endsWith(QLatin1Char('?'))) continue;
+        if (!fp.contains(QLatin1String("/drive_c/"))) continue;
+        struct stat st{};
+        const QByteArray native = QFile::encodeName(fp);
+        if (::lstat(native.constData(), &st) != 0) continue;
+        if (!S_ISREG(st.st_mode) || st.st_size != 0) continue;
+
+        const ssize_t xlen = ::lgetxattr(native.constData(), "user.WINEREPARSE", nullptr, 0);
+        if (xlen < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) {
+            report->orphanedReparseStubCount += 1;
+            if (report->orphanedReparseExamples.size() < 5) {
+                report->orphanedReparseExamples.append(QDir(rootfsDir).relativeFilePath(fp));
+            }
+        }
+    }
+
+    if (report->orphanedReparseStubCount > 0) {
+        if (report->declaredCount == 0) {
+            report->health = QStringLiteral("PACKAGE_MISSING_XATTR");
+            report->isPackageDefect = true;
+            report->detail = QStringLiteral(
+                "ExeHarbor packaging defect (PACKAGE): %1 zero-byte Wine reparse stub(s) (%2) lack user.WINEREPARSE "
+                "and DEBIAN/postinst contains zero setfattr restoration directives")
+                .arg(report->orphanedReparseStubCount)
+                .arg(report->orphanedReparseExamples.join(QStringLiteral(", ")));
+            report->postinstAdvice = QStringLiteral(
+                "ExeHarbor 打包修复建议（postinst 恢复 xattr）："
+                "(1) 在打包阶段通过 getfattr -h -d -m '^user\\.WINEREPARSE$' 或 Python os.getxattr 扫描 template 内全部 0 字节 '*?' 重解析点，输出清单（如 /opt/exeharbor-apps/<pkg>/reparse-xattrs.tsv，格式为 <relpath>\\t0x<hex>），"
+                "并在 DEBIAN/control 中增加 Depends: attr，在 DEBIAN/postinst 的 configure 阶段逐行执行 setfattr -h -n user.WINEREPARSE -v \"$val\" \"$APP_ROOT/$rel\"（并先检测目标文件系统支持 ext4/user.* xattr）；"
+                "或 (2) 更推荐仿照 microsoft-office-2024 包在打包阶段将 ClickToRun/AppV 重解析点（如 Office16/AppvIsvSubsystems32.dll?、C2R32.dll?）直接实体化为去掉末尾 '?' 的标准 POSIX 相对符号链接，从根本上避免 dpkg-deb/tar 剥离 xattr。");
+        } else if (report->health == QLatin1String("OK") || report->health == QLatin1String("RESTORED")) {
+            report->health = QStringLiteral("MISSING");
+            report->detail = QStringLiteral(
+                "%1 zero-byte Wine reparse stub(s) (%2) still lack user.WINEREPARSE after postinst xattr restore")
+                .arg(report->orphanedReparseStubCount)
+                .arg(report->orphanedReparseExamples.join(QStringLiteral(", ")));
+        }
+    }
+}
+
 XattrRestoreReport PreparedPackage::restoreXattrsFromDeb(const QString &debPath,
                                                          const QString &rootfsDir) {
     XattrRestoreReport rep;
@@ -153,6 +222,7 @@ XattrRestoreReport PreparedPackage::restoreXattrsFromDeb(const QString &debPath,
     const QString postinstPath = ctrlDir + QStringLiteral("/postinst");
     QFile pf(postinstPath);
     if (!pf.open(QIODevice::ReadOnly)) {
+        auditTemplateReparseHealth(rootfsCanon, &rep);
         return rep;
     }
     const QString content = QString::fromUtf8(pf.read(2 * 1024 * 1024));
@@ -259,6 +329,7 @@ XattrRestoreReport PreparedPackage::restoreXattrsFromDeb(const QString &debPath,
     } else {
         rep.health = QStringLiteral("OK");
     }
+    auditTemplateReparseHealth(rootfsCanon, &rep);
     return rep;
 }
 
@@ -343,7 +414,7 @@ bool PreparedPackage::acquire(const QString &inputPath,
         const QString entryDir = cacheRoot + QLatin1Char('/') + sha;
         const QString rootfsDir = entryDir + QStringLiteral("/rootfs");
         const QString readyMarker = entryDir + QStringLiteral("/.ready");
-        const QString xattrMarker = entryDir + QStringLiteral("/.xattr_v1");
+        const QString xattrMarker = entryDir + QStringLiteral("/.xattr_v2");
 
         QMutexLocker lock(&cacheMutex());
         if (QFileInfo(readyMarker).isFile() && QFileInfo(rootfsDir).isDir()) {
@@ -351,14 +422,28 @@ bool PreparedPackage::acquire(const QString &inputPath,
             if (mf.open(QIODevice::ReadOnly) && QString::fromUtf8(mf.readAll()).trimmed() == sha) {
                 pkg.readOnlyRootfsDir = rootfsDir;
                 pkg.fromCache = true;
-                if (!QFileInfo(xattrMarker).isFile()) {
-                    // Upgrade legacy cache entry in-place by restoring declared user.WINEREPARSE xattrs
+                bool needRestoreXattr = !QFileInfo(xattrMarker).isFile();
+                if (!needRestoreXattr) {
+                    QFile xf(xattrMarker);
+                    if (xf.open(QIODevice::ReadOnly)) {
+                        const QString cachedHealth = QString::fromUtf8(xf.readAll()).trimmed();
+                        if (cachedHealth != QLatin1String("OK") && cachedHealth != QLatin1String("RESTORED")) {
+                            needRestoreXattr = true;
+                        }
+                    } else {
+                        needRestoreXattr = true;
+                    }
+                }
+                if (needRestoreXattr) {
+                    // Restore declared user.WINEREPARSE xattrs & audit orphan '*?' stubs with full postinst metadata
                     pkg.xattrReport = restoreXattrsFromDeb(fi.absoluteFilePath(), rootfsDir);
                     QFile xf(xattrMarker);
                     if (xf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
                         xf.write(pkg.xattrReport.health.toUtf8());
                         xf.close();
                     }
+                } else {
+                    auditTemplateReparseHealth(rootfsDir, &pkg.xattrReport);
                 }
                 if (progressCb) {
                     AnalyzeProgress p;
@@ -471,7 +556,7 @@ bool PreparedPackage::acquire(const QString &inputPath,
                     QDir().mkpath(stageRootfs + e.appRoot + QStringLiteral("/containers"));
                 }
             }
-            QFile xf(stageDir + QStringLiteral("/.xattr_v1"));
+            QFile xf(stageDir + QStringLiteral("/.xattr_v2"));
             if (xf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
                 xf.write(pkg.xattrReport.health.toUtf8());
                 xf.close();

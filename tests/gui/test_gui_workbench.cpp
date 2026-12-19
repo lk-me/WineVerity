@@ -509,8 +509,9 @@ void TestGuiWorkbench::testM2_AiConfigAndHighModeStartInWorkbench() {
         QThread::msleep(20);
     }
     QVERIFY(!win.isRunningTask());
-    QVERIFY(win.summaryBannerText().contains(QStringLiteral("INCOMPLETE"))
-            || win.summaryBannerText().contains(QStringLiteral("不完整")));
+    QVERIFY2(win.summaryBannerText().contains(QStringLiteral("PREFLIGHT_BLOCKED"))
+                 || win.summaryBannerText().contains(QStringLiteral("预检阻断")),
+             qPrintable(win.summaryBannerText()));
     QVERIFY(win.reportViewText().contains(QStringLiteral("HIGH")));
 }
 
@@ -920,6 +921,22 @@ void TestGuiWorkbench::testReview7Batch3_LayoutAndQssRegressionMatrix() {
                 QVERIFY2(win.width() <= sz.width() && win.height() <= sz.height(),
                          qPrintable(QStringLiteral("U1: window %1x%2 overflowed %3x%4")
                                         .arg(win.width()).arg(win.height()).arg(sz.width()).arg(sz.height())));
+
+                // Review-7 Follow-up Item #11: At 1280px width, status dropdown MUST NOT crowd the search box into "搜···"!
+                if (win.statusFilterCombo()) {
+                    QVERIFY2(win.statusFilterCombo()->width() <= 185,
+                             qPrintable(QStringLiteral("Item 11: status dropdown too wide (%1 px) at %2x%3 (%4)")
+                                            .arg(win.statusFilterCombo()->width()).arg(sz.width()).arg(sz.height())
+                                            .arg(lang == wv::UiLanguage::ZhCN ? QStringLiteral("zh") : QStringLiteral("en"))));
+                    QLineEdit *searchEdit = nullptr;
+                    for (QLineEdit *le : win.statusFilterCombo()->parentWidget()->findChildren<QLineEdit *>()) {
+                        if (le->isVisible()) { searchEdit = le; break; }
+                    }
+                    QVERIFY2(searchEdit != nullptr && searchEdit->width() >= 170,
+                             qPrintable(QStringLiteral("Item 11: search box clipped (width=%1 px) at %2x%3 (%4)")
+                                            .arg(searchEdit ? searchEdit->width() : -1).arg(sz.width()).arg(sz.height())
+                                            .arg(lang == wv::UiLanguage::ZhCN ? QStringLiteral("zh") : QStringLiteral("en"))));
+                }
 
                 // Check all 6 workspace pages for visible button text truncation
                 for (int page = 0; page <= 5; ++page) {

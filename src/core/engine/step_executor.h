@@ -40,6 +40,9 @@ struct StepExecutionContext {
     bool hadInteractiveAction = false;
     bool hadObservableBusinessEffect = false;
     bool hadNonLivenessAssertion = false;
+    bool hadVisualBaselineAssertion = false;
+    bool hadBusinessAssertionVerified = false;
+    QString crashBacktrace;
     QString lastLocatorUsed;
     double lastLocatorConfidence = 0.0;
     QStringList caseEvidence;

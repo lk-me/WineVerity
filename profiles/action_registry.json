@@ -240,6 +240,7 @@
       "implemented": true,
       "required_capabilities": ["display_capture", "visual_match"],
       "params": {
+        "sample_document": { "type": "string", "required": false, "non_empty": true },
         "reference_image": { "type": "string", "required": true, "non_empty": true },
         "roi": { "type": "int_array", "required": false, "non_empty": true },
         "min_ssim": { "type": "double", "required": false, "min": 0, "max": 1 },
@@ -257,6 +258,7 @@
       "required_capabilities": ["keyboard"],
       "params": {
         "text": { "type": "string", "required": true, "non_empty": true },
+        "require_observable_effect": { "type": "bool", "required": false },
         "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 60000 }
       }
     },

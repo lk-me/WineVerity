@@ -686,7 +686,13 @@ void TestRound6Batch1::testR4_DroppedFirstCopyStaleBufferMustNotPass() {
         return d;
     });
     const wv::RunOutcome okOut = okRunner.run(opts);
-    QCOMPARE(wv::toString(okOut.result.summary.verdict), QStringLiteral("PASS"));
+    // Item #2 (F6): TC-OFF-001..003 PASS while optional TC-OFF-004 without visual baseline is BLOCKED -> CONDITIONAL_PASS
+    QCOMPARE(wv::toString(okOut.result.summary.verdict), QStringLiteral("CONDITIONAL_PASS"));
+    QCOMPARE(okOut.result.summary.totalUniqueDefects, 0);
+    for (const auto &c : okOut.result.cases) {
+        if (c.caseId == QLatin1String("TC-OFF-001")) QCOMPARE(wv::toString(c.status), QStringLiteral("PASS"));
+        if (c.caseId == QLatin1String("TC-OFF-004")) QCOMPARE(wv::toString(c.status), QStringLiteral("BLOCKED"));
+    }
 }
 
 void TestRound6Batch1::testR5_MissingIdentityDigestBuildAndUnderBudgetTargets() {

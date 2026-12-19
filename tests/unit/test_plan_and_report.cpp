@@ -222,6 +222,9 @@ void TestPlanAndReport::testAggregationExampleAndAllSkippedA07() {
             wv::CaseResult cr;
             cr.caseId = QStringLiteral("TC-%1").arg(i);
             cr.status = wv::CaseStatus::Pass;
+            cr.dispatchStatus = wv::DispatchStatus::Dispatched;
+            cr.verificationStatus = wv::VerificationStatus::Verified;
+            cr.businessAssertionVerified = true;
             cr.assertionsPassed = 1;
             run.cases.append(cr);
         }
@@ -308,6 +311,9 @@ void TestPlanAndReport::testAggregationExampleAndAllSkippedA07() {
             wv::CaseResult cr;
             cr.caseId = QStringLiteral("TC-%1").arg(i);
             cr.status = wv::CaseStatus::Pass;
+            cr.dispatchStatus = wv::DispatchStatus::Dispatched;
+            cr.verificationStatus = wv::VerificationStatus::Verified;
+            cr.businessAssertionVerified = true;
             cr.assertionsPassed = 1;
             run.cases.append(cr);
         }
@@ -339,6 +345,9 @@ void TestPlanAndReport::testAggregationExampleAndAllSkippedA07() {
             wv::CaseResult cr;
             cr.caseId = QStringLiteral("TC-%1").arg(i);
             cr.status = (i == 10) ? wv::CaseStatus::Fail : wv::CaseStatus::Pass;
+            cr.dispatchStatus = wv::DispatchStatus::Dispatched;
+            cr.verificationStatus = (i == 10) ? wv::VerificationStatus::Contradicted : wv::VerificationStatus::Verified;
+            cr.businessAssertionVerified = (i != 10);
             cr.assertionsPassed = (i == 10) ? 0 : 1;
             cr.assertionsFailed = (i == 10) ? 1 : 0;
             run.cases.append(cr);
@@ -418,6 +427,9 @@ void TestPlanAndReport::testAggregationExampleAndAllSkippedA07() {
             wv::CaseResult cr;
             cr.caseId = QStringLiteral("TC-%1").arg(i);
             cr.status = wv::CaseStatus::Pass;
+            cr.dispatchStatus = wv::DispatchStatus::Dispatched;
+            cr.verificationStatus = wv::VerificationStatus::Verified;
+            cr.businessAssertionVerified = true;
             cr.assertionsPassed = 1;
             run.cases.append(cr);
         }
@@ -431,6 +443,9 @@ void TestPlanAndReport::testAggregationExampleAndAllSkippedA07() {
         dyn.required = false;
         dyn.source = wv::CaseSource::AiRuntimeExpanded;
         dyn.status = wv::CaseStatus::Pass;
+        dyn.dispatchStatus = wv::DispatchStatus::Dispatched;
+        dyn.verificationStatus = wv::VerificationStatus::Verified;
+        dyn.businessAssertionVerified = true;
         dyn.assertionsPassed = 1;
         run.cases.append(dyn);
 

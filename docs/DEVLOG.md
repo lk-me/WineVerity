@@ -339,9 +339,76 @@
     - `xclip_paste_verified`：Wine 5.0.3（1008ms / 1018ms）、Wine 10.0（990ms / 990ms）、Wine 11.16（1033ms / 1060ms）全部 **100% 精准回读且 R4 哨兵完好**；
     - `xtest_keysym_batched`：Wine 5/10/11 长文本耗时 2864–2899ms，但 Wine `winex11.drv` 均丢弃 `keyc2vkey==0` 的 CJK keysym，实证 `xclip_paste_verified` 为唯一可靠默认通路。
   - **本地回归与打包门禁**：CTest **22/22 PASS**、`run_round4_phase1_acceptance.py` **7/7 PASS**、`run_round4_pilot_demo.py` **7/7 PASS**（R1–R9 零削弱）、`cli-noxcb` 编译通过、Debian 10 打包门禁通过（`max GLIBC 2.17`，`tesseract-ocr` / `tesseract-ocr-chi-sim` 保持在 `Recommends:`）。
-  - **Debian 11 (`exe-harbor-debian11`) 真实应用门禁**：
-    - `microsoft-office-2024` Excel LOW（`8/10 80.0%` 实执 / `6/10 60.0%` 有效验证）、Word LOW（`8/10 80.0%` / `6/10 60.0%`），`BASE-02` 实拍均为 `1280×800` 业务主窗口（避开 400×248 闪屏），`effective_wine_version` 准确识别为 `wine-11.16`，并真实捕获到 Wine 11.16 下 Excel/Word `TC-OFF-001` 崩溃框与受控重启续跑证据；
-    - `microsoft-office-2024` Excel HIGH（`deepseek-v4-pro` + 179 用例）：实执由旧报告 `8/179 (4.5%)` 提升至 **`44/179 (24.6%)`**（有效验证 `43/179`），编排期预过滤 **`59` 条 `NOT_SUPPORTED`**；Word HIGH（`deepseek-v4-pro`）：实执 **`39/179 (21.8%)`**（有效验证 `38/179`），预过滤 **`60` 条 `NOT_SUPPORTED`**；
-    - `microsoft-office-2024` Excel HIGH（`deepseek-flash` 多模态）：主动 64×64 视觉探测实机通过（**853 ms**，`PROBED_SUPPORTED`），实执 **`9/12 (75.0%)`** / 有效验证 **`6/12 (50.0%)`**，报告头部输出 `截图已经过 PrivacyGuard 脱敏，并上传给 deepseek-flash`；
-    - `exeharbor-bundle-microsoft-office` Excel/Word 的 LOW 与 HIGH 共 4 组全部准确判 **`ENV_BLOCKED`（`WINE_REPARSE_XATTR_MISSING`），去重应用缺陷 0**；
+  - **Debian 11 (`exe-harbor-debian11`) 真实应用门禁（2026-12-19 复核更正见下节）**：
+    - > **【2026-12-19 口径更正】** 本节 2026-12-18 记录中以下三项数字受"无动作 PASS"、F6 渲染缺基线未阻断与分母不一致影响，已全部作废并以 2026-12-19 复测统一表为准：
+      > 1. `microsoft-office-2024` Excel HIGH（`fec67e63`）原记 `44/179 (24.6%)` / 有效验证 `43/179` 中含 38 条 `dispatch=NOT_RUN` 假 PASS，按"至少 1 次 DISPATCHED 交互 + 至少 1 条业务断言 VERIFIED"重算后真实口径为 **实际执行 `6/179 (3.4%)`、有效验证 `5/179 (2.8%)`，未通过 40% 门禁**；
+      > 2. 原记 `deepseek-flash` `9/12 (75.0%)` / `6/12 (50.0%)` 因未展开文档清单分母仅为 `12`（不可与 `173/179` 对比），统一分母 `173` 后真实有效验证为 **`8/173 (4.6%)`，未通过 40% 门禁**；
+      > 3. 原记 Excel/Word LOW `TC-OFF-004` 凭画面非空 `PASS` 实为 F6 未生效，`exeharbor-bundle` 缺失 `user.WINEREPARSE` 已进一步精确定位为 ExeHarbor 打包缺陷（`PACKAGE`）而非单纯宿主环境问题。
     - Debian 11 实拍 12 组合 GUI 截图（3 分辨率 × 浅/深 × 中/英）与加载真实历史 0.2 报告 `ae6e3c0b`（重算 `8/179 (4.5%)`、`INCOMPLETE_LOW_COVERAGE`）全部目视验收无截断无错位。
+
+---
+
+### 2026-12-19（第七轮复核跟进 12 项闭环修复与真实应用门禁复测）
+
+针对 Debian 11 虚拟机 `review7_gate_*` 与 WPS 实跑报告复核提出的 12 项问题，严格按“先写失败测试（RED）→ 最小清晰实现（GREEN）→ 静态自查 → 真实应用门禁复测”闭环修复，不削弱任何 R1–R9 拦截断言：
+
+1. **禁止“无动作 PASS”语义规则（替代 50 ms 时间阈值）**：
+   - `src/core/model/types.{h,cpp}`、`src/core/engine/case_executor.cpp`、`src/core/report/result_aggregator.{h,cpp}`、`src/core/report/run_result_loader.cpp`：将步骤断言拆分为健康断言（`health`）与业务断言（`business`），强制功能类用例必须至少存在 1 次 `DISPATCHED` 交互且至少 1 条业务断言 `VERIFIED` 才可判 `PASS`，否则记 `DISPATCHED_UNVERIFIED`（`NO_DISPATCHED_ACTION` / `NO_BUSINESS_ASSERTION`）。
+   - 历史 Excel HIGH 报告 `fec67e63`（179 条）回放：`TC-DOC-FILE-6244A6`、`TC-DOC-HOME_CELL-D1EAD9` 等 38 条 `dispatch=NOT_RUN` 用例全部降级，修正后为 `PASS=5, FAIL=1, BLOCKED=18, DISPATCHED_UNVERIFIED=96, NOT_SUPPORTED=59`，**实际执行率 `6/179 (3.4%)`、有效验证率 `5/179 (2.8%)`**。
+2. **F6 渲染校验真正生效（`TC-OFF-004`）**：
+   - `profiles/office.json`、`profiles/action_registry.json`、`src/core/engine/ui_actions.cpp`：`TC-OFF-004` 先通过 `open_sample_document_and_compare_render` 校验 `sample_document` 与 `reference_image` 均存在（前置校验，失败时不误发 `Ctrl+O`），缺样本文档记 `BLOCKED / RENDER_SAMPLE_MISSING`，缺基线图记 `BLOCKED / REFERENCE_IMAGE_MISSING`，禁止凭画面非空 `PASS`。
+3. **崩溃检测（`APP_CRASH`）、`AeDebug` 完整回溯与全屏 root 证据截图**：
+   - `src/core/sandbox/l1_sandbox.cpp`：在 L1 沙箱 `system.reg`（64 位 + `Wow6432Node`）配置 `AeDebug`（`Auto=1`，重定向 `winedbg --auto %ld %ld >> Z:\...\logs\winedbg_backtrace.log 2>&1`）并在 `user.reg` 写入 `[Software\Wine\WineDbg] "ShowCrashDialog"=dword:00000000`，消除 `winedbg` 模态弹窗阻塞。
+   - `src/core/engine/state_keeper.{h,cpp}`、`document_actions.cpp`、`case_executor.cpp`、`test_runner.cpp`、`run_recorder.{h,cpp}`：
+     - 检测到 `winedbg` 窗口/进程或崩溃回溯时立即判 `FAIL / APP_CRASH`（不再误报 `DOCUMENT_SAVE_FAILED`）；
+     - 新增 `StateKeeper::hasCompleteWineBacktrace()` 与 `waitForCompleteWineBacktrace()`，等待 `winedbg --auto` 将完整 `Backtrace:` 与 `Modules:` 刷盘（避免在 1 行 `"starting debugger..."` 存根处提前返回而被重启杀掉 `winedbg.exe`）；
+     - 重启（`tryControlledRelaunch`）时轮转 `winedbg_backtrace.log` 并推进 `RunSession::wineLogRelaunchOffset`，防止重启后用例（如 `TC-OFF-004`）被旧 `wine_stderr.log` 串扰误判为崩溃；
+     - 步骤失败/阻塞证据改用全屏 root 捕获（`captureRootEvidenceFrame()`），消除叠加弹窗在 `captureWindow` 下的黑块问题。
+   - **实机捕获的 Wine 11.16 真实崩溃根因**：
+     - **Excel `TC-OFF-001` 保存崩溃（`mo24_excel_save_f12_repro_v2` / `7982d273`，34 帧完整 DWARF-4 回溯，12,395 字节）**：`Unhandled exception: page fault on read access to 0x00000000 in wow64 32-bit code (0x705f35e9)`，`=>0 IShellFolder_Release(This=NULL)` ← `FileDialog_constructor+0xe9(..., type=ITEMDLG_TYPE_SAVE)`（`dlls/comdlg32/itemdlg.c:4811`，`movl (%eax), %edx`，`EAX=00000000`）← `CDLGCF_CreateInstance` ← `CoCreateInstanceEx` ← `appvisvsubsystems32` ← `mso` ← `excel`；Word 保存亦触发完全相同的 `comdlg32/itemdlg.c:4811` 空指针崩溃；
+     - **Word MSAA 可访问性崩溃（`mo24_word_low` / `mo24_word_high_*`，41 帧完整回溯）**：`Unhandled exception: unimplemented function oleacc.dll.CreateStdAccessibleProxyW called in wow64 32-bit code`（`winword -> wwlib -> mso40uiwin32client -> oleacc!AccessibleObjectFromWindow -> comctl32 -> riched20 -> oleacc!CreateStdAccessibleProxyW`）。
+4. **归因修正与保存提示退出处理**：
+   - `src/core/engine/failure_attributor.cpp`：`CLICK_TARGET_NOT_FOUND` 归 `FRAMEWORK`（不计 `APP`）；依赖链 `PRECONDITION_NOT_MET` 归 `NONE`；新增 `FailureAttribution::Package` 与 `FailureAttribution::Config`；精确识别 DeepSeek `http=401` / `authentication_error` 为 `CONFIG`。
+   - `src/core/engine/state_keeper.cpp`、`gui_lifecycle.cpp`、`test_runner.cpp`：进程存活且无 `winedbg` 与退出码时记 `SESSION_UNOBSERVABLE` 并保留现场（0 应用 P0）；收紧崩溃日志关键词避免 `err:ole:validate_size buffer overflow` 误判；多窗口 SDI（如 Excel `工作簿2 - Excel` 遮挡 `工作簿1 - Excel`）支持活动窗口重绑定；`GRACEFUL_EXIT_TIMEOUT` 先检测“是否保存更改”对话框并经 `StateKeeper` 截图后选择不保存（记录 `EXPECTED_TEST_DIALOG`）。
+5. **熔断范围收窄与 `dc4d80c1` 回放**：
+   - `src/core/engine/run_health_monitor.cpp`：仅统计会话/框架异常（`SESSION_UNOBSERVABLE`、`APP_SESSION_LOST`、窗口激活失败、空白截屏、`CLICK_TARGET_NOT_FOUND` 等），明确排除 `DISPATCHED_UNVERIFIED` 与 `NOT_SUPPORTED`。
+   - 历史 Word HIGH 报告 `dc4d80c1` 回放：**0 次熔断触发**（原报告曾因 45 条 `NO_BUSINESS_ASSERTION` 误触发熔断导致 32 条用例被短路）。
+6. **用例生成器业务断言强制附着**：
+   - `src/core/ai/app_case_author.cpp`、`src/core/plan/plan_compiler.cpp`：为 AI 与文档派生用例自动附着真实业务断言（状态变化、新窗口/对话框、ROI 视觉变化或产物文件），无法附着者在 Stage-2 编排期即标为 `NOT_SUPPORTED / NO_BUSINESS_ASSERTION_DESIGN`。
+7. **AI 预检失败（401 / 超时 / 断网）**：
+   - `src/core/engine/test_runner.cpp`、`report_writer.cpp`：预检失败直接结束为 `PREFLIGHT_BLOCKED`（401 归因 `CONFIG`，超时/DNS 失败归因 `ENV`），`0` 展开用例、`0` 缺陷，不再展开为 11 条 `BLOCKED`。
+8. **F11 实际 Wine 路径与版本**：
+   - `src/core/arch/arch_probe.cpp`、`src/core/engine/gui_lifecycle.cpp`：`effective_wine_path` 强制解析为真实绝对可执行文件路径且 `effective_wine_version` 非空（实机确认输出 `/opt/exeharbor-apps/.../wine` + `wine-11.16`，不再出现空版本或误报宿主 `wine-5.0.3`）。
+9. **F9 ExeHarbor `PACKAGE` 缺陷、`tmpfs`/`ext4` 排查与 `postinst` 建议**：
+   - `src/core/sandbox/l1_sandbox.cpp`、`prepared_package.{h,cpp}`：沙箱基准目录创建前实测 `lsetxattr("user.wv_probe")`，若 `/tmp` 为不支持 `user.*` xattr 的 `tmpfs`（如 Linux 5.10 默认 tmpfs）则自动迁至 `ext4` 上的 `~/.cache/WineVerity/sandboxes`。
+   - Debian 11 实机核查：VM 上 `/`（`/dev/sda1`）为 `ext4`，`/tmp` 与 `~/.cache` 均支持 `user.*` xattr；框架内恢复失败的根因在于 **`exeharbor-bundle-...deb` 本身与已安装 `/opt` 模板中均缺失 12 个 0 字节 `*?` Wine reparse 存根（含 `AppvIsvSubsystems32.dll?`、`C2R32.dll?`）的 `user.WINEREPARSE` 扩展属性**（`dpkg-deb`/GNU tar 打包丢失），且其 `DEBIAN/postinst` 没有任何 `setfattr` 恢复命令（对比正常启动的 `microsoft-office-2024` 包是将上述 DLL 物化为标准 POSIX 相对符号链接）。框架现已单独归类为 **`PACKAGE`（`WINE_REPARSE_XATTR_MISSING`）**，0 应用缺陷，并在报告中给出 `postinst` 恢复 `setfattr -h -n user.WINEREPARSE`（或改为 POSIX 相对软链）的明确建议。
+10. **控件探测时机与重试**：
+    - `src/core/probe/capability_probe.{h,cpp}`、`test_runner.cpp`：等待应用稳定处于 `AppState::Document` 后再执行控件树探测，最多重试 3 次并保留可交互控件最多的快照（Excel 实机稳定稳定于 `12` 个，Word 稳定于 `5` 个，消除 `2` 与 `41` 抖动）。
+11. **GUI 1280 宽度筛选栏优化**：
+    - `src/gui/main_window.cpp`、`src/gui/i18n/i18n.cpp`：收紧严重度/分类/状态下拉框最大宽度并保证搜索框最小宽度 `>= 175px`，修复 1280px 宽度下搜索框被裁成“搜···”及状态框过宽问题；在 `test_gui_workbench`（20/20 PASS）与 Debian 11 VM 实拍 `1280×800` × 浅/深 × 中/英 4 组合截图目视确认零截断。
+12. **全量回归与真实应用门禁复测（统一分母、含失败与预检阻断、40% 门禁如实判定）**：
+    - **本地回归门禁全部通过**：CTest **23/23 PASS**（新增 `tests/unit/test_review7_followup.cpp` 13/13 PASS，覆盖项 1–10 及回溯等待/防旧日志串扰回归；`test_gui_workbench` 20/20 PASS）、`run_round4_phase1_acceptance.py` **7/7 PASS**、`run_round4_pilot_demo.py` **7/7 PASS**（R1–R9 零削弱 + F6 正反例双验证）、`build/cli-noxcb` 编译通过、Debian 10 打包门禁通过（`max GLIBC 2.17`，`tesseract-ocr` / `tesseract-ocr-chi-sim` 仅在 `Recommends:`）。
+    - **Debian 11 (`exe-harbor-debian11`) 真实应用门禁全量汇总（共 18 次运行，同组保持同一分母，门禁阈值 ≥ 40% 有效验证率）**：
+
+| 组别（统一分母） | 运行名称（Run ID 尾缀） | 结论 (`verdict`) | 实际执行率 | 有效验证率 | P/F/B/U/NS/EB | 缺陷归因 | 40% 门禁判定 | 备注 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| LOW (`10`) | `mo24_excel_low` (`1305780a`) | `FAIL` | `7/10 (70.0%)` | `5/10 (50.0%)` | `5/2/3/0/0/0` | `APP:2` | **通过（≥40%）** | 修复 SDI 前，`TC-OFF-001` 失败 |
+| LOW (`10`) | `mo24_excel_low_sdi` (`619f98f4`) | `FAIL` | `7/10 (70.0%)` | `5/10 (50.0%)` | `5/2/3/0/0/0` | `APP:2` | **通过（≥40%）** | 修复 SDI 后，0 `SESSION_UNOBSERVABLE` |
+| LOW (`10`) | `mo24_excel_low_bt` (`5b7e1a1a`) | `FAIL` | `7/10 (70.0%)` | `5/10 (50.0%)` | `5/2/3/0/0/0` | `APP:2` | **通过（≥40%）** | 新版防串扰验证，`TC-OFF-004=RENDER_SAMPLE_MISSING` |
+| LOW (`10`) | `mo24_excel_save_f12_repro` (`0f59dd79`) | `FAIL` | `8/10 (80.0%)` | `6/10 (60.0%)` | `6/2/2/0/0/0` | `APP:2` | **通过（≥40%）** | F12 另存首测（暴露回溯截断与旧日志串扰，已修） |
+| LOW (`10`) | `mo24_excel_save_f12_repro_v2` (`7982d273`) | `FAIL` | `7/10 (70.0%)` | `6/10 (60.0%)` | `6/1/3/0/0/0` | `APP:1` | **通过（≥40%）** | **34 帧 Excel `comdlg32` 完整回溯**，`BASE-06` PASS |
+| LOW (`10`) | `mo24_word_low` (`55c61d32`) | `FAIL` | `7/10 (70.0%)` | `4/10 (40.0%)` | `4/3/3/0/0/0` | `APP:3` | **通过（=40%）** | 41 帧 Word `oleacc` 完整回溯 |
+| LOW (`10`) | `ehb_excel_low` (`00ed4eb4`) | `ENV_BLOCKED` | `1/10 (10.0%)` | `1/10 (10.0%)` | `1/0/8/0/0/1` | `APP:0, PKG:1` | **未通过** | ExeHarbor `PACKAGE` 缺 `user.WINEREPARSE` |
+| LOW (`10`) | `ehb_word_low` (`54a92179`) | `ENV_BLOCKED` | `1/10 (10.0%)` | `1/10 (10.0%)` | `1/0/8/0/0/1` | `APP:0, PKG:1` | **未通过** | ExeHarbor `PACKAGE` 缺 `user.WINEREPARSE` |
+| 预检 (`0`) | `mo24_excel_preflight_401` (`2e3979e5`) | `PREFLIGHT_BLOCKED` | `N/A` | `N/A` | `0/0/0/0/0/0` | `CONFIG` (0 缺陷) | **预检阻断（预期）** | 401 鉴权失败，0 展开用例 |
+| 预检 (`0`) | `mo24_word_high_flash` (`aeee2f82`) | `PREFLIGHT_BLOCKED` | `N/A` | `N/A` | `0/0/0/0/0/0` | `ENV` (0 缺陷) | **预检阻断（网络）** | DNS 解析偶发失败，0 展开用例 |
+| Excel HIGH (`173`) | `mo24_excel_high_v4pro` (`159ca8dd`) | `FAIL` | `7/173 (4.0%)` | `5/173 (2.9%)` | `5/2/165/0/1/0` | `APP:2` | **未通过（<40%）** | 修复 SDI 前，`v4-pro` 无视觉 |
+| Excel HIGH (`173`) | `mo24_excel_high_flash` (`208b1b47`) | `FAIL` | `7/173 (4.0%)` | `5/173 (2.9%)` | `5/2/165/0/1/0` | `APP:2` | **未通过（<40%）** | 修复 SDI 前，`flash` 视觉探测通过（991ms） |
+| Excel HIGH (`173`) | `mo24_excel_high_v4pro_sdi` (`90b99596`) | `FAIL` | `11/173 (6.4%)` | `5/173 (2.9%)` | `5/6/161/0/1/0` | `APP:6` | **未通过（<40%）** | 修复 SDI 后，受限于无视觉且 `TC-DOC-FILE-1D250D` 失活 |
+| Excel HIGH (`173`) | `mo24_excel_high_flash_sdi` (`e550e760`) | `FAIL` | `33/173 (19.1%)` | `8/173 (4.6%)` | `8/25/139/0/1/0` | `APP:25` | **未通过（<40%）** | 0 假 PASS；后续因连续 `CLICK_TARGET_NOT_FOUND` 熔断 |
+| Excel HIGH (`173`) | `ehb_excel_high_v4pro` (`3ba91b07`) | `ENV_BLOCKED` | `1/173 (0.6%)` | `1/173 (0.6%)` | `1/0/111/0/60/1` | `APP:0, PKG:1` | **未通过（<40%）** | ExeHarbor `PACKAGE` 阻断 |
+| Word HIGH (`168`) | `mo24_word_high_v4pro` (`e8c69290`) | `FAIL` | `18/168 (10.7%)` | `5/168 (3.0%)` | `5/13/149/0/1/0` | `APP:13` | **未通过（<40%）** | Wine 11.16 `oleacc` + `comdlg32` 7 份回溯导致提前退出 |
+| Word HIGH (`168`) | `mo24_word_high_flash_retry` (`e3887d3a`) | `FAIL` | `17/168 (10.1%)` | `3/168 (1.8%)` | `3/14/150/0/1/0` | `APP:14` | **未通过（<40%）** | Wine 11.16 连续触发 `APP_CRASH` 耗尽 2 次重启额度 |
+| Word HIGH (`168`) | `ehb_word_high_v4pro` (`f30cfbc2`) | `ENV_BLOCKED` | `1/168 (0.6%)` | `1/168 (0.6%)` | `1/0/105/0/61/1` | `APP:0, PKG:1` | **未通过（<40%）** | ExeHarbor `PACKAGE` 阻断 |
+
+    - **诚实结论**：LOW 组 `microsoft-office-2024`（Excel 50%–60%、Word 40%）达到 40% 门禁，但 **Excel HIGH（最高 4.6%）、Word HIGH（最高 3.0%）及 `exeharbor-bundle` 全部（0.6%–10.0%）均未通过 40% 真实应用门禁**，主因系真实 Wine 11.16 下 Office 2024 自身频繁触发 `comdlg32/itemdlg.c:4811` 与 `oleacc!CreateStdAccessibleProxyW` 崩溃、Excel Ribbon 非 Win32 控件树在连续点击下定位命中率不足，以及 ExeHarbor 打包缺失 `user.WINEREPARSE` 扩展属性。

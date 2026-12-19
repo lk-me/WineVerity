@@ -2,6 +2,7 @@
 
 #include "display/display_driver.h"
 #include "model/types.h"
+#include "monitor/telemetry_monitor.h"
 
 #include <QJsonObject>
 #include <QList>
@@ -9,6 +10,8 @@
 #include <QSize>
 #include <QString>
 #include <QStringList>
+
+#include <atomic>
 
 namespace wv {
 
@@ -71,11 +74,24 @@ struct StateObservation {
     QString detail;
 };
 
+struct WineCrashObservation {
+    bool detected = false;
+    bool hasWineDbgWindow = false;
+    bool hasWineDbgProcess = false;
+    bool hasBacktraceLog = false;
+    quint64 crashWindowId = 0;
+    QString crashWindowTitle;
+    QString crashWindowClass;
+    QString backtraceText;
+    QString summary;
+};
+
 struct SessionHealthDecision {
     bool healthy = true;
     bool needsRecovery = false;
     bool shouldRelaunch = false;
     bool recordAppCrashDefect = false;
+    bool preserveScene = false;
     FailureAttribution attribution = FailureAttribution::None;
     QString reasonCode;
     QString rootCauseCase;
@@ -107,8 +123,27 @@ public:
                                                      qint64 msSinceLastAction,
                                                      const StateSignatures &sigs);
 
-    // Anti-masking session-loss evaluator (Review-7 F2):
-    // Distinguishes test-caused session loss (TEST_DESIGN) from spontaneous app crash/exit (APP defect).
+    // Item #3: Detects winedbg crash dialog windows, winedbg processes, and extracts AeDebug backtrace blocks.
+    static bool isWineCrashDialogWindow(const WindowInfo &w);
+    static bool hasCompleteWineBacktrace(const QString &backtraceText);
+    static QString extractWineBacktraceFromLog(const QString &wineLogPath, qint64 minLogOffset = 0);
+    static QString waitForCompleteWineBacktrace(const QString &wineLogPath,
+                                                const QString &initialBt,
+                                                bool expectDebugger,
+                                                int maxWaitMs = 8000,
+                                                std::atomic<bool> *cancelFlag = nullptr,
+                                                qint64 minLogOffset = 0);
+    static WineCrashObservation detectWineCrash(const QList<WindowInfo> &windows,
+                                                const QList<ProcessSnapshot> &procs,
+                                                const QString &wineLogPath,
+                                                qint64 minLogOffset = 0);
+
+    // Item #4: Identifies "是否保存更改" / "Save changes" exit confirmation dialogs.
+    static bool isSaveChangesDialogWindow(const WindowInfo &w, const QString &visibleText = QString());
+
+    // Anti-masking session-loss evaluator (Review-7 F2 + Follow-up Item #4):
+    // Distinguishes test-caused session loss (TEST_DESIGN), SESSION_UNOBSERVABLE (alive + no winedbg/exit),
+    // and spontaneous app crash/exit (APP defect).
     static SessionHealthDecision evaluateSessionHealth(bool businessProcessAlive,
                                                        bool mainWindowExistsAndMapped,
                                                        bool frameNonBlank,
@@ -120,7 +155,8 @@ public:
                                                        int exitCode,
                                                        const QString &wineLogExcerpt,
                                                        int relaunchUsed,
-                                                       int maxAutoRelaunch);
+                                                       int maxAutoRelaunch,
+                                                       bool hasWineDbgWindow = false);
 };
 
 } // namespace wv

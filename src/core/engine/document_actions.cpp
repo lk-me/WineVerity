@@ -1,6 +1,7 @@
 #include "engine/document_actions.h"
 
 #include "engine/gui_lifecycle.h"
+#include "engine/state_keeper.h"
 #include "parity/image_diff.h"
 #include "util/qt_compat.h"
 
@@ -320,6 +321,26 @@ StepResult executeSaveDocument(const StepSpec &step,
         return sr;
     }
 
+    // Track newly created SDI document windows (e.g. Excel Ctrl+N -> "工作簿2 - Excel", Word -> "文档2 - Word")
+    // so Ctrl+S and Escape+F12 target the active document window instead of the occluded previous workbook!
+    {
+        const quint64 actId = display->activeWindow();
+        if (actId != 0 && actId != session.mainWindow.windowId) {
+            for (const WindowInfo &w : display->listWindows()) {
+                if (w.windowId != actId) continue;
+                const bool sameClass = !session.mainWindow.wmClass.isEmpty()
+                    && w.wmClass.compare(session.mainWindow.wmClass, Qt::CaseInsensitive) == 0;
+                const bool samePid = (session.mainWindow.pid > 0 && w.pid == session.mainWindow.pid);
+                if ((sameClass || samePid)
+                    && w.geometry.width() >= 500 && w.geometry.height() >= 360
+                    && !StateKeeper::isWineCrashDialogWindow(w)) {
+                    session.mainWindow = w;
+                }
+                break;
+            }
+        }
+    }
+
     QString preCloseTitle = session.mainWindow.title;
     for (const WindowInfo &w : display->listWindows()) {
         if (w.windowId == session.mainWindow.windowId) {
@@ -351,6 +372,8 @@ StepResult executeSaveDocument(const StepSpec &step,
         sr.observed = combo.detail;
         return sr;
     }
+    ctx.hadInteractiveAction = true;
+    sr.dispatchStatus = DispatchStatus::Dispatched;
 
     // Give direct-save apps a brief window to write directly to WV_TASK_DOCS_DIR/<filename>;
     // if a Save-As dialog opens (or use_save_dialog=true), type the full Windows path and press Return.
@@ -361,6 +384,16 @@ StepResult executeSaveDocument(const StepSpec &step,
     bool dialogSubmitted = false;
     bool f12Tried = false;
     qint64 finalSize = 0;
+
+    auto checkCrashNow = [&](WineCrashObservation *outCrash) -> bool {
+        if (!outCrash) return false;
+        const QList<ProcessSnapshot> procs = session.options().disableProcessTelemetry
+            ? QList<ProcessSnapshot>{}
+            : session.telemetry().scanTaskProcesses();
+        *outCrash = StateKeeper::detectWineCrash(
+            display->listWindows(), procs, session.sandbox().paths().wineLogPath, session.wineLogRelaunchOffset);
+        return outCrash->detected;
+    };
 
     while (waitTimer.elapsed() < timeoutMs) {
         if (session.isCancelled()) {
@@ -373,25 +406,92 @@ StepResult executeSaveDocument(const StepSpec &step,
         if (waitForStableFile(targetPath, 250, session, &finalSize)) {
             break;
         }
+        // Item #3: Detect winedbg crash dialog / backtrace IMMEDIATELY instead of typing paths into winedbg!
+        WineCrashObservation crashObs;
+        if (checkCrashNow(&crashObs)) {
+            // Wait up to 8000 ms for winedbg --auto to finish writing the complete Backtrace: + frames into
+            // winedbg_backtrace.log (do NOT break early on the 1-line "starting debugger..." stub!).
+            crashObs.backtraceText = StateKeeper::waitForCompleteWineBacktrace(
+                session.sandbox().paths().wineLogPath,
+                crashObs.backtraceText,
+                crashObs.hasWineDbgProcess || crashObs.hasWineDbgWindow,
+                8000,
+                session.options().cancelFlag,
+                session.wineLogRelaunchOffset);
+            if (!crashObs.backtraceText.isEmpty()) {
+                crashObs.hasBacktraceLog = true;
+            }
+            const QImage rootImg = recorder.captureRootEvidenceFrame(session.mainWindow.windowId);
+            const QString ev = recorder.saveScreenshot(
+                QStringLiteral("%1_%2_app_crash").arg(ctx.caseId, step.id), rootImg);
+            if (!ev.isEmpty()) {
+                sr.evidencePaths.append(ev);
+                ctx.caseEvidence.append(ev);
+            }
+            if (!crashObs.backtraceText.isEmpty()) {
+                ctx.crashBacktrace = crashObs.backtraceText;
+                const QString btRel = recorder.saveCrashBacktrace(
+                    QStringLiteral("%1_%2_crash").arg(ctx.caseId, step.id), crashObs.backtraceText);
+                if (!btRel.isEmpty()) {
+                    sr.evidencePaths.append(btRel);
+                    ctx.caseEvidence.append(btRel);
+                }
+            }
+            session.result().appCrashed = true;
+            sr.outcome = StepOutcome::Fail;
+            sr.reasonCode = QStringLiteral("APP_CRASH");
+            sr.observed = crashObs.summary.isEmpty()
+                ? QStringLiteral("Application crashed (winedbg detected) during save of '%1'").arg(filename)
+                : crashObs.summary;
+            return sr;
+        }
         if (!dialogSubmitted && !f12Tried && waitTimer.elapsed() >= 2500
             && isMicrosoftOfficeTarget(session, preCloseTitle)) {
+            // Refresh active same-app SDI window (e.g. "工作簿2 - Excel") so Escape+F12 hits the foreground workbook!
+            const quint64 curAct = display->activeWindow();
+            if (curAct != 0 && curAct != session.mainWindow.windowId) {
+                for (const WindowInfo &w : display->listWindows()) {
+                    if (w.windowId != curAct) continue;
+                    const bool sameClass = !session.mainWindow.wmClass.isEmpty()
+                        && w.wmClass.compare(session.mainWindow.wmClass, Qt::CaseInsensitive) == 0;
+                    const bool samePid = (session.mainWindow.pid > 0 && w.pid == session.mainWindow.pid);
+                    if ((sameClass || samePid)
+                        && w.geometry.width() >= 500 && w.geometry.height() >= 360
+                        && !StateKeeper::isWineCrashDialogWindow(w)) {
+                        session.mainWindow = w;
+                        preCloseTitle = w.title;
+                    }
+                    break;
+                }
+            }
             if (findNewDialogWindow(display, beforeWins, session.mainWindow.windowId) == 0) {
                 f12Tried = true;
                 (void)display->sendKeyCombo({QStringLiteral("Escape")}, session.mainWindow.windowId, session.options().cancelFlag);
-                QThread::msleep(300);
+                QThread::msleep(350);
                 // Commit any active cell edit in Excel before summoning Save As
                 if (preCloseTitle.contains(QLatin1String("Excel"), Qt::CaseInsensitive)
                     || session.selectedEntry.targetExeRel.contains(QLatin1String("excel"), Qt::CaseInsensitive)) {
                     (void)display->sendKeyCombo({QStringLiteral("Return")}, session.mainWindow.windowId, session.options().cancelFlag);
-                    QThread::msleep(200);
+                    QThread::msleep(250);
                 }
                 (void)display->sendKeyCombo({QStringLiteral("F12")}, session.mainWindow.windowId, session.options().cancelFlag);
-                QThread::msleep(700);
+                QThread::msleep(800);
             }
         }
         if (!dialogSubmitted && (forceDialog || waitTimer.elapsed() >= 600)) {
             const quint64 dlgId = findNewDialogWindow(display, beforeWins, session.mainWindow.windowId);
             if (dlgId != 0 || forceDialog) {
+                // Never type save path into a winedbg crash dialog!
+                if (dlgId != 0) {
+                    bool isCrashDlg = false;
+                    for (const WindowInfo &w : display->listWindows()) {
+                        if (w.windowId == dlgId && StateKeeper::isWineCrashDialogWindow(w)) {
+                            isCrashDlg = true;
+                            break;
+                        }
+                    }
+                    if (isCrashDlg) continue;
+                }
                 const QString winPath = DocumentActions::toWineWindowsPath(targetPath);
                 const quint64 targetId = (dlgId != 0) ? dlgId : display->activeWindow();
                 QThread::msleep(250);
@@ -406,12 +506,30 @@ StepResult executeSaveDocument(const StepSpec &step,
     }
 
     if (finalSize <= 0) {
-        const QImage failImg = display->captureWindow(session.mainWindow.windowId);
+        // Item #3: Capture fullscreen root image (NOT captureWindow) so overlaid dialogs never turn black!
+        const QImage failImg = recorder.captureRootEvidenceFrame(session.mainWindow.windowId);
         const QString ev = recorder.saveScreenshot(
             QStringLiteral("%1_%2_save_failed").arg(ctx.caseId, step.id), failImg);
         if (!ev.isEmpty()) {
             sr.evidencePaths.append(ev);
             ctx.caseEvidence.append(ev);
+        }
+        WineCrashObservation crashObs;
+        if (checkCrashNow(&crashObs)) {
+            if (!crashObs.backtraceText.isEmpty()) {
+                ctx.crashBacktrace = crashObs.backtraceText;
+                const QString btRel = recorder.saveCrashBacktrace(
+                    QStringLiteral("%1_%2_crash").arg(ctx.caseId, step.id), crashObs.backtraceText);
+                if (!btRel.isEmpty()) {
+                    sr.evidencePaths.append(btRel);
+                    ctx.caseEvidence.append(btRel);
+                }
+            }
+            session.result().appCrashed = true;
+            sr.outcome = StepOutcome::Fail;
+            sr.reasonCode = QStringLiteral("APP_CRASH");
+            sr.observed = crashObs.summary;
+            return sr;
         }
         sr.outcome = StepOutcome::Fail;
         sr.reasonCode = QStringLiteral("DOCUMENT_SAVE_FAILED");
@@ -426,8 +544,10 @@ StepResult executeSaveDocument(const StepSpec &step,
     (void)computeSha256(targetPath, &sha, &bytes);
     ctx.activeDocumentPath = targetPath;
     ctx.lastDocumentFilename = filename;
+    ctx.hadObservableBusinessEffect = true;
     session.satisfiedPreconditions.insert(QStringLiteral("NEW_DOC_OPENED"));
 
+    sr.verificationStatus = VerificationStatus::Verified;
     sr.outcome = StepOutcome::Pass;
     sr.observed = QStringLiteral("Saved '%1' (%2 bytes, sha256=%3, dialog=%4)")
                       .arg(filename)
@@ -471,6 +591,23 @@ StepResult executeCloseAndReopen(const StepSpec &step,
         sr.reasonCode = QStringLiteral("TARGET_WINDOW_MISSING");
         sr.observed = QStringLiteral("Main window not ready for close_and_reopen_document");
         return sr;
+    }
+    {
+        const quint64 actId = display->activeWindow();
+        if (actId != 0 && actId != session.mainWindow.windowId) {
+            for (const WindowInfo &w : display->listWindows()) {
+                if (w.windowId != actId) continue;
+                const bool sameClass = !session.mainWindow.wmClass.isEmpty()
+                    && w.wmClass.compare(session.mainWindow.wmClass, Qt::CaseInsensitive) == 0;
+                const bool samePid = (session.mainWindow.pid > 0 && w.pid == session.mainWindow.pid);
+                if ((sameClass || samePid)
+                    && w.geometry.width() >= 500 && w.geometry.height() >= 360
+                    && !StateKeeper::isWineCrashDialogWindow(w)) {
+                    session.mainWindow = w;
+                }
+                break;
+            }
+        }
     }
 
     QString preCloseTitle = session.mainWindow.title;
@@ -669,7 +806,8 @@ StepResult executeCloseAndReopen(const StepSpec &step,
 
         if (staleTokenRemainedInEditor || !ctx.documentClosedObserved) {
             const QString closeFailEv = recorder.saveScreenshot(
-                QStringLiteral("%1_%2_close_not_verified").arg(ctx.caseId, step.id), afterCloseFrame);
+                QStringLiteral("%1_%2_close_not_verified").arg(ctx.caseId, step.id),
+                recorder.captureRootEvidenceFrame(session.mainWindow.windowId));
             if (!closeFailEv.isEmpty()) {
                 sr.evidencePaths.append(closeFailEv);
                 ctx.caseEvidence.append(closeFailEv);
@@ -770,7 +908,8 @@ StepResult executeCloseAndReopen(const StepSpec &step,
     const QImage frame = display->captureWindow(session.mainWindow.windowId);
     const FrameBlankAnalysis blank = IDisplayDriver::analyzeBlankness(frame);
     const QString ev = recorder.saveScreenshot(
-        QStringLiteral("%1_%2_reopened").arg(ctx.caseId, step.id), frame);
+        QStringLiteral("%1_%2_reopened").arg(ctx.caseId, step.id),
+        recorder.captureRootEvidenceFrame(session.mainWindow.windowId));
     if (!ev.isEmpty()) {
         sr.evidencePaths.append(ev);
         ctx.caseEvidence.append(ev);
@@ -910,8 +1049,8 @@ StepResult executeAssertDocumentContainsToken(const StepSpec &step,
     if (!extractedText.contains(expectedToken)) {
         if (session.display() && session.mainWindow.windowId != 0) {
             const QString ev = recorder.saveScreenshot(
-                QStringLiteral("%1_%2_token_mismatch.png").arg(ctx.caseId, step.id),
-                session.display()->captureWindow(session.mainWindow.windowId));
+                QStringLiteral("%1_%2_token_mismatch").arg(ctx.caseId, step.id),
+                recorder.captureRootEvidenceFrame(session.mainWindow.windowId));
             if (!ev.isEmpty()) {
                 sr.evidencePaths.append(ev);
                 ctx.caseEvidence.append(ev);
@@ -983,7 +1122,7 @@ StepResult executeAssertDocumentContainsToken(const StepSpec &step,
         } else {
             const QString ev = recorder.saveScreenshot(
                 QStringLiteral("%1_%2_ui_readback_failed").arg(ctx.caseId, step.id),
-                display->captureWindow(session.mainWindow.windowId));
+                recorder.captureRootEvidenceFrame(session.mainWindow.windowId));
             if (!ev.isEmpty()) {
                 sr.evidencePaths.append(ev);
                 ctx.caseEvidence.append(ev);
@@ -1084,6 +1223,8 @@ StepResult executeExportSecondaryFormat(const StepSpec &step,
         sr.observed = combo.detail;
         return sr;
     }
+    ctx.hadInteractiveAction = true;
+    sr.dispatchStatus = DispatchStatus::Dispatched;
 
     QElapsedTimer waitTimer;
     waitTimer.start();
@@ -1114,8 +1255,8 @@ StepResult executeExportSecondaryFormat(const StepSpec &step,
 
     if (finalSize <= 0) {
         const QString ev = recorder.saveScreenshot(
-            QStringLiteral("%1_%2_export_failed.png").arg(ctx.caseId, step.id),
-            display->captureWindow(session.mainWindow.windowId));
+            QStringLiteral("%1_%2_export_failed").arg(ctx.caseId, step.id),
+            recorder.captureRootEvidenceFrame(session.mainWindow.windowId));
         if (!ev.isEmpty()) {
             sr.evidencePaths.append(ev);
             ctx.caseEvidence.append(ev);
@@ -1131,6 +1272,8 @@ StepResult executeExportSecondaryFormat(const StepSpec &step,
     QString sha;
     qint64 bytes = 0;
     (void)computeSha256(targetPath, &sha, &bytes);
+    ctx.hadObservableBusinessEffect = true;
+    sr.verificationStatus = VerificationStatus::Verified;
     sr.outcome = StepOutcome::Pass;
     sr.observed = QStringLiteral("Exported %1 '%2' (%3 bytes, sha256=%4)")
                       .arg(fmt, outName)

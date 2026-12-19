@@ -585,7 +585,9 @@ void TestRound5R5R9::testR9_AiLowReplaySemanticRelocationAndSwappedOrderCompare(
 
     wv::TestRunner runner1([](const QString &wdir) -> wv::IDisplayDriver * { return new R5bMockDisplay(wdir); });
     const wv::RunOutcome h1Out = runner1.run(h1Opts);
-    QCOMPARE(wv::toString(h1Out.result.summary.verdict), QStringLiteral("PASS"));
+    // Item #1: Standalone ping-only TC-AI-RESP-* is DISPATCHED_UNVERIFIED while interactive TC-AI-CLK-* PASSes -> CONDITIONAL_PASS
+    QCOMPARE(wv::toString(h1Out.result.summary.verdict), QStringLiteral("CONDITIONAL_PASS"));
+    QCOMPARE(h1Out.result.summary.totalUniqueDefects, 0);
 
     // 2. Run HIGH #2 with SWAPPED proposal order: [click(Ping Action), assert_window_responsive]
     auto ai2 = std::make_shared<R5bMockAi>();
@@ -598,22 +600,32 @@ void TestRound5R5R9::testR9_AiLowReplaySemanticRelocationAndSwappedOrderCompare(
     h2Opts.exportDynamicProfilePath.clear();
     h2Opts.aiTransportFactory = [ai2]() { return ai2; };
     const wv::RunOutcome h2Out = runner1.run(h2Opts);
-    QCOMPARE(wv::toString(h2Out.result.summary.verdict), QStringLiteral("PASS"));
+    QCOMPARE(wv::toString(h2Out.result.summary.verdict), QStringLiteral("CONDITIONAL_PASS"));
+    QCOMPARE(h2Out.result.summary.totalUniqueDefects, 0);
 
-    // Compare H1 vs H2: every dynamic case MUST match its OWN semantic action (never pair responsive vs click as MATCH_PASS!)
+    // Compare H1 vs H2: every dynamic case MUST match its OWN semantic action (never pair responsive vs click!)
     wv::ComparisonReport cmpSwapped;
     QString err;
     QVERIFY2(wv::ParityComparator::compareRuns(h1Out.reportDir, h2Out.reportDir, {}, &cmpSwapped, &err), qPrintable(err));
     int dynMatched = 0;
+    int clkMatchPass = 0;
     for (const auto &c : cmpSwapped.cases) {
         if (c.caseId.startsWith(QLatin1String("TC-AI-"))) {
             dynMatched += 1;
-            QVERIFY2(c.ruleComparable && c.classification == QLatin1String("MATCH_PASS"),
-                     qPrintable(QStringLiteral("R9 BUG: Dynamic case %1 (%2) failed stable semantic match: %3 %4")
-                                    .arg(c.caseId, c.name, c.classification, c.ruleDiffs.join(QStringLiteral("; ")))));
+            QVERIFY2(c.ruleComparable,
+                     qPrintable(QStringLiteral("R9 BUG: Dynamic case %1 (%2) not rule_comparable: %3")
+                                    .arg(c.caseId, c.name, c.ruleDiffs.join(QStringLiteral("; ")))));
+            if (c.caseId.startsWith(QLatin1String("TC-AI-CLK-"))) {
+                QCOMPARE(c.classification, QStringLiteral("MATCH_PASS"));
+                clkMatchPass += 1;
+            } else {
+                QCOMPARE(c.statusA, QStringLiteral("DISPATCHED_UNVERIFIED"));
+                QCOMPARE(c.statusB, QStringLiteral("DISPATCHED_UNVERIFIED"));
+            }
         }
     }
     QCOMPARE(dynMatched, 2);
+    QCOMPARE(clkMatchPass, 1);
 
     // 3. Offline LOW replay of exported dynamic profile with Ping Action MOVED from (139,137) to (399,137)!
     const QString profLowDir = td.filePath(QStringLiteral("prof_low"));

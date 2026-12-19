@@ -19,6 +19,7 @@ struct SandboxPaths {
     QString taskFilesDir;
     QString logsDir;
     QString wineLogPath;
+    QString crashBacktraceLogPath;
 };
 
 struct LaunchCommand {
@@ -42,6 +43,14 @@ public:
 
     // Preflight checks bwrap availability & mount namespace readiness without host fallback.
     static bool preflightIsolation(QString *reasonCodeOut, QString *errorOut);
+
+    // Item #9: Selects an xattr-capable sandbox base directory (automatically relocating off tmpfs onto ext4
+    // when the system /tmp lacks user.* xattr support, e.g. Linux 5.10 tmpfs).
+    static QString chooseSandboxBaseDir(const QString &preferredBase = QString(),
+                                        bool *relocatedOut = nullptr,
+                                        bool *xattrSupportedOut = nullptr);
+    bool sandboxFsSupportsXattr() const { return m_sandboxFsSupportsXattr; }
+    bool sandboxRelocatedFromTmpfs() const { return m_sandboxRelocatedFromTmpfs; }
 
     // Optional pre-extracted read-only rootfs from PreparedPackage cache (never mutated or deleted by cleanup).
     void setPreparedRootfsDir(const QString &rootfsDir);
@@ -101,6 +110,8 @@ private:
     bool m_wineApiTraceEnabled = false;
     QStringList m_wineApiTraceModules;
     QString m_templateSnapshotHash;
+    bool m_sandboxFsSupportsXattr = false;
+    bool m_sandboxRelocatedFromTmpfs = false;
 };
 
 } // namespace wv

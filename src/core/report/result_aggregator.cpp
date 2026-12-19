@@ -206,6 +206,7 @@ QJsonObject CaseResult::toJson() const {
         {"status", toString(status)},
         {"dispatch_status", toString(dispatchStatus)},
         {"verification_status", toString(verificationStatus)},
+        {"business_assertion_verified", businessAssertionVerified},
         {"attribution", toString(attribution)},
         {"user_excluded", userExcluded},
         {"reason_code", reasonCode},
@@ -238,6 +239,7 @@ QJsonObject DefectRecord::toJson() const {
         {"evidence_paths", toJsonArr(evidencePaths)},
     };
     if (!reasonCode.isEmpty()) obj.insert(QStringLiteral("reason_code"), reasonCode);
+    if (!backtrace.isEmpty()) obj.insert(QStringLiteral("backtrace"), backtrace);
     return obj;
 }
 
@@ -305,7 +307,8 @@ QJsonObject AggregatedSummary::toJson() const {
     }
     QJsonObject defAttr;
     for (FailureAttribution fa : {FailureAttribution::App, FailureAttribution::Env,
-                                  FailureAttribution::Framework, FailureAttribution::TestDesign}) {
+                                  FailureAttribution::Framework, FailureAttribution::TestDesign,
+                                  FailureAttribution::Config, FailureAttribution::Package}) {
         defAttr.insert(toString(fa), defectsByAttribution.value(fa, 0));
     }
     QJsonArray topBlocksArr;
@@ -428,6 +431,9 @@ QJsonObject RunResult::toJson() const {
         {"run_anomaly_reason", runAnomalyReason},
         {"fatal_env_blocked", fatalEnvBlocked},
         {"fatal_env_reason", fatalEnvReason},
+        {"preflight_blocked", preflightBlocked},
+        {"preflight_block_reason", preflightBlockReason},
+        {"preflight_block_attribution", toString(preflightBlockAttribution)},
         {"host_env", hostEnv.toJson()},
         {"manifest", manifest.toJson()},
         {"plan", plan.toJson()},
@@ -473,6 +479,9 @@ QJsonObject RunResult::toJson() const {
     if (!appStdoutExcerpt.isEmpty()) {
         obj.insert(QStringLiteral("app_stdout_excerpt"), appStdoutExcerpt);
     }
+    if (!packageDefectAdvice.isEmpty()) {
+        obj.insert(QStringLiteral("package_defect_advice"), packageDefectAdvice);
+    }
     return obj;
 }
 
@@ -508,38 +517,156 @@ ApplicabilityResult ResultAggregator::evaluateApplicability(const TestCaseSpec &
 
 void ResultAggregator::reconcileWithFrozenPlan(RunResult *run) {
     if (!run || run->plan.cases.isEmpty()) return;
+    // Item #7: When AI/config preflight failed before execution started, DO NOT expand into 11 BLOCKED cases!
+    if (run->preflightBlocked) {
+        return;
+    }
     run->cases = buildAlignedCaseResults(*run);
 }
 
-bool ResultAggregator::applyFastPassNoEvidenceGuard(CaseResult *cr, bool requireEvidenceForFastRuntime) {
-    if (!cr || cr->status != CaseStatus::Pass) {
+bool ResultAggregator::isHealthOnlyAssertion(const QString &action) {
+    static const QSet<QString> kHealthAssertions = {
+        QStringLiteral("assert_business_process_alive"),
+        QStringLiteral("assert_window_responsive"),
+        QStringLiteral("assert_frame_not_blank"),
+        QStringLiteral("assert_no_oom_crash"),
+        QStringLiteral("assert_runtime_ready"),
+        QStringLiteral("assert_window_ready"),
+        QStringLiteral("assert_clean_exit_and_zero_zombies"),
+    };
+    return kHealthAssertions.contains(action);
+}
+
+bool ResultAggregator::specHasBusinessAssertion(const TestCaseSpec &spec) {
+    for (const StepSpec &s : spec.steps) {
+        if (s.action == QLatin1String("assert_document_contains_token")
+            || s.action == QLatin1String("assert_file_nonempty")
+            || s.action == QLatin1String("assert_visual_match")
+            || s.action == QLatin1String("assert_menu_state")
+            || s.action == QLatin1String("assert_mock_http_hit")
+            || s.action == QLatin1String("assert_download_sha256")
+            || s.action == QLatin1String("save_document_to_task_dir")
+            || s.action == QLatin1String("close_and_reopen_document")
+            || s.action == QLatin1String("export_secondary_format")
+            || s.action == QLatin1String("stress_hotkey_burst")
+            || s.action == QLatin1String("stress_approved_controls")) {
+            return true;
+        }
+        if (s.action == QLatin1String("assert_visible")
+            && !s.params.value(QLatin1String("reference_image")).toString().trimmed().isEmpty()) {
+            return true;
+        }
+        if ((s.action == QLatin1String("hotkey")
+             || s.action == QLatin1String("click")
+             || s.action == QLatin1String("type_text")
+             || s.action == QLatin1String("type_unique_token"))
+            && (s.params.value(QLatin1String("require_observable_effect")).toBool(false)
+                || s.params.value(QLatin1String("expect_title_change")).toBool(false)
+                || !s.params.value(QLatin1String("expected_title_regex")).toString().trimmed().isEmpty())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ResultAggregator::requiresBusinessActionAndAssertion(const CaseResult &cr, const TestCaseSpec *spec) {
+    if (cr.caseId.startsWith(QLatin1String("BASE-"))) {
         return false;
     }
-    // 1. Explicitly unverified assertion can NEVER be PASS in Schema 0.3
-    if (cr->verificationStatus == VerificationStatus::Unverified) {
-        cr->status = CaseStatus::DispatchedUnverified;
-        if (cr->durationMs < 50 && cr->evidencePaths.isEmpty()) {
-            cr->reasonCode = QStringLiteral("FAST_PASS_NO_EVIDENCE_GUARD");
-            cr->attribution = FailureAttribution::Framework;
-        } else {
-            if (cr->reasonCode.isEmpty()) cr->reasonCode = QStringLiteral("NO_BUSINESS_ASSERTION");
-            if (cr->attribution == FailureAttribution::None) cr->attribution = FailureAttribution::TestDesign;
+    // AI-planned / doc-derived / runtime-expanded cases ALWAYS require dispatched interaction + business assertion
+    if (cr.source == CaseSource::AiPlanned
+        || cr.source == CaseSource::AiRuntimeExpanded
+        || cr.caseId.startsWith(QLatin1String("TC-DOC-"))
+        || cr.caseId.startsWith(QLatin1String("TC-AI-"))
+        || cr.caseId.startsWith(QLatin1String("TC-UI-"))
+        || cr.caseId.startsWith(QLatin1String("TC-LIFE-"))) {
+        return true;
+    }
+    if (cr.category == CategoryId::Interaction || cr.category == CategoryId::Stress) {
+        return true;
+    }
+    if (cr.category == CategoryId::Network) {
+        if (spec) {
+            for (const StepSpec &s : spec->steps) {
+                if (s.action == QLatin1String("scan_task_listening_ports")) return false;
+            }
         }
         return true;
     }
-    // 2. Runtime dispatched action finishing in <50ms with ZERO evidence and without VERIFIED business assertion
-    if (requireEvidenceForFastRuntime
-        && cr->dispatchStatus == DispatchStatus::Dispatched
-        && cr->durationMs < 50
-        && cr->evidencePaths.isEmpty()
-        && cr->verificationStatus != VerificationStatus::Verified) {
+    return false;
+}
+
+bool ResultAggregator::applySemanticPassGuard(CaseResult *cr, const TestCaseSpec *spec, bool isLegacyReport) {
+    if (!cr || cr->status != CaseStatus::Pass) {
+        return false;
+    }
+    // Legacy Schema 0.2 reports did not record dispatch_status or verification_status; preserve their read-only counts.
+    if (isLegacyReport) {
+        return false;
+    }
+
+    // Item #2 (F6): TC-OFF-004 (or any visual-baseline render case) MUST NOT pass purely on non-blank frame!
+    const bool isOff004 = (cr->caseId == QLatin1String("TC-OFF-004"));
+    if (isOff004) {
+        bool hasVisualBaseline = false;
+        if (spec) {
+            for (const StepSpec &s : spec->steps) {
+                if (s.action == QLatin1String("assert_visual_match")
+                    || (s.action == QLatin1String("assert_visible")
+                        && !s.params.value(QLatin1String("reference_image")).toString().trimmed().isEmpty())) {
+                    hasVisualBaseline = true;
+                    break;
+                }
+            }
+        } else {
+            hasVisualBaseline = cr->detail.contains(QLatin1String("Visual match passed"), Qt::CaseInsensitive)
+                || cr->detail.contains(QLatin1String("ssim="), Qt::CaseInsensitive);
+        }
+        if (!hasVisualBaseline) {
+            cr->status = CaseStatus::Blocked;
+            cr->verificationStatus = VerificationStatus::NotApplicable;
+            cr->reasonCode = QStringLiteral("REFERENCE_IMAGE_MISSING");
+            cr->attribution = FailureAttribution::TestDesign;
+            return true;
+        }
+    }
+
+    // Item #1: Unverified assertion can NEVER be PASS (replaces arbitrary 50ms threshold!)
+    if (cr->verificationStatus == VerificationStatus::Unverified) {
         cr->status = CaseStatus::DispatchedUnverified;
-        cr->verificationStatus = VerificationStatus::Unverified;
-        cr->reasonCode = QStringLiteral("FAST_PASS_NO_EVIDENCE_GUARD");
-        cr->attribution = FailureAttribution::Framework;
+        if (cr->reasonCode.isEmpty()) cr->reasonCode = QStringLiteral("NO_BUSINESS_ASSERTION");
+        if (cr->attribution == FailureAttribution::None) cr->attribution = FailureAttribution::TestDesign;
         return true;
     }
+
+    // Item #1: Functional cases MUST have at least one DISPATCHED interaction AND >=1 VERIFIED business assertion
+    if (requiresBusinessActionAndAssertion(*cr, spec)) {
+        if (cr->dispatchStatus != DispatchStatus::Dispatched) {
+            cr->status = CaseStatus::DispatchedUnverified;
+            cr->verificationStatus = VerificationStatus::Unverified;
+            cr->reasonCode = QStringLiteral("NO_ACTION_DISPATCHED");
+            cr->attribution = FailureAttribution::TestDesign;
+            return true;
+        }
+        const bool detailIsHealthOnly =
+            cr->detail.contains(QLatin1String("alive business process"), Qt::CaseInsensitive)
+            || cr->detail.startsWith(QLatin1String("Non-blank ("), Qt::CaseInsensitive)
+            || cr->detail.contains(QLatin1String("EWMH _NET_WM_PING"), Qt::CaseInsensitive);
+        const bool specLacksBiz = (spec != nullptr && !specHasBusinessAssertion(*spec));
+        if (!cr->businessAssertionVerified && (specLacksBiz || detailIsHealthOnly)) {
+            cr->status = CaseStatus::DispatchedUnverified;
+            cr->verificationStatus = VerificationStatus::Unverified;
+            cr->reasonCode = QStringLiteral("NO_BUSINESS_ASSERTION");
+            cr->attribution = FailureAttribution::TestDesign;
+            return true;
+        }
+    }
     return false;
+}
+
+bool ResultAggregator::applyFastPassNoEvidenceGuard(CaseResult *cr, bool requireEvidenceForFastRuntime) {
+    Q_UNUSED(requireEvidenceForFastRuntime);
+    return applySemanticPassGuard(cr, nullptr, false);
 }
 
 AggregatedSummary ResultAggregator::aggregate(const RunResult &run) {
@@ -565,11 +692,16 @@ AggregatedSummary ResultAggregator::aggregate(const RunResult &run) {
         out.defectsBySeverity.insert(s, 0);
     }
 
+    QHash<QString, const TestCaseSpec *> planSpecById;
+    for (const TestCaseSpec &sp : run.plan.cases) {
+        planSpecById.insert(sp.caseId, &sp);
+    }
+
     QHash<QString, BlockReasonRank> blockRankMap;
-    const QList<CaseResult> alignedCases = buildAlignedCaseResults(run);
+    const QList<CaseResult> alignedCases = run.preflightBlocked ? run.cases : buildAlignedCaseResults(run);
     for (CaseResult cr : alignedCases) {
-        // Apply 50ms no-evidence & unverified anti-fake-PASS guard unconditionally
-        (void)applyFastPassNoEvidenceGuard(&cr, true);
+        // Apply Item #1 & #2 semantic anti-no-action-PASS guard unconditionally (no 50ms heuristic!)
+        (void)applySemanticPassGuard(&cr, planSpecById.value(cr.caseId, nullptr), run.isLegacyReport);
 
         tallyBucket(&out.overallTotal, cr);
 
@@ -685,8 +817,8 @@ AggregatedSummary ResultAggregator::aggregate(const RunResult &run) {
     }
     out.dynamicExecPassRateText = formatRatio(out.dynamicTotal.pass, dynExecDen);
 
-    // Verdict priority (Review-7 Schema 0.3 Section 11.2):
-    // FAIL > ENV_BLOCKED > INCOMPLETE_LOW_COVERAGE > INCOMPLETE > CONDITIONAL_PASS > PASS (all selected PASS)
+    // Verdict priority (Review-7 Schema 0.3 + Follow-up Item #7):
+    // PREFLIGHT_BLOCKED > FAIL > ENV_BLOCKED > INCOMPLETE_LOW_COVERAGE > INCOMPLETE > CONDITIONAL_PASS > PASS
     const int totalFail = out.overallTotal.fail;
     const bool isFatalEnv = run.fatalEnvBlocked
         || (out.overallTotal.envBlocked > 0 && out.actualExecutionCount == 0);
@@ -700,7 +832,17 @@ AggregatedSummary ResultAggregator::aggregate(const RunResult &run) {
                 && out.actualExecutionCount == 0
                 && (out.overallTotal.dispatchedUnverified > 0 || out.overallTotal.notSupported > 0)));
 
-    if (totalFail > 0 || run.appCrashed) {
+    if (run.preflightBlocked) {
+        out.verdict = Verdict::PreflightBlocked;
+        const FailureAttribution pAttr = (run.preflightBlockAttribution != FailureAttribution::None)
+            ? run.preflightBlockAttribution
+            : FailureAttribution::Env;
+        out.verdictReason = QStringLiteral("[%1] %2")
+            .arg(toString(pAttr),
+                 run.preflightBlockReason.isEmpty()
+                     ? QStringLiteral("Preflight check blocked before test execution")
+                     : run.preflightBlockReason);
+    } else if (totalFail > 0 || run.appCrashed) {
         out.verdict = Verdict::Fail;
         out.verdictReason = QStringLiteral("Detected %1 failed case(s)%2")
             .arg(totalFail)

@@ -17,6 +17,7 @@ Round 5 End-to-End Closed-Loop Pilot Demonstration on Real Wine 10.0:
 import http.server
 import json
 import os
+import shutil
 import socketserver
 import subprocess
 import sys
@@ -373,12 +374,25 @@ def main() -> int:
             f"run_status={strip_out.get('run_status')}, stress_steps={len(strip_out.get('stress_steps', []))}"
         )
 
+        # Prepare F6 real sample document + captured visual baseline for wv-pilot-office fixture
+        # (Stage 1 already proved TC-OFF-004 is BLOCKED when sample/baseline is missing!)
+        assert corrupt_cases["TC-OFF-004"]["status"] == "BLOCKED", f"F6 BUG: TC-OFF-004 passed without baseline: {corrupt_cases['TC-OFF-004']}"
+        pilot_profiles = td / "pilot_profiles"
+        shutil.copytree(PROFILES_DIR, pilot_profiles)
+        (pilot_profiles / "samples").mkdir(parents=True, exist_ok=True)
+        (pilot_profiles / "needles").mkdir(parents=True, exist_ok=True)
+        (pilot_profiles / "samples" / "office_chart_sample.docx").write_bytes(b"PK\x03\x04WineVerityF6SampleDocx")
+        shutil.copy2(
+            Path(corrupt_out["report_dir"]) / "assets" / "screenshots" / "base02_ready_s3.png",
+            pilot_profiles / "needles" / "office_render_baseline_96dpi.png",
+        )
+
         with MinimalMockAiServer("PROFILE_OFFICE") as ai:
             p_off = run_cmd([
                 str(CLI), "run", str(deb_office),
                 "--profile", "PROFILE_OFFICE",
                 "--requirements", str(reviewed_office_req),
-                "--profiles-dir", str(PROFILES_DIR),
+                "--profiles-dir", str(pilot_profiles),
                 "--report-dir", str(td / "reports-office"),
                 "--intensity", "HIGH", "--ai",
                 "--ai-endpoint", ai.url, "--ai-model", "mock-vlm", "--max-explore-depth", "1",
@@ -389,6 +403,8 @@ def main() -> int:
         assert off_out["verdict"] == "PASS", off_out
         off_rep = Path(off_out["report_dir"])
         off_res_json = json.loads((off_rep / "result.json").read_text(encoding="utf-8"))
+        off_cases_map = {c["case_id"]: c for c in off_res_json["cases"]}
+        assert off_cases_map["TC-OFF-004"]["status"] == "PASS", off_cases_map["TC-OFF-004"]
         off_passed_reqs = off_res_json["plan"]["requirements_coverage"].get("executed_passed_ids", [])
         assert sorted(off_passed_reqs) == sorted([req_doc_id, req_pdf_id]), off_passed_reqs
         off_stress = json.loads((off_rep / "replay_bundle" / "stress_result.json").read_text(encoding="utf-8"))
@@ -469,7 +485,7 @@ def main() -> int:
             str(CLI), "run", str(deb_office),
             "--profile", "PROFILE_OFFICE",
             "--requirements", str(reviewed_office_req),
-            "--profiles-dir", str(PROFILES_DIR),
+            "--profiles-dir", str(pilot_profiles),
             "--report-dir", str(td / "reports-off-trace"),
             "--trace-wine-api", "--trace-modules", "kernel32,kernelbase",
             "--change", "diagnostic_relay_kernel32",

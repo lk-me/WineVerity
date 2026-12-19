@@ -2,7 +2,13 @@
 
 #include "engine/failure_attributor.h"
 
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
 #include <QRegularExpression>
+#include <QThread>
+
+#include <algorithm>
 
 namespace wv {
 
@@ -235,6 +241,188 @@ DialogObservation StateKeeper::inspectDialogNonMasking(const WindowInfo &dialogW
     return obs;
 }
 
+bool StateKeeper::isWineCrashDialogWindow(const WindowInfo &w) {
+    if (w.wmClass.contains(QLatin1String("winedbg"), Qt::CaseInsensitive)) {
+        return true;
+    }
+    static const QRegularExpression kCrashRx(
+        QStringLiteral(R"((程序错误|遇到严重的问题|遇到严重问题|已停止工作|Program Error|Wine Debugger|Application Error|Unhandled exception|Fatal Error))"),
+        QRegularExpression::CaseInsensitiveOption);
+    return kCrashRx.match(w.title).hasMatch();
+}
+
+bool StateKeeper::hasCompleteWineBacktrace(const QString &backtraceText) {
+    if (backtraceText.isEmpty()) return false;
+    return backtraceText.contains(QLatin1String("Backtrace:"))
+        && (backtraceText.contains(QLatin1String("=>0 "))
+            || backtraceText.contains(QLatin1String("  0 "))
+            || backtraceText.contains(QLatin1String("Modules:")));
+}
+
+QString StateKeeper::extractWineBacktraceFromLog(const QString &wineLogPath, qint64 minLogOffset) {
+    if (wineLogPath.isEmpty()) return {};
+
+    auto extractFromSingleFile = [](const QString &path, bool allowRawContent, qint64 offsetFloor) -> QString {
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly)) return {};
+        const qint64 fsz = f.size();
+        const qint64 clampedFloor = std::max<qint64>(0, offsetFloor);
+        if (clampedFloor >= fsz) return {};
+        // Read up to tail 512 KiB (starting no earlier than offsetFloor) so huge trace logs don't exhaust memory
+        constexpr qint64 kMaxRead = 512 * 1024;
+        const qint64 startPos = std::max<qint64>(clampedFloor, std::max<qint64>(0, fsz - kMaxRead));
+        if (startPos > 0) {
+            f.seek(startPos);
+        }
+        const QString text = QString::fromUtf8(f.readAll());
+        if (text.trimmed().isEmpty()) return {};
+
+        // Locate the LAST crash header ("Unhandled exception:" or "wine: Unhandled" or "Backtrace:")
+        int startIdx = text.lastIndexOf(QLatin1String("Unhandled exception:"));
+        if (startIdx < 0) startIdx = text.lastIndexOf(QLatin1String("wine: Unhandled"));
+        if (startIdx < 0) startIdx = text.lastIndexOf(QLatin1String("Backtrace:"));
+        if (startIdx < 0) {
+            if (!allowRawContent || text.trimmed().size() < 40) return {};
+            startIdx = 0;
+        }
+
+        // Walk back to start of line
+        const int lineStart = (startIdx > 0) ? text.lastIndexOf(QLatin1Char('\n'), startIdx) : -1;
+        const QString slice = text.mid(lineStart >= 0 ? lineStart + 1 : startIdx);
+
+        // Keep full Unhandled exception + Register dump + Stack dump + Backtrace + Modules (cap at 32 KiB)
+        QStringList outLines;
+        const QStringList lines = slice.split(QLatin1Char('\n'));
+        int totalChars = 0;
+        for (const QString &ln : lines) {
+            if (outLines.size() >= 260 || totalChars >= 28672) break;
+            outLines.append(ln);
+            totalChars += ln.size() + 1;
+        }
+        return outLines.join(QLatin1Char('\n')).trimmed();
+    };
+
+    // Priority 1: Dedicated AeDebug redirected log (`winedbg_backtrace.log` next to `wine_stderr.log`),
+    // rotated by tryControlledRelaunch() so always read from byte 0.
+    const QString siblingBt = QFileInfo(wineLogPath).absolutePath() + QStringLiteral("/winedbg_backtrace.log");
+    if (siblingBt != wineLogPath && QFileInfo(siblingBt).isFile() && QFileInfo(siblingBt).size() > 0) {
+        const QString fromDedicated = extractFromSingleFile(siblingBt, true, 0);
+        if (!fromDedicated.isEmpty()) {
+            return fromDedicated;
+        }
+    }
+
+    // Priority 2: Standard wine_stderr.log starting at minLogOffset (ignores pre-relaunch stale crash lines)
+    return extractFromSingleFile(wineLogPath, false, minLogOffset);
+}
+
+QString StateKeeper::waitForCompleteWineBacktrace(const QString &wineLogPath,
+                                                  const QString &initialBt,
+                                                  bool expectDebugger,
+                                                  int maxWaitMs,
+                                                  std::atomic<bool> *cancelFlag,
+                                                  qint64 minLogOffset) {
+    if (wineLogPath.isEmpty()) return initialBt;
+    QString best = initialBt;
+    const QString latest = extractWineBacktraceFromLog(wineLogPath, minLogOffset);
+    if (latest.size() > best.size() || (!hasCompleteWineBacktrace(best) && hasCompleteWineBacktrace(latest))) {
+        best = latest;
+    }
+
+    const bool shouldWait = expectDebugger
+        || best.contains(QLatin1String("starting debugger"), Qt::CaseInsensitive)
+        || best.isEmpty();
+
+    if (!hasCompleteWineBacktrace(best) && shouldWait && maxWaitMs > 0) {
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < maxWaitMs && !(cancelFlag && cancelFlag->load())) {
+            QThread::msleep(200);
+            const QString cur = extractWineBacktraceFromLog(wineLogPath, minLogOffset);
+            if (cur.size() > best.size() || (!hasCompleteWineBacktrace(best) && hasCompleteWineBacktrace(cur))) {
+                best = cur;
+            }
+            if (hasCompleteWineBacktrace(best)) {
+                break;
+            }
+        }
+    }
+
+    // Once Backtrace: appears, let winedbg finish flushing tail frames + Modules (up to 1500 ms until size stabilizes)
+    if (hasCompleteWineBacktrace(best) && maxWaitMs > 0) {
+        QElapsedTimer flushTimer;
+        flushTimer.start();
+        int stablePolls = 0;
+        while (flushTimer.elapsed() < 1500 && !(cancelFlag && cancelFlag->load())) {
+            QThread::msleep(250);
+            const QString cur = extractWineBacktraceFromLog(wineLogPath, minLogOffset);
+            if (cur.size() > best.size()) {
+                best = cur;
+                stablePolls = 0;
+            } else {
+                ++stablePolls;
+                if (stablePolls >= 2) break;
+            }
+        }
+    }
+    return best;
+}
+
+WineCrashObservation StateKeeper::detectWineCrash(const QList<WindowInfo> &windows,
+                                                  const QList<ProcessSnapshot> &procs,
+                                                  const QString &wineLogPath,
+                                                  qint64 minLogOffset) {
+    WineCrashObservation obs;
+    for (const WindowInfo &w : windows) {
+        if (isWineCrashDialogWindow(w)) {
+            obs.detected = true;
+            obs.hasWineDbgWindow = true;
+            obs.crashWindowId = w.windowId;
+            obs.crashWindowTitle = w.title;
+            obs.crashWindowClass = w.wmClass;
+            break;
+        }
+    }
+    for (const ProcessSnapshot &p : procs) {
+        if (p.state == 'Z') continue;
+        if (p.comm.contains(QLatin1String("winedbg"), Qt::CaseInsensitive)
+            || p.cmdline.contains(QLatin1String("winedbg"), Qt::CaseInsensitive)) {
+            obs.detected = true;
+            obs.hasWineDbgProcess = true;
+            break;
+        }
+    }
+    const QString bt = extractWineBacktraceFromLog(wineLogPath, minLogOffset);
+    if (!bt.isEmpty()) {
+        obs.detected = true;
+        obs.hasBacktraceLog = true;
+        obs.backtraceText = bt;
+    }
+    if (obs.detected) {
+        QStringList parts;
+        if (obs.hasWineDbgWindow) {
+            parts.append(QStringLiteral("winedbg window '%1' (%2)").arg(obs.crashWindowTitle, obs.crashWindowClass));
+        }
+        if (obs.hasWineDbgProcess) {
+            parts.append(QStringLiteral("winedbg process active"));
+        }
+        if (obs.hasBacktraceLog) {
+            const QString firstLine = obs.backtraceText.section(QLatin1Char('\n'), 0, 0).trimmed();
+            parts.append(QStringLiteral("backtrace captured (%1)").arg(firstLine.left(120)));
+        }
+        obs.summary = QStringLiteral("Application crashed: ") + parts.join(QStringLiteral("; "));
+    }
+    return obs;
+}
+
+bool StateKeeper::isSaveChangesDialogWindow(const WindowInfo &w, const QString &visibleText) {
+    const QString combined = w.title + QLatin1Char('\n') + visibleText;
+    static const QRegularExpression kSavePromptRx(
+        QStringLiteral(R"((是否保存|保存更改|要保存对|保存对.+的更改|不保存|Save changes|Do you want to save|Want to save your changes|Don't Save))"),
+        QRegularExpression::CaseInsensitiveOption);
+    return kSavePromptRx.match(combined).hasMatch();
+}
+
 SessionHealthDecision StateKeeper::evaluateSessionHealth(bool businessProcessAlive,
                                                          bool mainWindowExistsAndMapped,
                                                          bool frameNonBlank,
@@ -246,9 +434,10 @@ SessionHealthDecision StateKeeper::evaluateSessionHealth(bool businessProcessAli
                                                          int exitCode,
                                                          const QString &wineLogExcerpt,
                                                          int relaunchUsed,
-                                                         int maxAutoRelaunch) {
+                                                         int maxAutoRelaunch,
+                                                         bool hasWineDbgWindow) {
     SessionHealthDecision dec;
-    if (businessProcessAlive && mainWindowExistsAndMapped && frameNonBlank) {
+    if (businessProcessAlive && mainWindowExistsAndMapped && frameNonBlank && !hasWineDbgWindow) {
         dec.healthy = true;
         dec.needsRecovery = false;
         return dec;
@@ -262,22 +451,40 @@ SessionHealthDecision StateKeeper::evaluateSessionHealth(bool businessProcessAli
     dec.shouldRelaunch = (maxAutoRelaunch > 0 && relaunchUsed < maxAutoRelaunch);
 
     const bool destructiveTrigger = FailureAttributor::isSessionDestructiveAction(lastAction, lastStepParams);
+    // Avoid false positives from benign Wine OLE RPC warnings like `err:ole:validate_size buffer overflow`!
     const bool hasCrashLog = wineLogExcerpt.contains(QLatin1String("page fault"), Qt::CaseInsensitive)
         || wineLogExcerpt.contains(QLatin1String("Unhandled exception"), Qt::CaseInsensitive)
+        || wineLogExcerpt.contains(QLatin1String("Backtrace:"), Qt::CaseInsensitive)
         || wineLogExcerpt.contains(QLatin1String("segfault"), Qt::CaseInsensitive)
-        || wineLogExcerpt.contains(QLatin1String("buffer overflow"), Qt::CaseInsensitive);
+        || wineLogExcerpt.contains(QLatin1String("Access violation"), Qt::CaseInsensitive)
+        || wineLogExcerpt.contains(QLatin1String("*** buffer overflow detected ***"), Qt::CaseInsensitive)
+        || wineLogExcerpt.contains(QLatin1String("stack smashing detected"), Qt::CaseInsensitive);
     const bool hasEnvXattrErr = wineLogExcerpt.contains(QLatin1String("WINEREPARSE"), Qt::CaseInsensitive)
+        || wineLogExcerpt.contains(QLatin1String("resolve_reparse_point"), Qt::CaseInsensitive)
         || wineLogExcerpt.contains(QLatin1String("AppVIsvSubsystems"), Qt::CaseInsensitive);
 
     if (hasEnvXattrErr) {
-        dec.attribution = FailureAttribution::Env;
+        dec.attribution = FailureAttribution::Package;
         dec.recordAppCrashDefect = false;
         dec.reasonCode = QStringLiteral("WINE_REPARSE_XATTR_MISSING");
-        dec.detail = QStringLiteral("Application exited due to missing user.WINEREPARSE xattr (exit=%1)").arg(exitCode);
+        dec.detail = QStringLiteral("Application exited due to ExeHarbor package missing user.WINEREPARSE xattr (exit=%1)").arg(exitCode);
+        return dec;
+    }
+
+    if (hasWineDbgWindow || hasCrashLog) {
+        dec.reasonCode = QStringLiteral("APP_CRASH");
+        dec.attribution = FailureAttribution::App;
+        dec.recordAppCrashDefect = true;
+        dec.detail = QStringLiteral("Confirmed application crash (winedbg=%1, crashLog=%2, exit=%3, last=%4/%5)")
+                         .arg(hasWineDbgWindow ? QStringLiteral("true") : QStringLiteral("false"),
+                              hasCrashLog ? QStringLiteral("true") : QStringLiteral("false"))
+                         .arg(exitCode)
+                         .arg(lastCaseId, lastStepId);
         return dec;
     }
 
     // Traceable session-destructive test action (e.g. Alt+F4 within 2s) with clean exit -> TEST_DESIGN
+    // Check BEFORE SESSION_UNOBSERVABLE so explicit Alt+F4 closing a window is still attributed to the test action!
     if (destructiveTrigger
         && !hasCrashLog
         && (exitCode == 0 || exitCode == -1)
@@ -289,7 +496,22 @@ SessionHealthDecision StateKeeper::evaluateSessionHealth(bool businessProcessAli
         return dec;
     }
 
-    // Anti-masking iron law (Review-7 F2): spontaneous exit/crash/non-zero exit/crash log -> ALWAYS record APP defect BEFORE relaunch!
+    // Item #4: Non-destructive session loss where process is STILL alive with NO winedbg and NO exit code
+    // -> SESSION_UNOBSERVABLE (preserve scene, NEVER APP P0!)
+    if (businessProcessAlive && exitCode == -1 && !hasWineDbgWindow && !hasCrashLog) {
+        dec.reasonCode = QStringLiteral("SESSION_UNOBSERVABLE");
+        dec.attribution = FailureAttribution::Framework;
+        dec.recordAppCrashDefect = false;
+        dec.shouldRelaunch = false;
+        dec.preserveScene = true;
+        dec.detail = QStringLiteral("Business process still alive without winedbg or exit code, but main window/frame is unobservable (mapped=%1, nonBlank=%2, last=%3/%4); preserving scene")
+                         .arg(mainWindowExistsAndMapped ? QStringLiteral("true") : QStringLiteral("false"),
+                              frameNonBlank ? QStringLiteral("true") : QStringLiteral("false"),
+                              lastCaseId, lastStepId);
+        return dec;
+    }
+
+    // Anti-masking iron law (Review-7 F2): spontaneous exit/crash/non-zero exit -> ALWAYS record APP defect BEFORE relaunch!
     dec.attribution = FailureAttribution::App;
     dec.recordAppCrashDefect = true;
     dec.detail = QStringLiteral("Spontaneous application session loss/crash (alive=%1, mapped=%2, nonBlank=%3, exit=%4, last=%5/%6)")

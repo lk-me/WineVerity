@@ -156,7 +156,11 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
     }
     session.preparedRootfsDir = prepared.readOnlyRootfsDir;
     session.xattrReport = prepared.xattrReport;
-    if (prepared.xattrReport.restoredCount > 0 || prepared.xattrReport.failedCount > 0) {
+    if (prepared.xattrReport.isPackageDefect && !prepared.xattrReport.postinstAdvice.isEmpty()) {
+        res.packageDefectAdvice = prepared.xattrReport.postinstAdvice;
+    }
+    if (prepared.xattrReport.restoredCount > 0 || prepared.xattrReport.failedCount > 0
+        || prepared.xattrReport.orphanedReparseStubCount > 0) {
         recorder.recordEvent(QStringLiteral("prepare"), {}, {},
                              QStringLiteral("XATTR_") + prepared.xattrReport.health, {},
                              prepared.xattrReport.detail);
@@ -370,14 +374,27 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         aiHealthy = gw->checkHealth(&healthDetail, opts.cancelFlag);
         if (!aiHealthy) {
             if (opts.intensity == Intensity::High) {
-                res.runStatus = RunStatus::Blocked;
-                res.cleanupStatus = CleanupStatus::NotNeeded;
+                // Item #7: AI preflight failure (401 -> CONFIG, timeout/unreachable -> ENV) yields PREFLIGHT_BLOCKED
+                // without expanding into 11 BLOCKED cases!
                 const QString msg = healthDetail.isEmpty()
                     ? QStringLiteral("AI model unreachable during HIGH preflight")
                     : healthDetail;
+                const AttributionDecision preAttr = FailureAttributor::classifyFailure(
+                    QStringLiteral("AI_UNAVAILABLE"), msg);
+                const FailureAttribution effAttr = (preAttr.attribution == FailureAttribution::Config)
+                    ? FailureAttribution::Config
+                    : FailureAttribution::Env;
+                res.preflightBlocked = true;
+                res.preflightBlockReason = msg;
+                res.preflightBlockAttribution = effAttr;
+                res.runStatus = RunStatus::Blocked;
+                res.cleanupStatus = CleanupStatus::NotNeeded;
                 recorder.recordWarning(msg);
-                recorder.recordEvent(QStringLiteral("preflight"), {}, {}, QStringLiteral("BLOCKED"),
-                                     QStringLiteral("AI_UNAVAILABLE"), msg);
+                recorder.recordEvent(QStringLiteral("preflight"), {}, {}, QStringLiteral("PREFLIGHT_BLOCKED"),
+                                     effAttr == FailureAttribution::Config
+                                         ? QStringLiteral("AI_AUTH_FAILED")
+                                         : QStringLiteral("AI_UNAVAILABLE"),
+                                     QStringLiteral("[%1] %2").arg(toString(effAttr), msg));
                 return finalizer.finish(true);
             }
             recorder.recordWarning(QStringLiteral("AI unavailable in LOW mode (%1); continuing with fixed plan only").arg(healthDetail));
@@ -626,12 +643,47 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
             if (foundBlankCard) {
                 (void)session.display()->activateWindow(session.mainWindow.windowId);
                 (void)session.display()->sendClick(blankCard.rect.center().x(), blankCard.rect.center().y(), 1);
-                QThread::msleep(1800);
+                QThread::msleep(1200);
                 (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
                 recorder.recordEvent(QStringLiteral("lifecycle"), {}, {}, QStringLiteral("START_SCREEN_ENTERED"), {},
                                      QStringLiteral("Clicked start-screen card '%1' to enter main workspace")
                                          .arg(blankCard.name));
             }
+        }
+        // Item #10: Wait until the app stably reaches AppState::Document BEFORE running CapabilityProbe!
+        // If Office is still on StartScreen without clickable Win32 blank card, press Return to open blank doc.
+        StateSignatures docSigs;
+        QElapsedTimer docWait;
+        docWait.start();
+        QElapsedTimer stableDocTimer;
+        bool stableDocRunning = false;
+        bool sentStartReturn = false;
+        while (docWait.elapsed() < 8000 && !session.isCancelled()) {
+            (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
+            const QList<WindowInfo> wins = session.display()->listWindows();
+            const QImage fr = (session.mainWindow.windowId != 0)
+                ? session.display()->captureWindow(session.mainWindow.windowId)
+                : QImage();
+            const FrameBlankAnalysis ba = IDisplayDriver::analyzeBlankness(fr);
+            const StateObservation obs = StateKeeper::detectState(
+                wins, session.mainWindow.windowId, session.display()->activeWindow(),
+                true, ba.valid && !ba.isBlank, {}, docSigs);
+            if (obs.state == AppState::Document) {
+                if (!stableDocRunning) {
+                    stableDocRunning = true;
+                    stableDocTimer.start();
+                } else if (stableDocTimer.elapsed() >= 900) {
+                    break;
+                }
+            } else {
+                stableDocRunning = false;
+                if (obs.state == AppState::StartScreen && !sentStartReturn && docWait.elapsed() >= 800) {
+                    sentStartReturn = true;
+                    (void)session.display()->activateWindow(session.mainWindow.windowId);
+                    (void)session.display()->sendKeyCombo({QStringLiteral("Return")}, session.mainWindow.windowId, opts.cancelFlag);
+                }
+            }
+            QThread::msleep(250);
         }
     }
 
@@ -695,6 +747,19 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         // Clean up any lingering crashed/winedbg task processes before controlled relaunch
         // so BASE-02 binds strictly to the freshly launched application window.
         (void)TelemetryMonitor::terminateTaskProcesses(session.result().runId, 1500);
+        // Rotate previous crash backtrace log and advance wine_stderr crash-scan offset
+        // so post-relaunch checks NEVER re-trigger on pre-relaunch crash output!
+        const QString btLog = session.sandbox().paths().crashBacktraceLogPath;
+        if (!btLog.isEmpty() && QFileInfo::exists(btLog)) {
+            const QString rotated = session.sandbox().paths().logsDir
+                + QStringLiteral("/winedbg_backtrace_before_relaunch_%1.log").arg(session.autoRelaunchCount);
+            QFile::remove(rotated);
+            (void)QFile::rename(btLog, rotated);
+        }
+        const QString wineLog = session.sandbox().paths().wineLogPath;
+        if (!wineLog.isEmpty() && QFileInfo::exists(wineLog)) {
+            session.wineLogRelaunchOffset = QFileInfo(wineLog).size();
+        }
         session.mainWindow = WindowInfo{};
         session.mainWindowReady = false;
         StepExecutionContext relaunchCtx;
@@ -740,11 +805,14 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         // 3-point health check: (1) business process alive, (2) main window mapped, (3) frame non-blank
         bool bizAlive = true;
         if (!opts.disableProcessTelemetry) {
+            if (session.appProcess().state() != QProcess::NotRunning) {
+                (void)session.appProcess().waitForFinished(50);
+            }
             int aliveCount = 0;
             for (const auto &p : session.telemetry().scanTaskProcesses()) {
                 if (p.role == ProcessRole::Business && p.state != 'Z') ++aliveCount;
             }
-            if (aliveCount == 0 && session.appProcess().state() == QProcess::NotRunning) {
+            if (aliveCount == 0) {
                 bizAlive = false;
             }
         }
@@ -754,12 +822,57 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
             const QImage curFrame = session.display()->captureWindow(session.mainWindow.windowId);
             const FrameBlankAnalysis ba = IDisplayDriver::analyzeBlankness(curFrame);
             frameNonBlank = (ba.valid && !ba.isBlank);
+            // Multi-window SDI apps (e.g. Excel Ctrl+N -> "工作簿2 - Excel" occluding "工作簿1 - Excel"):
+            // under non-composited Xvfb, capturing the occluded old workbook returns blank while the active
+            // foreground SDI window of the same app is fully visible and healthy. Rebind to it!
+            if (!frameNonBlank) {
+                const quint64 actId = session.display()->activeWindow();
+                if (actId != 0 && actId != session.mainWindow.windowId) {
+                    for (const WindowInfo &w : session.display()->listWindows()) {
+                        if (w.windowId != actId) continue;
+                        const bool sameClass = !session.mainWindow.wmClass.isEmpty()
+                            && w.wmClass.compare(session.mainWindow.wmClass, Qt::CaseInsensitive) == 0;
+                        const bool samePid = (session.mainWindow.pid > 0 && w.pid == session.mainWindow.pid);
+                        if ((sameClass || samePid)
+                            && w.geometry.width() >= 500 && w.geometry.height() >= 360
+                            && !StateKeeper::isWineCrashDialogWindow(w)) {
+                            const QImage actFrame = session.display()->captureWindow(actId);
+                            const FrameBlankAnalysis aba = IDisplayDriver::analyzeBlankness(actFrame);
+                            if (aba.valid && !aba.isBlank) {
+                                const quint64 oldId = session.mainWindow.windowId;
+                                session.mainWindow = w;
+                                frameNonBlank = true;
+                                recorder.recordEvent(
+                                    QStringLiteral("lifecycle"), {}, {}, QStringLiteral("WINDOW_REBOUND"), {},
+                                    QStringLiteral("Window 0x%1 occluded by active same-app SDI window '%2' (0x%3); rebound")
+                                        .arg(oldId, 0, 16)
+                                        .arg(w.title)
+                                        .arg(actId, 0, 16));
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
         }
-        if (bizAlive && winMapped && frameNonBlank) {
+        bool hasWineDbgWin = false;
+        if (session.display() && session.display()->isRunning()) {
+            for (const WindowInfo &w : session.display()->listWindows()) {
+                if (StateKeeper::isWineCrashDialogWindow(w)) {
+                    hasWineDbgWin = true;
+                    break;
+                }
+            }
+        }
+        const QString dedicatedCrashBt = StateKeeper::extractWineBacktraceFromLog(
+            session.sandbox().paths().crashBacktraceLogPath);
+        const bool hasCrashBt = !dedicatedCrashBt.isEmpty();
+
+        if (bizAlive && winMapped && frameNonBlank && !hasWineDbgWin && !hasCrashBt) {
             return;
         }
 
-        // Session lost! Gather exit code & Wine log tail for anti-masking crash attribution
+        // Session lost or crashed! Gather exit code & Wine log tail for anti-masking crash attribution
         const int exitCode = (session.appProcess().state() == QProcess::NotRunning)
             ? session.appProcess().exitCode()
             : -1;
@@ -767,9 +880,16 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         {
             QFile wf(session.sandbox().paths().wineLogPath);
             if (wf.open(QIODevice::ReadOnly)) {
-                if (wf.size() > 8192) wf.seek(wf.size() - 8192);
-                wineLogTail = QString::fromUtf8(wf.readAll());
+                const qint64 fsz = wf.size();
+                if (fsz > session.wineLogRelaunchOffset) {
+                    const qint64 startPos = std::max<qint64>(session.wineLogRelaunchOffset, std::max<qint64>(0, fsz - 8192));
+                    if (startPos > 0) wf.seek(startPos);
+                    wineLogTail = QString::fromUtf8(wf.readAll());
+                }
             }
+        }
+        if (hasCrashBt) {
+            wineLogTail += QLatin1Char('\n') + dedicatedCrashBt.left(4096);
         }
         const qint64 msSinceLast = (session.lastActionMonoMs >= 0)
             ? std::max<qint64>(0, session.elapsedMs() - session.lastActionMonoMs)
@@ -780,7 +900,8 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
             session.lastExecutedCaseId, session.lastExecutedStepId,
             session.lastExecutedAction, session.lastExecutedStepParams,
             msSinceLast, exitCode, wineLogTail,
-            session.autoRelaunchCount, session.resolvedMaxAutoRelaunch());
+            session.autoRelaunchCount, session.resolvedMaxAutoRelaunch(),
+            hasWineDbgWin);
 
         if (dec.healthy) return;
 
@@ -791,10 +912,12 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
             dedupKey);
 
         recorder.recordEvent(QStringLiteral("lifecycle"), dec.rootCauseCase, dec.rootCauseStep,
-                             QStringLiteral("APP_SESSION_LOST"), dec.reasonCode, dec.detail,
+                             dec.preserveScene ? QStringLiteral("SESSION_UNOBSERVABLE") : QStringLiteral("APP_SESSION_LOST"),
+                             dec.reasonCode, dec.detail,
                              trio.isEmpty() ? QString() : trio.first());
 
-        // Anti-masking (F2): Spontaneous app crash/exit MUST record an APP defect BEFORE any relaunch!
+        // Anti-masking (F2) + Item #3/#4: Confirmed crash/exit records APP defect BEFORE relaunch;
+        // SESSION_UNOBSERVABLE (alive process, no winedbg, exitCode=-1) preserves scene and NEVER records APP P0!
         if (dec.recordAppCrashDefect) {
             bool alreadyHasAppDefect = false;
             for (const auto &d : res.defects) {
@@ -804,6 +927,27 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                 }
             }
             if (!alreadyHasAppDefect) {
+                const QString initialBt = StateKeeper::extractWineBacktraceFromLog(
+                    session.sandbox().paths().wineLogPath, session.wineLogRelaunchOffset);
+                const QString bt = StateKeeper::waitForCompleteWineBacktrace(
+                    session.sandbox().paths().wineLogPath,
+                    initialBt,
+                    hasWineDbgWin || hasCrashBt || dec.reasonCode == QLatin1String("APP_CRASH"),
+                    8000,
+                    opts.cancelFlag,
+                    session.wineLogRelaunchOffset);
+                QStringList evWithBt = trio;
+                if (!bt.isEmpty()) {
+                    const QString btRel = recorder.saveCrashBacktrace(
+                        QStringLiteral("session_crash_%1").arg(dec.rootCauseCase.isEmpty() ? upcomingCaseId : dec.rootCauseCase), bt);
+                    if (!btRel.isEmpty()) evWithBt.append(btRel);
+                }
+                const QString defRc = (dec.reasonCode == QLatin1String("APP_CRASH"))
+                    ? QStringLiteral("APP_CRASH")
+                    : QStringLiteral("APP_UNEXPECTED_CRASH");
+                if (defRc == QLatin1String("APP_CRASH")) {
+                    res.appCrashed = true;
+                }
                 recorder.recordDefect(
                     Severity::P0,
                     dec.rootCauseCase.isEmpty() ? upcomingCaseId : dec.rootCauseCase,
@@ -811,9 +955,10 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                     dec.detail,
                     QStringLiteral("Application remains alive and responsive"),
                     dec.detail,
-                    trio,
+                    evWithBt,
                     FailureAttribution::App,
-                    QStringLiteral("APP_UNEXPECTED_CRASH"));
+                    defRc,
+                    bt);
             }
         }
 

@@ -225,6 +225,13 @@ QString ReportWriter::renderMarkdown(const RunResult &run) {
         }
         md += QStringLiteral("- **阻塞根因 Top3**：%1\n").arg(topParts.join(QStringLiteral(" · ")));
     }
+    if (run.preflightBlocked) {
+        md += QStringLiteral("- **预检阻断 (`PREFLIGHT_BLOCKED`, 归因=`%1`)**：%2（未展开执行用例）\n")
+                  .arg(toString(run.preflightBlockAttribution == FailureAttribution::None
+                                    ? FailureAttribution::Env
+                                    : run.preflightBlockAttribution),
+                       run.preflightBlockReason.isEmpty() ? QStringLiteral("AI 或环境预检失败") : run.preflightBlockReason);
+    }
     if (run.fatalEnvBlocked) {
         md += QStringLiteral("- **环境/框架阻断 (`ENV_BLOCKED`)**：%1（未计入应用缺陷）\n")
                   .arg(run.fatalEnvReason.isEmpty() ? QStringLiteral("检测到环境阻断") : run.fatalEnvReason);
@@ -546,11 +553,39 @@ QString ReportWriter::renderMarkdown(const RunResult &run) {
               .arg(run.summary.defectsBySeverity.value(Severity::P2, 0))
               .arg(run.summary.defectsBySeverity.value(Severity::P3, 0));
     for (const auto &d : run.defects) {
-        md += QStringLiteral("- **%1** (`%2`) · 关联用例：`%3` · 影响：%4\n")
-                  .arg(d.defectId, toString(d.defectSeverity), d.caseIds.join(QStringLiteral(", ")), d.impact);
+        if (d.attribution == FailureAttribution::Package) continue;
+        md += QStringLiteral("- **%1** (`%2`, 归因=`%3`%4) · 关联用例：`%5` · 影响：%6\n")
+                  .arg(d.defectId, toString(d.defectSeverity), toString(d.attribution),
+                       d.reasonCode.isEmpty() ? QString() : QStringLiteral(", `%1`").arg(d.reasonCode),
+                       d.caseIds.join(QStringLiteral(", ")), d.impact);
         if (!d.observed.trimmed().isEmpty() && d.observed.trimmed() != d.impact.trimmed()) {
             md += QStringLiteral("  - 观测现象：%1\n").arg(d.observed.trimmed());
         }
+        if (!d.backtrace.trimmed().isEmpty()) {
+            QString safeBt = d.backtrace.trimmed();
+            safeBt.replace(QStringLiteral("```"), QStringLiteral("` ` `"));
+            md += QStringLiteral("  - **崩溃回溯（AeDebug / winedbg --auto）**：\n```log\n%1\n```\n").arg(safeBt);
+        }
+    }
+    // Item #9: List ExeHarbor packaging defects (PACKAGE) separately with concrete postinst xattr repair advice!
+    QList<DefectRecord> pkgDefects;
+    for (const auto &d : run.defects) {
+        if (d.attribution == FailureAttribution::Package) pkgDefects.append(d);
+    }
+    if (!pkgDefects.isEmpty() || !run.packageDefectAdvice.trimmed().isEmpty()
+        || run.capabilityReport.value(QLatin1String("xattr_health")).toString() == QLatin1String("PACKAGE_MISSING_XATTR")) {
+        md += QStringLiteral("\n### ExeHarbor 打包缺陷（`PACKAGE`，不计入应用缺陷）\n");
+        for (const auto &pd : pkgDefects) {
+            md += QStringLiteral("- **%1** (`PACKAGE`, `%2`) · 关联用例：`%3` · %4\n")
+                      .arg(pd.defectId,
+                           pd.reasonCode.isEmpty() ? QStringLiteral("WINE_REPARSE_XATTR_MISSING") : pd.reasonCode,
+                           pd.caseIds.join(QStringLiteral(", ")),
+                           pd.impact);
+        }
+        const QString advice = !run.packageDefectAdvice.trimmed().isEmpty()
+            ? run.packageDefectAdvice.trimmed()
+            : QStringLiteral("建议在 ExeHarbor 打包阶段导出 template 内全部 user.WINEREPARSE 清单，并在 DEBIAN/postinst 中使用 setfattr -h -n user.WINEREPARSE 恢复，或直接实体化为标准 POSIX 相对符号链接。");
+        md += QStringLiteral("- **postinst 修复建议**：%1\n").arg(advice);
     }
     if (!run.startupErrorLogExcerpt.trimmed().isEmpty()) {
         QString safeLog = run.startupErrorLogExcerpt.trimmed();

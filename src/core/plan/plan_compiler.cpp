@@ -3,6 +3,7 @@
 #include "engine/lifecycle_strategy.h"
 #include "plan/action_registry.h"
 #include "probe/capability_probe.h"
+#include "report/result_aggregator.h"
 
 #include <QCryptographicHash>
 #include <QDir>
@@ -978,10 +979,11 @@ DynamicPlanResolution PlanCompiler::resolveDynamicPlan(const TestPlan &staticPla
             out.docDerivedCaseCount += 1;
         }
 
-        // A3 + Addendum #3: EVERY semantic click case (BOTH ai_parsed AND doc_derived!)
-        // MUST pass capability resolution BEFORE execution!
+        // 1. A3 + Addendum #3: Check semantic click capability resolution FIRST so unlocatable targets
+        // always report CAPABILITY_MISSING cleanly at planning time!
         bool unlocatableClick = false;
         QString unlocatableTarget;
+        bool hasLocatableClick = false;
         for (const StepSpec &st : cand.steps) {
             if (st.action != QLatin1String("click")) continue;
             const QString targetName = st.params.value(QLatin1String("target_name")).toString().trimmed();
@@ -1000,11 +1002,13 @@ DynamicPlanResolution PlanCompiler::resolveDynamicPlan(const TestPlan &staticPla
                 unlocatableTarget = !targetPath.isEmpty() ? targetPath : (!targetName.isEmpty() ? targetName : targetRef);
                 break;
             }
+            hasLocatableClick = true;
         }
 
         if (unlocatableClick) {
             cand.planNotSupported = true;
             cand.planNotSupportedReason = QStringLiteral("CAPABILITY_MISSING");
+            cand.planNotSupportedAttribution = FailureAttribution::Env;
             cand.planNotSupportedDetail = QStringLiteral(
                 "Plan-time capability check: semantic target '%1' cannot be located "
                 "(control_tree_usable=%2, keytips=%3, ocr=%4, vision_model=%5 [%6])")
@@ -1014,6 +1018,47 @@ DynamicPlanResolution PlanCompiler::resolveDynamicPlan(const TestPlan &staticPla
                      caps.offlineOcrAvailable ? QStringLiteral("true") : QStringLiteral("false"),
                      caps.visionModelAvailable ? QStringLiteral("true") : QStringLiteral("false"),
                      caps.visionProbeStatus);
+            out.notSupportedCases.append(cand);
+            out.notSupportedFilteredCount += 1;
+            out.resolvedCases.append(cand);
+            continue;
+        }
+
+        // 2. Item #6: Audit that EVERY executable AI/doc-derived case has a verifiable business assertion
+        // (or is a visual baseline render assertion, or a locatable semantic click verified at runtime).
+        // Empty / health-only cases are flagged at planning time as NO_BUSINESS_ASSERTION_DESIGN!
+        bool hasInteractiveStep = false;
+        bool hasVisualBaselineStep = false;
+        for (const StepSpec &st : cand.steps) {
+            if (st.action == QLatin1String("click")
+                || st.action == QLatin1String("hotkey")
+                || st.action == QLatin1String("type_text")
+                || st.action == QLatin1String("type_unique_token")
+                || st.action == QLatin1String("save_document_to_task_dir")
+                || st.action == QLatin1String("close_and_reopen_document")
+                || st.action == QLatin1String("export_secondary_format")
+                || st.action == QLatin1String("stress_hotkey_burst")
+                || st.action == QLatin1String("stress_approved_controls")
+                || st.action == QLatin1String("resize_window")) {
+                hasInteractiveStep = true;
+            }
+            if (st.action == QLatin1String("assert_visual_match")
+                || (st.action == QLatin1String("assert_visible")
+                    && !st.params.value(QLatin1String("reference_image")).toString().trimmed().isEmpty())) {
+                hasVisualBaselineStep = true;
+            }
+        }
+        const bool hasBusinessAssertion = ResultAggregator::specHasBusinessAssertion(cand) || hasLocatableClick;
+
+        if (cand.planNotSupported || (!hasVisualBaselineStep && (!hasInteractiveStep || !hasBusinessAssertion))) {
+            if (!cand.planNotSupported) {
+                cand.planNotSupported = true;
+                cand.planNotSupportedReason = QStringLiteral("NO_BUSINESS_ASSERTION_DESIGN");
+                cand.planNotSupportedAttribution = FailureAttribution::TestDesign;
+                cand.planNotSupportedDetail = !hasInteractiveStep
+                    ? QStringLiteral("Plan-time semantic audit: case has no interactive action step")
+                    : QStringLiteral("Plan-time semantic audit: case has no verifiable business assertion (health-only)");
+            }
             out.notSupportedCases.append(cand);
             out.notSupportedFilteredCount += 1;
         } else {

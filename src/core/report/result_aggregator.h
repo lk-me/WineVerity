@@ -18,6 +18,7 @@ struct CaseResult {
     DispatchStatus dispatchStatus = DispatchStatus::NotRun;
     VerificationStatus verificationStatus = VerificationStatus::NotApplicable;
     FailureAttribution attribution = FailureAttribution::None;
+    bool businessAssertionVerified = false;
     bool userExcluded = false;
     QString reasonCode;
     QString rootCauseCase;
@@ -44,6 +45,7 @@ struct DefectRecord {
     QString severityReason;
     QString expected;
     QString observed;
+    QString backtrace;
     QStringList evidencePaths;
 
     QJsonObject toJson() const;
@@ -248,6 +250,10 @@ struct RunResult {
     QString runAnomalyReason;
     bool fatalEnvBlocked = false;
     QString fatalEnvReason;
+    bool preflightBlocked = false;
+    QString preflightBlockReason;
+    FailureAttribution preflightBlockAttribution = FailureAttribution::None;
+    QString packageDefectAdvice;
     double lowCoverageVerdictThreshold = 0.50;
     QJsonObject capabilityReport;
     QJsonObject planPhases;
@@ -274,7 +280,14 @@ public:
     // and backfilling any unexecuted planned cases with BLOCKED/SKIP/N/A according to run status & requiredness.
     static void reconcileWithFrozenPlan(RunResult *run);
 
-    // Schema 0.3 anti-fake-PASS guard: demotes runtime <50ms evidence-less or unverified PASS.
+    // Semantic anti-no-action-PASS guard (replaces 50ms heuristic):
+    // Functional cases MUST have at least one DISPATCHED interaction AND >=1 VERIFIED business assertion.
+    static bool isHealthOnlyAssertion(const QString &action);
+    static bool specHasBusinessAssertion(const TestCaseSpec &spec);
+    static bool requiresBusinessActionAndAssertion(const CaseResult &cr, const TestCaseSpec *spec = nullptr);
+    static bool applySemanticPassGuard(CaseResult *cr, const TestCaseSpec *spec = nullptr, bool isLegacyReport = false);
+
+    // Backward-compatible wrapper delegating to semantic pass guard (no longer relies on 50ms threshold).
     static bool applyFastPassNoEvidenceGuard(CaseResult *cr, bool requireEvidenceForFastRuntime = true);
 
     static AggregatedSummary aggregate(const RunResult &run);

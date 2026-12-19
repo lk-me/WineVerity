@@ -596,15 +596,68 @@ bool parseNormalizedAiCase(const QJsonObject &rawObj,
         sanitizedSteps.append(so);
     }
 
+    // Item #6: NEVER synthesize fake health-only [capture_frame, assert_frame_not_blank] cases!
+    // Attach require_observable_effect=true to primary interactive steps when missing an explicit business assertion,
+    // and mark un-assertable / empty cases at planning time (NO_BUSINESS_ASSERTION_DESIGN).
+    int lastPrimaryInteractiveIdx = -1;
+    bool hasExplicitBizAssert = false;
+    for (int i = 0; i < sanitizedSteps.size(); ++i) {
+        const QJsonObject so = sanitizedSteps[i].toObject();
+        const QString act = so.value(QLatin1String("action")).toString();
+        if (act == QLatin1String("assert_document_contains_token")
+            || act == QLatin1String("assert_file_nonempty")
+            || act == QLatin1String("assert_visual_match")
+            || act == QLatin1String("assert_menu_state")
+            || act == QLatin1String("assert_mock_http_hit")
+            || act == QLatin1String("assert_download_sha256")
+            || act == QLatin1String("save_document_to_task_dir")
+            || act == QLatin1String("close_and_reopen_document")
+            || act == QLatin1String("export_secondary_format")
+            || act == QLatin1String("stress_hotkey_burst")
+            || act == QLatin1String("stress_approved_controls")) {
+            hasExplicitBizAssert = true;
+        }
+        if (act == QLatin1String("click") || act == QLatin1String("type_text") || act == QLatin1String("type_unique_token")) {
+            lastPrimaryInteractiveIdx = i;
+            if (so.value(QLatin1String("require_observable_effect")).toBool(false)
+                || so.value(QLatin1String("expect_title_change")).toBool(false)
+                || !so.value(QLatin1String("expected_title_regex")).toString().isEmpty()) {
+                hasExplicitBizAssert = true;
+            }
+        } else if (act == QLatin1String("hotkey")) {
+            const QStringList ks = fromJsonStrArr(so.value(QLatin1String("keys")).toArray());
+            const bool isEsc = (ks.size() == 1 && ks.first().compare(QLatin1String("Escape"), Qt::CaseInsensitive) == 0);
+            if (!isEsc) {
+                lastPrimaryInteractiveIdx = i;
+                if (so.value(QLatin1String("require_observable_effect")).toBool(false)
+                    || so.value(QLatin1String("expect_title_change")).toBool(false)
+                    || !so.value(QLatin1String("expected_title_regex")).toString().isEmpty()) {
+                    hasExplicitBizAssert = true;
+                }
+            }
+        }
+    }
+
+    bool flaggedMissingBizAssertion = false;
     if (sanitizedSteps.isEmpty()) {
-        // Synthesize minimal valid observation sequence if AI provided description without valid steps
+        // Keep minimal valid placeholder step so schema validation succeeds, but explicitly flag planNotSupported!
         sanitizedSteps.append(makeStepObj(QStringLiteral("s1"), QStringLiteral("capture_frame"),
                                           QJsonObject{{"tag", cleanId.toLower()}, {"timeout_ms", 4000}}));
-        sanitizedSteps.append(makeStepObj(QStringLiteral("s2"), QStringLiteral("assert_frame_not_blank"),
-                                          QJsonObject{{"timeout_ms", 3000}}));
         inferredCaps.insert(QStringLiteral("display_capture"));
-        hasAssertion = true;
-    } else if (!hasAssertion) {
+        flaggedMissingBizAssertion = true;
+    } else if (!hasExplicitBizAssert) {
+        if (lastPrimaryInteractiveIdx >= 0) {
+            QJsonObject targetStep = sanitizedSteps[lastPrimaryInteractiveIdx].toObject();
+            targetStep.insert(QStringLiteral("require_observable_effect"), true);
+            sanitizedSteps[lastPrimaryInteractiveIdx] = targetStep;
+            hasExplicitBizAssert = true;
+            hasAssertion = true;
+        } else {
+            flaggedMissingBizAssertion = true;
+        }
+    }
+
+    if (!hasAssertion && !flaggedMissingBizAssertion) {
         sanitizedSteps.append(makeStepObj(QStringLiteral("s%1").arg(stepNum), QStringLiteral("assert_frame_not_blank"),
                                           QJsonObject{{"timeout_ms", 3000}}));
         inferredCaps.insert(QStringLiteral("display_capture"));
@@ -626,6 +679,12 @@ bool parseNormalizedAiCase(const QJsonObject &rawObj,
         usedIds.remove(cleanId);
         return false;
     }
+    if (flaggedMissingBizAssertion) {
+        parsed.planNotSupported = true;
+        parsed.planNotSupportedReason = QStringLiteral("NO_BUSINESS_ASSERTION_DESIGN");
+        parsed.planNotSupportedAttribution = FailureAttribution::TestDesign;
+        parsed.planNotSupportedDetail = QStringLiteral("Case lacks interactive step or attachable business assertion at planning time");
+    }
     usedNames.insert(normNameKey);
     *specOut = parsed;
     return true;
@@ -642,6 +701,18 @@ QList<TestCaseSpec> synthesizeDocDerivedCasesForModule(const ProductDocModule &m
     if (neededCount <= 0) return out;
 
     const QString tag = mod.moduleId.isEmpty() ? QStringLiteral("MOD") : mod.moduleId.toUpper().left(10);
+
+    auto isFormattingOrEditShortcut = [](const QStringList &keys) -> bool {
+        if (keys.size() != 2 || keys[0].compare(QLatin1String("Ctrl"), Qt::CaseInsensitive) != 0) return false;
+        static const QSet<QString> kFormatKeys = {
+            QStringLiteral("B"), QStringLiteral("I"), QStringLiteral("U"),
+            QStringLiteral("E"), QStringLiteral("L"), QStringLiteral("R"),
+            QStringLiteral("J"), QStringLiteral("Z"), QStringLiteral("Y"),
+            QStringLiteral("C"), QStringLiteral("V"), QStringLiteral("X"),
+            QStringLiteral("A"),
+        };
+        return kFormatKeys.contains(keys[1].toUpper());
+    };
 
     auto tryAddCase = [&](const QString &title,
                           CategoryId cat,
@@ -667,12 +738,11 @@ QList<TestCaseSpec> synthesizeDocDerivedCasesForModule(const ProductDocModule &m
         }
     };
 
-    // 1. Menu/ribbon path-grounded semantic cases (including multi-level sub-items like 插入 > 表格 > 插入列)
+    // 1. Menu/ribbon path-grounded semantic cases WITH require_observable_effect=true on the leaf action!
     for (int i = 0; i < mod.menuPaths.size() && out.size() < neededCount; ++i) {
         const QString path = mod.menuPaths[i].trimmed();
         if (path.isEmpty()) continue;
         const QStringList segs = path.split(QStringLiteral(">"), wv::kSkipEmptyParts);
-        const QString leafName = segs.isEmpty() ? path : segs.last().trimmed();
         QJsonArray steps;
         int sid = 1;
         for (int s = 0; s < segs.size(); ++s) {
@@ -691,36 +761,48 @@ QList<TestCaseSpec> synthesizeDocDerivedCasesForModule(const ProductDocModule &m
             if (!prefixPath.isEmpty()) {
                 clk.insert(QStringLiteral("target_path"), prefixPath + QStringLiteral(" > ") + seg);
             }
+            if (s == segs.size() - 1) {
+                clk.insert(QStringLiteral("require_observable_effect"), true);
+            }
             steps.append(makeStepObj(QStringLiteral("s%1").arg(sid++), QStringLiteral("click"), clk));
         }
         steps.append(makeStepObj(QStringLiteral("s%1").arg(sid++), QStringLiteral("capture_frame"),
                                  QJsonObject{{"tag", QStringLiteral("doc_%1_path_%2").arg(tag.toLower()).arg(i + 1)}, {"timeout_ms", 4000}}));
-        steps.append(makeStepObj(QStringLiteral("s%1").arg(sid++), QStringLiteral("assert_frame_not_blank"),
-                                 QJsonObject{{"timeout_ms", 3000}}));
         steps.append(makeStepObj(QStringLiteral("s%1").arg(sid++), QStringLiteral("hotkey"),
                                  QJsonObject{{"target_window", QStringLiteral("main")}, {"keys", QJsonArray{QStringLiteral("Escape")}}, {"timeout_ms", 2500}}));
         tryAddCase(QStringLiteral("[%1] 菜单路径功能验证：%2").arg(mod.moduleName, path),
                    mod.defaultCategory,
                    (i < 2) ? QStringLiteral("P1") : QStringLiteral("P2"),
                    steps);
-        Q_UNUSED(leafName);
     }
 
-    // 2. Shortcut-grounded functional cases
+    // 2. Shortcut-grounded functional cases WITH real business assertion (require_observable_effect=true + prerequisite text for edit/format keys!)
     for (int i = 0; i < mod.shortcuts.size() && out.size() < neededCount; ++i) {
         const QString sc = mod.shortcuts[i].trimmed();
         const QStringList keys = parseShortcutKeys(sc);
         if (keys.isEmpty()) continue;
         QJsonArray steps;
-        steps.append(makeStepObj(QStringLiteral("s1"), QStringLiteral("hotkey"),
-                                 QJsonObject{{"target_window", QStringLiteral("main")}, {"keys", toJsonStrArr(keys)}, {"timeout_ms", 3000}}));
-        steps.append(makeStepObj(QStringLiteral("s2"), QStringLiteral("capture_frame"),
+        int sid = 1;
+        if (isFormattingOrEditShortcut(keys)) {
+            steps.append(makeStepObj(QStringLiteral("s%1").arg(sid++), QStringLiteral("type_text"),
+                                     QJsonObject{{"text", QStringLiteral("WV格式验证%1").arg(i + 1)},
+                                                 {"require_observable_effect", true},
+                                                 {"timeout_ms", 4000}}));
+            steps.append(makeStepObj(QStringLiteral("s%1").arg(sid++), QStringLiteral("hotkey"),
+                                     QJsonObject{{"target_window", QStringLiteral("main")},
+                                                 {"keys", QJsonArray{QStringLiteral("Shift"), QStringLiteral("Home")}},
+                                                 {"timeout_ms", 2500}}));
+        }
+        steps.append(makeStepObj(QStringLiteral("s%1").arg(sid++), QStringLiteral("hotkey"),
+                                 QJsonObject{{"target_window", QStringLiteral("main")},
+                                             {"keys", toJsonStrArr(keys)},
+                                             {"require_observable_effect", true},
+                                             {"timeout_ms", 3000}}));
+        steps.append(makeStepObj(QStringLiteral("s%1").arg(sid++), QStringLiteral("capture_frame"),
                                  QJsonObject{{"tag", QStringLiteral("doc_%1_key_%2").arg(tag.toLower()).arg(i + 1)}, {"timeout_ms", 4000}}));
-        steps.append(makeStepObj(QStringLiteral("s3"), QStringLiteral("assert_frame_not_blank"),
-                                 QJsonObject{{"timeout_ms", 3000}}));
-        steps.append(makeStepObj(QStringLiteral("s4"), QStringLiteral("hotkey"),
+        steps.append(makeStepObj(QStringLiteral("s%1").arg(sid++), QStringLiteral("hotkey"),
                                  QJsonObject{{"target_window", QStringLiteral("main")}, {"keys", QJsonArray{QStringLiteral("Escape")}}, {"timeout_ms", 2500}}));
-        steps.append(makeStepObj(QStringLiteral("s5"), QStringLiteral("assert_business_process_alive"),
+        steps.append(makeStepObj(QStringLiteral("s%1").arg(sid++), QStringLiteral("assert_business_process_alive"),
                                  QJsonObject{{"timeout_ms", 3000}}));
         tryAddCase(QStringLiteral("[%1] 快捷键响应与恢复校验：%2").arg(mod.moduleName, sc),
                    CategoryId::Interaction,
@@ -728,37 +810,45 @@ QList<TestCaseSpec> synthesizeDocDerivedCasesForModule(const ProductDocModule &m
                    steps);
     }
 
-    // 3. Feature-specification test cases from the AI product usage document
+    // 3. Feature-specification test cases: NEVER emit zero-action health-only cases!
+    // Attach real edit/undo-redo interaction with require_observable_effect=true, or flag un-mappable specs at planning time.
     for (int i = 0; i < mod.subFeatures.size() && out.size() < neededCount; ++i) {
         const QString feat = mod.subFeatures[i].trimmed();
         if (feat.isEmpty()) continue;
-        QJsonArray steps;
-        steps.append(makeStepObj(QStringLiteral("s1"), QStringLiteral("capture_frame"),
-                                 QJsonObject{{"tag", QStringLiteral("doc_%1_feat_%2").arg(tag.toLower()).arg(i + 1)}, {"timeout_ms", 4000}}));
-        steps.append(makeStepObj(QStringLiteral("s2"), QStringLiteral("assert_frame_not_blank"),
-                                 QJsonObject{{"timeout_ms", 3000}}));
-        steps.append(makeStepObj(QStringLiteral("s3"), QStringLiteral("assert_business_process_alive"),
-                                 QJsonObject{{"timeout_ms", 3000}}));
-        tryAddCase(QStringLiteral("[%1] 核心功能验证：%2").arg(mod.moduleName, feat),
-                   mod.defaultCategory,
-                   (i < 2) ? QStringLiteral("P1") : QStringLiteral("P2"),
-                   steps);
 
-        // Add boundary / undo-redo / dialog-escape companion verification if still below target quota
+        // Companion interactive edit + undo/redo boundary case WITH prerequisite text input & observable effect assertion
+        QJsonArray undoSteps;
+        undoSteps.append(makeStepObj(QStringLiteral("s1"), QStringLiteral("type_text"),
+                                     QJsonObject{{"text", QStringLiteral("WV-%1-%2").arg(tag).arg(i + 1)},
+                                                 {"require_observable_effect", true},
+                                                 {"timeout_ms", 4000}}));
+        undoSteps.append(makeStepObj(QStringLiteral("s2"), QStringLiteral("hotkey"),
+                                     QJsonObject{{"target_window", QStringLiteral("main")},
+                                                 {"keys", QJsonArray{QStringLiteral("Ctrl"), QStringLiteral("Z")}},
+                                                 {"require_observable_effect", true},
+                                                 {"timeout_ms", 2500}}));
+        undoSteps.append(makeStepObj(QStringLiteral("s3"), QStringLiteral("hotkey"),
+                                     QJsonObject{{"target_window", QStringLiteral("main")},
+                                                 {"keys", QJsonArray{QStringLiteral("Ctrl"), QStringLiteral("Y")}},
+                                                 {"require_observable_effect", true},
+                                                 {"timeout_ms", 2500}}));
+        undoSteps.append(makeStepObj(QStringLiteral("s4"), QStringLiteral("assert_business_process_alive"),
+                                     QJsonObject{{"timeout_ms", 3000}}));
+        tryAddCase(QStringLiteral("[%1] 编辑与撤销/重做验证：%2（%3）").arg(mod.moduleName, feat, softwareName),
+                   CategoryId::Interaction,
+                   (i < 2) ? QStringLiteral("P1") : QStringLiteral("P2"),
+                   undoSteps);
+
+        // If additional quota needed and module has no interactive recipe for this abstract feature,
+        // emit it explicitly marked planNotSupported (NO_BUSINESS_ASSERTION_DESIGN) rather than a fake health-only case!
         if (out.size() < neededCount) {
-            QJsonArray undoSteps;
-            undoSteps.append(makeStepObj(QStringLiteral("s1"), QStringLiteral("hotkey"),
-                                         QJsonObject{{"target_window", QStringLiteral("main")}, {"keys", QJsonArray{QStringLiteral("Ctrl"), QStringLiteral("Z")}}, {"timeout_ms", 2500}}));
-            undoSteps.append(makeStepObj(QStringLiteral("s2"), QStringLiteral("hotkey"),
-                                         QJsonObject{{"target_window", QStringLiteral("main")}, {"keys", QJsonArray{QStringLiteral("Ctrl"), QStringLiteral("Y")}}, {"timeout_ms", 2500}}));
-            undoSteps.append(makeStepObj(QStringLiteral("s3"), QStringLiteral("assert_frame_not_blank"),
-                                         QJsonObject{{"timeout_ms", 3000}}));
-            undoSteps.append(makeStepObj(QStringLiteral("s4"), QStringLiteral("assert_business_process_alive"),
-                                         QJsonObject{{"timeout_ms", 3000}}));
-            tryAddCase(QStringLiteral("[%1] 撤销/重做与异常边界：%2（%3）").arg(mod.moduleName, feat, softwareName),
-                       CategoryId::Interaction,
+            QJsonArray placeholderSteps;
+            placeholderSteps.append(makeStepObj(QStringLiteral("s1"), QStringLiteral("capture_frame"),
+                                                QJsonObject{{"tag", QStringLiteral("doc_%1_feat_%2").arg(tag.toLower()).arg(i + 1)}, {"timeout_ms", 4000}}));
+            tryAddCase(QStringLiteral("[%1] 规格待补充断言：%2").arg(mod.moduleName, feat),
+                       mod.defaultCategory,
                        QStringLiteral("P2"),
-                       undoSteps);
+                       placeholderSteps);
         }
     }
 

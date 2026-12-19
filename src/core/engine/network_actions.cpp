@@ -306,6 +306,10 @@ StepResult executeTriggerMockDownload(const StepSpec &step,
             return sr;
         }
         if (srv->hitCount(route) > beforeHits) {
+            ctx.hadInteractiveAction = true;
+            ctx.hadObservableBusinessEffect = true;
+            sr.dispatchStatus = DispatchStatus::Dispatched;
+            sr.verificationStatus = VerificationStatus::Verified;
             sr.outcome = StepOutcome::Pass;
             sr.observed = QStringLiteral("Mock download requested for '%1' (url=%2, sha256=%3)")
                               .arg(leaf, fullUrl, srv->routeSha256(route).left(16));

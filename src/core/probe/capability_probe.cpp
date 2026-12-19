@@ -9,6 +9,7 @@
 #include <QJsonArray>
 #include <QProcess>
 #include <QStandardPaths>
+#include <QThread>
 
 namespace wv {
 
@@ -27,6 +28,7 @@ QJsonObject CapabilityReport::toJson() const {
     return QJsonObject{
         {"control_tree_controls_count", controlTreeControlsCount},
         {"ribbon_controls_count", ribbonControlsCount},
+        {"control_probe_attempts", controlProbeAttempts},
         {"control_tree_usable", controlTreeUsable},
         {"keytips_available", keytipsAvailable},
         {"keytips_office_version", keytipsOfficeVersion},
@@ -54,6 +56,7 @@ CapabilityReport CapabilityReport::fromJson(const QJsonObject &obj) {
     CapabilityReport c;
     c.controlTreeControlsCount = obj.value(QLatin1String("control_tree_controls_count")).toInt(0);
     c.ribbonControlsCount = obj.value(QLatin1String("ribbon_controls_count")).toInt(0);
+    c.controlProbeAttempts = obj.value(QLatin1String("control_probe_attempts")).toInt(0);
     c.controlTreeUsable = obj.value(QLatin1String("control_tree_usable")).toBool(false);
     c.keytipsAvailable = obj.value(QLatin1String("keytips_available")).toBool(false);
     c.keytipsOfficeVersion = obj.value(QLatin1String("keytips_office_version")).toString();
@@ -101,41 +104,61 @@ CapabilityReport CapabilityProbe::probeRuntime(RunSession &session,
                                                const std::atomic<bool> *cancelFlag) {
     CapabilityReport cap;
 
-    // 1. Control tree capability probe on live main window
+    // 1. Item #10: Control tree capability probe on live main window WITH retry (up to 3 attempts)
+    // so transient post-transition low-control snapshots (e.g. 2 vs 41 on Excel) do not misclassify capability!
     bool privacyBlockedScreen = false;
     QString privacyBlockReason;
     if (session.controlProbe() && session.controlProbe()->isAvailable() && session.mainWindowReady) {
-        const ControlTreeSnapshot snap = session.controlProbe()->probe(session, 5000);
-        if (snap.valid) {
-            const PrivacyCheckResult priv = PrivacyGuard::checkScreenContext(session.mainWindow.title, &snap);
-            if (!priv.safeToSend) {
-                privacyBlockedScreen = true;
-                privacyBlockReason = priv.blockReason;
-            }
-            int interactiveCount = 0;
-            int ribbonCount = 0;
-            const int mainTop = session.mainWindow.geometry.isValid() ? session.mainWindow.geometry.top() : 0;
-            for (const auto &w : snap.windows) {
-                for (const auto &c : w.controls) {
-                    if (!c.visible || !c.enabled) continue;
-                    const QString roleLow = c.role.trimmed().toLower();
-                    // Exclude generic opaque containers ("control" / "panel" / "window")
-                    const bool isGenericContainer = (roleLow.isEmpty()
-                                                     || roleLow == QLatin1String("control")
-                                                     || roleLow == QLatin1String("panel")
-                                                     || roleLow == QLatin1String("window")
-                                                     || roleLow == QLatin1String("pane"));
-                    if (!isGenericContainer) {
-                        ++interactiveCount;
-                        if (c.rect.isValid() && c.rect.top() <= mainTop + 220) {
-                            ++ribbonCount;
+        int bestInteractive = -1;
+        int bestRibbon = 0;
+        const int mainTop = session.mainWindow.geometry.isValid() ? session.mainWindow.geometry.top() : 0;
+        const int kMaxAttempts = 3;
+        for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
+            if (cancelFlag && cancelFlag->load()) break;
+            cap.controlProbeAttempts = attempt;
+            const ControlTreeSnapshot snap = session.controlProbe()->probe(session, 5000);
+            if (snap.valid) {
+                const PrivacyCheckResult priv = PrivacyGuard::checkScreenContext(session.mainWindow.title, &snap);
+                if (!priv.safeToSend) {
+                    privacyBlockedScreen = true;
+                    privacyBlockReason = priv.blockReason;
+                }
+                int interactiveCount = 0;
+                int ribbonCount = 0;
+                for (const auto &w : snap.windows) {
+                    for (const auto &c : w.controls) {
+                        if (!c.visible || !c.enabled) continue;
+                        const QString roleLow = c.role.trimmed().toLower();
+                        // Exclude generic opaque containers ("control" / "panel" / "window")
+                        const bool isGenericContainer = (roleLow.isEmpty()
+                                                         || roleLow == QLatin1String("control")
+                                                         || roleLow == QLatin1String("panel")
+                                                         || roleLow == QLatin1String("window")
+                                                         || roleLow == QLatin1String("pane"));
+                        if (!isGenericContainer) {
+                            ++interactiveCount;
+                            if (c.rect.isValid() && c.rect.top() <= mainTop + 220) {
+                                ++ribbonCount;
+                            }
                         }
                     }
                 }
+                if (interactiveCount > bestInteractive) {
+                    bestInteractive = interactiveCount;
+                    bestRibbon = ribbonCount;
+                }
+                if (interactiveCount >= 8 || ribbonCount >= 4) {
+                    break;
+                }
             }
-            cap.controlTreeControlsCount = interactiveCount;
-            cap.ribbonControlsCount = ribbonCount;
-            cap.controlTreeUsable = (interactiveCount >= 8 || ribbonCount >= 4);
+            if (attempt < kMaxAttempts && !(cancelFlag && cancelFlag->load())) {
+                QThread::msleep(600);
+            }
+        }
+        if (bestInteractive >= 0) {
+            cap.controlTreeControlsCount = bestInteractive;
+            cap.ribbonControlsCount = bestRibbon;
+            cap.controlTreeUsable = (bestInteractive >= 8 || bestRibbon >= 4);
         }
     }
 

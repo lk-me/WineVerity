@@ -134,6 +134,8 @@ QString toString(FailureAttribution v) {
     case FailureAttribution::Env:        return QStringLiteral("ENV");
     case FailureAttribution::Framework:  return QStringLiteral("FRAMEWORK");
     case FailureAttribution::TestDesign: return QStringLiteral("TEST_DESIGN");
+    case FailureAttribution::Config:     return QStringLiteral("CONFIG");
+    case FailureAttribution::Package:    return QStringLiteral("PACKAGE");
     }
     return QStringLiteral("NONE");
 }
@@ -147,6 +149,8 @@ bool parseFailureAttribution(const QString &s, FailureAttribution *out) {
     if (u == QLatin1String("ENV"))                 { *out = FailureAttribution::Env;        return true; }
     if (u == QLatin1String("FRAMEWORK"))           { *out = FailureAttribution::Framework;  return true; }
     if (u == QLatin1String("TEST_DESIGN"))         { *out = FailureAttribution::TestDesign; return true; }
+    if (u == QLatin1String("CONFIG"))              { *out = FailureAttribution::Config;     return true; }
+    if (u == QLatin1String("PACKAGE"))             { *out = FailureAttribution::Package;    return true; }
     return false;
 }
 
@@ -199,6 +203,7 @@ QString toString(Verdict v) {
     case Verdict::Incomplete:            return QStringLiteral("INCOMPLETE");
     case Verdict::IncompleteLowCoverage: return QStringLiteral("INCOMPLETE_LOW_COVERAGE");
     case Verdict::EnvBlocked:            return QStringLiteral("ENV_BLOCKED");
+    case Verdict::PreflightBlocked:      return QStringLiteral("PREFLIGHT_BLOCKED");
     case Verdict::Fail:                  return QStringLiteral("FAIL");
     }
     return QStringLiteral("INCOMPLETE");
@@ -213,6 +218,7 @@ bool parseVerdict(const QString &s, Verdict *out) {
     if (u == QLatin1String("INCOMPLETE"))              { *out = Verdict::Incomplete;            return true; }
     if (u == QLatin1String("INCOMPLETE_LOW_COVERAGE")) { *out = Verdict::IncompleteLowCoverage; return true; }
     if (u == QLatin1String("ENV_BLOCKED"))             { *out = Verdict::EnvBlocked;            return true; }
+    if (u == QLatin1String("PREFLIGHT_BLOCKED"))       { *out = Verdict::PreflightBlocked;      return true; }
     if (u == QLatin1String("FAIL"))                    { *out = Verdict::Fail;                  return true; }
     return false;
 }

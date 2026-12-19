@@ -130,8 +130,18 @@
       "requires": ["display_capture", "visual_match"],
       "preconditions": ["APP_BUSINESS_READY"],
       "steps": [
-        { "id": "s1", "action": "capture_frame", "tag": "office_render_baseline", "timeout_ms": 5000 },
-        { "id": "s2", "action": "assert_frame_not_blank", "timeout_ms": 3000 }
+        {
+          "id": "s1",
+          "action": "assert_visual_match",
+          "sample_document": "samples/office_chart_sample.docx",
+          "reference_image": "needles/office_render_baseline_96dpi.png",
+          "expected_dpi": 96,
+          "min_ssim": 0.92,
+          "max_diff_ratio": 0.05,
+          "max_hamming": 8,
+          "tag": "office_render_baseline",
+          "timeout_ms": 10000
+        }
       ]
     },
     {

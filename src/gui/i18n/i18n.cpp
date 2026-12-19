@@ -107,6 +107,7 @@ QString I18n::verdictName(Verdict v) const {
     case Verdict::Incomplete:            return bi("未完成 (INCOMPLETE)", "INCOMPLETE");
     case Verdict::IncompleteLowCoverage: return bi("低覆盖未完成 (INCOMPLETE_LOW_COVERAGE)", "INCOMPLETE_LOW_COVERAGE");
     case Verdict::EnvBlocked:            return bi("环境受阻 (ENV_BLOCKED)", "ENV_BLOCKED");
+    case Verdict::PreflightBlocked:      return bi("预检阻断 (PREFLIGHT_BLOCKED)", "PREFLIGHT_BLOCKED");
     case Verdict::Fail:                  return bi("失败 (FAIL)", "FAIL");
     }
     return toString(v);

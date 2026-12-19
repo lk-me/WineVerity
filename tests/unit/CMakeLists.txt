@@ -164,3 +164,11 @@ target_compile_definitions(test_review7_batch2 PRIVATE
     WV_BUILD_DIR="${CMAKE_BINARY_DIR}"
 )
 add_test(NAME test_review7_batch2 COMMAND test_review7_batch2)
+
+add_executable(test_review7_followup test_review7_followup.cpp)
+target_link_libraries(test_review7_followup PRIVATE wineverity-core wineverity-drivers Qt5::Test)
+target_compile_definitions(test_review7_followup PRIVATE
+    WV_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    WV_BUILD_DIR="${CMAKE_BINARY_DIR}"
+)
+add_test(NAME test_review7_followup COMMAND test_review7_followup)

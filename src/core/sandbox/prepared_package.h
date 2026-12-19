@@ -14,8 +14,12 @@ struct XattrRestoreReport {
     int restoredCount = 0;
     int failedCount = 0;
     int rejectedUnsafePaths = 0;
-    QString health = QStringLiteral("OK"); // "OK" | "RESTORED" | "MISSING" | "FS_UNSUPPORTED"
+    int orphanedReparseStubCount = 0;
+    QStringList orphanedReparseExamples;
+    bool isPackageDefect = false;
+    QString health = QStringLiteral("OK"); // "OK" | "RESTORED" | "MISSING" | "PACKAGE_MISSING_XATTR" | "FS_UNSUPPORTED"
     QString detail;
+    QString postinstAdvice;
 };
 
 // Content-addressed read-only cache uniting package static analysis and deb rootfs extraction.
@@ -37,6 +41,13 @@ public:
                         const AnalyzeProgressCallback &progressCb = AnalyzeProgressCallback{},
                         const std::atomic<bool> *cancelFlag = nullptr,
                         const AppManifest *precomputedManifest = nullptr);
+
+    // F9: Probes whether the filesystem hosting dirPath supports user.* extended attributes
+    // (returns false on Linux 5.10 tmpfs so sandbox/cache can automatically relocate to ext4).
+    static bool supportsUserXattr(const QString &dirPath);
+
+    // F9: Audits extracted template/drive_c for 0-byte '*?' Wine reparse stubs missing user.WINEREPARSE.
+    static void auditTemplateReparseHealth(const QString &rootfsDir, XattrRestoreReport *report);
 
     // F9: Safely parses DEBIAN/postinst setfattr directives (WITHOUT executing postinst!)
     // and restores user.WINEREPARSE xattrs onto extracted files inside rootfsDir.

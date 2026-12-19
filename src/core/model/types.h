@@ -54,7 +54,9 @@ enum class FailureAttribution {
     App,
     Env,
     Framework,
-    TestDesign
+    TestDesign,
+    Config,
+    Package
 };
 
 enum class RunStatus {
@@ -77,6 +79,7 @@ enum class Verdict {
     Incomplete,
     IncompleteLowCoverage,
     EnvBlocked,
+    PreflightBlocked,
     Fail
 };
 

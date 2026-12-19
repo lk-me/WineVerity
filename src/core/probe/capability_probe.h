@@ -19,6 +19,7 @@ class RunSession;
 struct CapabilityReport {
     int controlTreeControlsCount = 0;
     int ribbonControlsCount = 0;
+    int controlProbeAttempts = 0;
     bool controlTreeUsable = false;
 
     bool keytipsAvailable = false;

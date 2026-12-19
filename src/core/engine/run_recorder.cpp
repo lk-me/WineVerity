@@ -1,6 +1,7 @@
 #include "engine/run_recorder.h"
 
 #include "ai/privacy_guard.h"
+#include "engine/state_keeper.h"
 #include "report/report_writer.h"
 
 #include <QDateTime>
@@ -228,6 +229,43 @@ QString RunRecorder::saveScreenshot(const QString &name, const QImage &img) {
     return rel;
 }
 
+QImage RunRecorder::captureRootEvidenceFrame(quint64 fallbackWindowId) const {
+    if (!m_session.display() || !m_session.display()->isRunning()) {
+        return {};
+    }
+    const QImage root = m_session.display()->captureScreen();
+    if (!root.isNull()) {
+        return root;
+    }
+    if (fallbackWindowId != 0) {
+        return m_session.display()->captureWindow(fallbackWindowId);
+    }
+    return {};
+}
+
+QString RunRecorder::saveCrashBacktrace(const QString &tag, const QString &backtraceText) {
+    if (backtraceText.trimmed().isEmpty() || !m_session.reportTreeReady) return {};
+    QString safeTag = tag;
+    for (QChar &ch : safeTag) {
+        if (!ch.isLetterOrNumber() && ch != QLatin1Char('_') && ch != QLatin1Char('-')) {
+            ch = QLatin1Char('_');
+        }
+    }
+    if (safeTag.isEmpty()) safeTag = QStringLiteral("crash");
+    const QString rel = QStringLiteral("assets/%1_backtrace.log").arg(safeTag);
+    const QString abs = m_session.outcome().reportDir + QLatin1Char('/') + rel;
+    IReportStorage &st = m_session.options().reportStorage
+        ? *m_session.options().reportStorage
+        : ReportWriter::defaultStorage();
+    QString err;
+    if (!st.writeAtomic(abs, backtraceText.toUtf8(), &err)) {
+        recordIoFailure(abs, err);
+        return {};
+    }
+    m_session.result().evidenceIndex.insert(QStringLiteral("wine_crash_backtrace"), rel);
+    return rel;
+}
+
 QStringList RunRecorder::captureFailureEvidenceTrio(const QString &tag, const QString &dedupKey) {
     if (!m_session.reportTreeReady) return {};
     if (!dedupKey.isEmpty() && m_failureTrioByDedupKey.contains(dedupKey)) {
@@ -385,7 +423,8 @@ void RunRecorder::recordDefect(Severity sev,
                                const QString &observed,
                                const QStringList &evidence,
                                FailureAttribution attribution,
-                               const QString &reasonCode) {
+                               const QString &reasonCode,
+                               const QString &backtrace) {
     DefectRecord d;
     d.defectId = QStringLiteral("DEF-%1").arg(++m_defectSeq, 3, 10, QLatin1Char('0'));
     d.defectSeverity = sev;
@@ -397,6 +436,7 @@ void RunRecorder::recordDefect(Severity sev,
     d.severityReason = QStringLiteral("Derived from confirmed %1 failure").arg(caseId);
     d.expected = expected;
     d.observed = observed;
+    d.backtrace = backtrace;
     d.evidencePaths = evidence;
     m_session.result().defects.append(d);
 }
@@ -448,6 +488,35 @@ void RunRecorder::archiveEvidenceBeforeCleanup() {
                                                     QStringLiteral("assets/wine_error_excerpt.log"));
         } else {
             recordIoFailure(excerptPath, writeErr);
+        }
+    }
+
+    // Item #3: Extract and archive full Wine AeDebug crash backtrace whenever present in wine_stderr.log
+    QString fullBt = StateKeeper::extractWineBacktraceFromLog(m_session.sandbox().paths().wineLogPath);
+    if (!StateKeeper::hasCompleteWineBacktrace(fullBt) && !m_session.sandbox().paths().logsDir.isEmpty()) {
+        const QDir ldir(m_session.sandbox().paths().logsDir);
+        const QStringList rotated = ldir.entryList(
+            {QStringLiteral("winedbg_backtrace_before_relaunch_*.log")}, QDir::Files, QDir::Name);
+        for (int i = rotated.size() - 1; i >= 0; --i) {
+            const QString cand = StateKeeper::extractWineBacktraceFromLog(ldir.filePath(rotated.at(i)));
+            if (StateKeeper::hasCompleteWineBacktrace(cand)) {
+                fullBt = cand;
+                break;
+            }
+        }
+    }
+    if (!fullBt.isEmpty()) {
+        const QString btRel = saveCrashBacktrace(QStringLiteral("wine_crash"), fullBt);
+        for (DefectRecord &d : m_session.result().defects) {
+            if (d.attribution == FailureAttribution::App && d.backtrace.isEmpty()
+                && (d.reasonCode == QLatin1String("APP_CRASH")
+                    || d.reasonCode == QLatin1String("APP_UNEXPECTED_CRASH")
+                    || d.reasonCode == QLatin1String("DOCUMENT_SAVE_FAILED"))) {
+                d.backtrace = fullBt;
+                if (!btRel.isEmpty() && !d.evidencePaths.contains(btRel)) {
+                    d.evidencePaths.append(btRel);
+                }
+            }
         }
     }
 

@@ -212,9 +212,9 @@ QString buildWineRelayIncludeSpec(const QStringList &modules) {
     return patterns.join(QLatin1Char(';'));
 }
 
-bool writeDiagnosticRelayUserReg(const QString &sourceUserReg,
-                                 const QString &destUserReg,
-                                 const QString &relayIncludeSpec) {
+bool writeSandboxUserReg(const QString &sourceUserReg,
+                         const QString &destUserReg,
+                         const QString &relayIncludeSpec) {
     QByteArray base = "WINE REGISTRY Version 2\n";
     if (!sourceUserReg.isEmpty() && QFileInfo(sourceUserReg).isFile()) {
         QFile sf(sourceUserReg);
@@ -226,12 +226,19 @@ bool writeDiagnosticRelayUserReg(const QString &sourceUserReg,
         }
     }
     if (!base.endsWith('\n')) base.append('\n');
-    QString escaped = relayIncludeSpec;
-    escaped.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
-    escaped.replace(QLatin1Char('"'), QStringLiteral("\\\""));
-    base.append("\n[Software\\\\Wine\\\\Debug] 1700000000\n\"RelayInclude\"=\"");
-    base.append(escaped.toUtf8());
-    base.append("\"\n");
+    // Item #3: Disable WineDbg interactive crash dialog so `winedbg --auto` immediately dumps the full
+    // stack backtrace and exits instead of blocking on the "Program Error" modal dialog!
+    base.append("\n[Software\\\\Wine\\\\WineDbg] 1899999999\n"
+                "\"ShowCrashDialog\"=dword:00000000\n");
+
+    if (!relayIncludeSpec.trimmed().isEmpty()) {
+        QString escaped = relayIncludeSpec;
+        escaped.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+        escaped.replace(QLatin1Char('"'), QStringLiteral("\\\""));
+        base.append("\n[Software\\\\Wine\\\\Debug] 1899999999\n\"RelayInclude\"=\"");
+        base.append(escaped.toUtf8());
+        base.append("\"\n");
+    }
 
     QFile df(destUserReg);
     if (!df.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -240,11 +247,93 @@ bool writeDiagnosticRelayUserReg(const QString &sourceUserReg,
     return df.write(base) == base.size() && df.flush();
 }
 
+bool writeAeDebugSystemReg(const QString &sourceSystemReg,
+                           const QString &destSystemReg,
+                           const QString &crashBacktraceLogPath) {
+    QByteArray base = "WINE REGISTRY Version 2\n";
+    if (!sourceSystemReg.isEmpty() && QFileInfo(sourceSystemReg).isFile()) {
+        QFile sf(sourceSystemReg);
+        if (sf.open(QIODevice::ReadOnly)) {
+            const QByteArray existing = sf.readAll();
+            if (!existing.trimmed().isEmpty()) {
+                base = existing;
+            }
+        }
+    }
+    if (!base.endsWith('\n')) base.append('\n');
+    // Item #3: Configure AeDebug Auto=1 + winedbg --auto for BOTH 64-bit and 32-bit (Wow6432Node) processes,
+    // redirecting both stdout and stderr to a dedicated sandbox log file so conhost.exe cannot swallow the backtrace!
+    QString dbgCmd = QStringLiteral("winedbg --auto %ld %ld");
+    if (!crashBacktraceLogPath.trimmed().isEmpty()) {
+        QString winPath = QStringLiteral("Z:") + QString(crashBacktraceLogPath).replace(QLatin1Char('/'), QLatin1Char('\\'));
+        if (winPath.contains(QLatin1Char(' '))) {
+            dbgCmd = QStringLiteral("cmd.exe /c winedbg --auto %ld %ld >> \"%1\" 2>&1").arg(winPath);
+        } else {
+            dbgCmd = QStringLiteral("cmd.exe /c winedbg --auto %ld %ld >> %1 2>&1").arg(winPath);
+        }
+    }
+    QString dbgEscaped = dbgCmd;
+    dbgEscaped.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+    dbgEscaped.replace(QLatin1Char('"'), QStringLiteral("\\\""));
+    const QByteArray dbgBytes = dbgEscaped.toUtf8();
+
+    base.append("\n[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\AeDebug] 1899999999\n"
+                "\"Auto\"=\"1\"\n"
+                "\"Debugger\"=\"");
+    base.append(dbgBytes);
+    base.append("\"\n"
+                "\n[Software\\\\Wow6432Node\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\AeDebug] 1899999999\n"
+                "\"Auto\"=\"1\"\n"
+                "\"Debugger\"=\"");
+    base.append(dbgBytes);
+    base.append("\"\n");
+
+    QFile df(destSystemReg);
+    if (!df.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    return df.write(base) == base.size() && df.flush();
+}
+
 } // namespace
+
+QString L1Sandbox::chooseSandboxBaseDir(const QString &preferredBase,
+                                        bool *relocatedOut,
+                                        bool *xattrSupportedOut) {
+    if (relocatedOut) *relocatedOut = false;
+    if (xattrSupportedOut) *xattrSupportedOut = false;
+
+    const QString primary = preferredBase.trimmed().isEmpty() ? QDir::tempPath() : preferredBase.trimmed();
+    if (PreparedPackage::supportsUserXattr(primary)) {
+        if (xattrSupportedOut) *xattrSupportedOut = true;
+        return primary;
+    }
+
+    // Relocate off non-xattr filesystem (e.g. Linux 5.10 tmpfs /tmp) onto persistent ext4 cache directory!
+    QStringList fallbacks;
+    const QString xdgCache = QString::fromUtf8(qgetenv("XDG_CACHE_HOME")).trimmed();
+    if (!xdgCache.isEmpty()) fallbacks.append(QDir::cleanPath(xdgCache + QStringLiteral("/WineVerity/sandboxes")));
+    const QString genCache = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
+    if (!genCache.isEmpty()) fallbacks.append(QDir::cleanPath(genCache + QStringLiteral("/WineVerity/sandboxes")));
+    if (!QDir::homePath().isEmpty()) {
+        fallbacks.append(QDir::cleanPath(QDir::homePath() + QStringLiteral("/.cache/WineVerity/sandboxes")));
+    }
+    fallbacks.append(QStringLiteral("/var/tmp/wineverity-sandboxes"));
+
+    for (const QString &cand : fallbacks) {
+        if (QDir().mkpath(cand) && PreparedPackage::supportsUserXattr(cand)) {
+            if (relocatedOut) *relocatedOut = true;
+            if (xattrSupportedOut) *xattrSupportedOut = true;
+            return cand;
+        }
+    }
+    return primary;
+}
 
 L1Sandbox::L1Sandbox(QString runId)
     : m_runId(std::move(runId)) {
-    const QString root = QDir::tempPath() + QStringLiteral("/wv-sandbox-") + m_runId;
+    const QString base = chooseSandboxBaseDir(QString(), &m_sandboxRelocatedFromTmpfs, &m_sandboxFsSupportsXattr);
+    const QString root = QDir::cleanPath(base + QStringLiteral("/wv-sandbox-") + m_runId);
     m_paths.sandboxRoot   = root;
     m_paths.rootfsDir     = root + QStringLiteral("/rootfs");
     m_paths.containersDir = root + QStringLiteral("/containers");
@@ -257,6 +346,7 @@ L1Sandbox::L1Sandbox(QString runId)
     m_paths.taskFilesDir  = root + QStringLiteral("/task_files");
     m_paths.logsDir       = root + QStringLiteral("/logs");
     m_paths.wineLogPath   = m_paths.logsDir + QStringLiteral("/wine_stderr.log");
+    m_paths.crashBacktraceLogPath = m_paths.logsDir + QStringLiteral("/winedbg_backtrace.log");
 }
 
 L1Sandbox::~L1Sandbox() {
@@ -469,19 +559,32 @@ bool L1Sandbox::buildLaunchCommand(const AppManifest &manifest,
                               << (entry.appRoot + QStringLiteral("/containers"));
                 }
             }
-            // R7: In bounded diagnostic trace mode, overlay a sandbox-local user.reg with Wine RelayInclude
-            // over template/user.reg (WITHOUT modifying host/cache template!) so wineboot & app emit only
-            // targeted module calls instead of ~900 MB of unfiltered boot spam.
-            if (m_wineApiTraceEnabled && !entry.templatePath.isEmpty()) {
+            // Item #3 + R7: Always overlay sandbox-local system.reg (AeDebug Auto=1 + winedbg --auto -> winedbg_backtrace.log)
+            // and user.reg (ShowCrashDialog=0, plus optional RelayInclude in diagnostic trace mode)
+            // WITHOUT modifying host/cached template so crashes emit full backtraces without blocking on GUI modal!
+            if (!entry.templatePath.isEmpty()) {
+                const QString hostTplSysReg = bindInstalledOpt
+                    ? (entry.templatePath + QStringLiteral("/system.reg"))
+                    : (m_paths.rootfsDir + entry.templatePath + QStringLiteral("/system.reg"));
+                if (QFileInfo(hostTplSysReg).isFile()) {
+                    const QString aeSysReg = m_paths.logsDir + QStringLiteral("/aedebug_system.reg");
+                    if (writeAeDebugSystemReg(hostTplSysReg, aeSysReg, m_paths.crashBacktraceLogPath)) {
+                        bwrapArgs << QStringLiteral("--ro-bind")
+                                  << aeSysReg
+                                  << (entry.templatePath + QStringLiteral("/system.reg"));
+                    }
+                }
                 const QString hostTplUserReg = bindInstalledOpt
                     ? (entry.templatePath + QStringLiteral("/user.reg"))
                     : (m_paths.rootfsDir + entry.templatePath + QStringLiteral("/user.reg"));
                 if (QFileInfo(hostTplUserReg).isFile()) {
-                    const QString diagUserReg = m_paths.logsDir + QStringLiteral("/diagnostic_user.reg");
-                    if (writeDiagnosticRelayUserReg(hostTplUserReg, diagUserReg,
-                                                    buildWineRelayIncludeSpec(m_wineApiTraceModules))) {
+                    const QString sandboxUserReg = m_paths.logsDir + QStringLiteral("/sandbox_user.reg");
+                    const QString relaySpec = m_wineApiTraceEnabled
+                        ? buildWineRelayIncludeSpec(m_wineApiTraceModules)
+                        : QString();
+                    if (writeSandboxUserReg(hostTplUserReg, sandboxUserReg, relaySpec)) {
                         bwrapArgs << QStringLiteral("--ro-bind")
-                                  << diagUserReg
+                                  << sandboxUserReg
                                   << (entry.templatePath + QStringLiteral("/user.reg"));
                     }
                 }
@@ -598,11 +701,13 @@ bool L1Sandbox::buildLaunchCommand(const AppManifest &manifest,
         prefixHint = m_paths.containersDir + QStringLiteral("/direct-prefix");
         QDir().mkpath(prefixHint);
         env.insert(QStringLiteral("WINEPREFIX"), prefixHint);
-        if (m_wineApiTraceEnabled) {
-            const QString directUserReg = prefixHint + QStringLiteral("/user.reg");
-            (void)writeDiagnosticRelayUserReg(directUserReg, directUserReg,
-                                              buildWineRelayIncludeSpec(m_wineApiTraceModules));
-        }
+        const QString directSysReg = prefixHint + QStringLiteral("/system.reg");
+        (void)writeAeDebugSystemReg(directSysReg, directSysReg, m_paths.crashBacktraceLogPath);
+        const QString directUserReg = prefixHint + QStringLiteral("/user.reg");
+        const QString relaySpec = m_wineApiTraceEnabled
+            ? buildWineRelayIncludeSpec(m_wineApiTraceModules)
+            : QString();
+        (void)writeSandboxUserReg(directUserReg, directUserReg, relaySpec);
     }
 
     if (cmdOut) {

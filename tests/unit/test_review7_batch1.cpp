@@ -514,7 +514,7 @@ private slots:
                         QJsonObject{
                             {"case_id", QStringLiteral("TC-POST-CRASH")},
                             {"name", QStringLiteral("Case after spontaneous crash")},
-                            {"category_id", QStringLiteral("CAT_INTERACTION")},
+                            {"category_id", QStringLiteral("CAT_RENDER")},
                             {"severity", QStringLiteral("P2")},
                             {"required", false},
                             {"intensity", QStringLiteral("LOW")},

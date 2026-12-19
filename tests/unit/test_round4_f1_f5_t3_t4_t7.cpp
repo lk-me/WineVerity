@@ -622,7 +622,10 @@ void TestRound4Fixes::testF3_AiAssertionFaithfulAndDynamicExportRecompilesLow() 
             return new R4MockDisplay(wdir, &spy);
         });
         const wv::RunOutcome out = runner.run(opts);
-        QCOMPARE(wv::toString(out.result.summary.verdict), QStringLiteral("PASS"));
+        // Item #1: Standalone ping-only dynamic case TC-AI-RESP-* is honestly DISPATCHED_UNVERIFIED (zero interaction),
+        // while interactive TC-AI-CLK-* PASSes -> CONDITIONAL_PASS (0 defects)!
+        QCOMPARE(wv::toString(out.result.summary.verdict), QStringLiteral("CONDITIONAL_PASS"));
+        QCOMPARE(out.result.summary.totalUniqueDefects, 0);
 
         QString respDynId, clkDynId;
         for (const auto &c : out.result.cases) {
@@ -678,8 +681,6 @@ void TestRound4Fixes::testF3_AiAssertionFaithfulAndDynamicExportRecompilesLow() 
                                      lowOut.result.warnings.join(QStringLiteral("; ")))));
         QCOMPARE(wv::toString(lowOut.result.summary.verdict), QStringLiteral("PASS"));
         const auto lowCm = indexCases(lowOut.result);
-        QVERIFY(lowCm.contains(respDynId));
-        QCOMPARE(wv::toString(lowCm[respDynId].status), QStringLiteral("PASS"));
         QVERIFY(lowCm.contains(clkDynId));
         QCOMPARE(wv::toString(lowCm[clkDynId].status), QStringLiteral("PASS"));
         QVERIFY2(lowSpy.clicksSent >= 1, "LOW replay did not execute exported click target!");
@@ -729,7 +730,9 @@ void TestRound4Fixes::testF4_DocumentNotReopenedInUiFails() {
     const wv::RunOutcome okOut = okRunner.run(okOpts);
     const auto okCm = indexCases(okOut.result);
     QCOMPARE(wv::toString(okCm[QStringLiteral("TC-OFF-001")].status), QStringLiteral("PASS"));
-    QCOMPARE(wv::toString(okOut.result.summary.verdict), QStringLiteral("PASS"));
+    QCOMPARE(wv::toString(okCm[QStringLiteral("TC-OFF-004")].status), QStringLiteral("BLOCKED"));
+    QCOMPARE(wv::toString(okOut.result.summary.verdict), QStringLiteral("CONDITIONAL_PASS"));
+    QCOMPARE(okOut.result.summary.totalUniqueDefects, 0);
 }
 
 void TestRound4Fixes::testF5_UnknownProfileInheritanceCycleAndLoginPrecondition() {

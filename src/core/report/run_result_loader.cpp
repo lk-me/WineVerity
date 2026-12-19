@@ -92,6 +92,11 @@ bool RunResultLoader::loadFromJson(const QJsonObject &rootObj,
     r.runAnomalyReason = rootObj.value(QLatin1String("run_anomaly_reason")).toString();
     r.fatalEnvBlocked = rootObj.value(QLatin1String("fatal_env_blocked")).toBool(false);
     r.fatalEnvReason = rootObj.value(QLatin1String("fatal_env_reason")).toString();
+    r.preflightBlocked = rootObj.value(QLatin1String("preflight_blocked")).toBool(false);
+    r.preflightBlockReason = rootObj.value(QLatin1String("preflight_block_reason")).toString();
+    (void)parseFailureAttribution(rootObj.value(QLatin1String("preflight_block_attribution")).toString(),
+                                  &r.preflightBlockAttribution);
+    r.packageDefectAdvice = rootObj.value(QLatin1String("package_defect_advice")).toString();
     r.capabilityReport = rootObj.value(QLatin1String("capability_report")).toObject();
     r.planPhases = rootObj.value(QLatin1String("plan_phases")).toObject();
 
@@ -173,6 +178,31 @@ bool RunResultLoader::loadFromJson(const QJsonObject &rootObj,
     if (parseLifecycleType(planObj.value(QLatin1String("lifecycle")).toString(), &lc)) {
         r.plan.lifecycle = lc;
     }
+    // Parse frozen plan.cases steps lightly so semantic pass guard can inspect step definitions on replay!
+    QHash<QString, TestCaseSpec> planSpecById;
+    for (const QJsonValue &pv : planObj.value(QLatin1String("cases")).toArray()) {
+        if (!pv.isObject()) continue;
+        const QJsonObject po = pv.toObject();
+        TestCaseSpec sp;
+        sp.caseId = po.value(QLatin1String("case_id")).toString();
+        sp.name = po.value(QLatin1String("name")).toString();
+        (void)parseCategoryId(po.value(QLatin1String("category_id")).toString(), &sp.category);
+        (void)parseSeverity(po.value(QLatin1String("severity")).toString(), &sp.severity);
+        sp.required = po.value(QLatin1String("required")).toBool(true);
+        (void)parseCaseSource(po.value(QLatin1String("source")).toString(), &sp.source);
+        for (const QJsonValue &sv : po.value(QLatin1String("steps")).toArray()) {
+            if (!sv.isObject()) continue;
+            const QJsonObject so = sv.toObject();
+            StepSpec st;
+            st.id = so.value(QLatin1String("id")).toString();
+            st.action = so.value(QLatin1String("action")).toString();
+            st.params = so.value(QLatin1String("params")).isObject() ? so.value(QLatin1String("params")).toObject() : so;
+            sp.steps.append(st);
+        }
+        if (!sp.caseId.isEmpty()) {
+            planSpecById.insert(sp.caseId, sp);
+        }
+    }
 
     const QJsonObject sumObj = rootObj.value(QLatin1String("summary")).toObject();
     if (sumObj.contains(QLatin1String("low_coverage_verdict_threshold"))) {
@@ -196,6 +226,7 @@ bool RunResultLoader::loadFromJson(const QJsonObject &rootObj,
         (void)parseDispatchStatus(co.value(QLatin1String("dispatch_status")).toString(), &cr.dispatchStatus);
         (void)parseVerificationStatus(co.value(QLatin1String("verification_status")).toString(), &cr.verificationStatus);
         (void)parseFailureAttribution(co.value(QLatin1String("attribution")).toString(), &cr.attribution);
+        cr.businessAssertionVerified = co.value(QLatin1String("business_assertion_verified")).toBool(false);
         cr.userExcluded = co.value(QLatin1String("user_excluded")).toBool(false);
         cr.reasonCode = co.value(QLatin1String("reason_code")).toString();
         cr.rootCauseCase = co.value(QLatin1String("root_cause_case")).toString();
@@ -210,6 +241,10 @@ bool RunResultLoader::loadFromJson(const QJsonObject &rootObj,
         if (cr.evidencePaths.isEmpty() && co.value(QLatin1String("evidence")).isArray()) {
             cr.evidencePaths = parseStringList(co.value(QLatin1String("evidence")).toArray());
         }
+        // Apply Item #1 & #2 semantic pass guard to loaded Schema 0.3 cases so UI & replay match summary!
+        const auto pit = planSpecById.constFind(cr.caseId);
+        (void)ResultAggregator::applySemanticPassGuard(
+            &cr, (pit != planSpecById.constEnd()) ? &pit.value() : nullptr, r.isLegacyReport);
         r.cases.append(cr);
     }
 
@@ -234,6 +269,7 @@ bool RunResultLoader::loadFromJson(const QJsonObject &rootObj,
         dr.severityReason = d.value(QLatin1String("severity_reason")).toString();
         dr.expected = d.value(QLatin1String("expected")).toString();
         dr.observed = d.value(QLatin1String("observed")).toString();
+        dr.backtrace = d.value(QLatin1String("backtrace")).toString();
         dr.evidencePaths = parseStringList(d.value(QLatin1String("evidence_paths")).toArray());
         r.defects.append(dr);
     }

@@ -32,6 +32,9 @@ public:
                           bool requiredCase = true);
 
     QString saveScreenshot(const QString &name, const QImage &img);
+    // Item #3: Captures fullscreen root image for step evidence so overlaid dialogs never render as black boxes.
+    QImage captureRootEvidenceFrame(quint64 fallbackWindowId = 0) const;
+    QString saveCrashBacktrace(const QString &tag, const QString &backtraceText);
     // F8: Captures root fullscreen PNG + windows.json + processes.json (deduplicated per dedupKey)
     QStringList captureFailureEvidenceTrio(const QString &tag, const QString &dedupKey = QString());
     void emitFrame(const QImage &frame, const HudEvent &hud);
@@ -45,7 +48,8 @@ public:
                       const QString &observed,
                       const QStringList &evidence = {},
                       FailureAttribution attribution = FailureAttribution::App,
-                      const QString &reasonCode = QString());
+                      const QString &reasonCode = QString(),
+                      const QString &backtrace = QString());
 
     void recordWarning(const QString &warning);
     void recordIoFailure(const QString &filePath, const QString &err);

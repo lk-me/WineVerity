@@ -323,7 +323,7 @@ private slots:
 
     // 3. A2: 7 statuses, dispatch vs verification separation, 50ms no-evidence guard, by_source 3-way split, ENV_BLOCKED 0 app defects
     void testA2_SevenStates50msGuardSourceSplitAndEnvBlocked() {
-        // 3a. 50ms no-evidence guard MUST demote fast evidence-less PASS to DISPATCHED_UNVERIFIED
+        // 3a. Semantic anti-no-action-PASS guard (replaces 50ms threshold): unverified PASS demoted regardless of duration!
         wv::CaseResult fastFakePass;
         fastFakePass.caseId = QStringLiteral("TC-FAST-01");
         fastFakePass.status = wv::CaseStatus::Pass;
@@ -333,7 +333,7 @@ private slots:
         fastFakePass.assertionsPassed = 1;
         QVERIFY(wv::ResultAggregator::applyFastPassNoEvidenceGuard(&fastFakePass, true));
         QCOMPARE(wv::toString(fastFakePass.status), QStringLiteral("DISPATCHED_UNVERIFIED"));
-        QCOMPARE(fastFakePass.reasonCode, QStringLiteral("FAST_PASS_NO_EVIDENCE_GUARD"));
+        QCOMPARE(fastFakePass.reasonCode, QStringLiteral("NO_BUSINESS_ASSERTION"));
 
         // 3b. DISPATCHED_UNVERIFIED is NOT counted in PASS or actualExecutionCount; by_source splits FIXED/AI_PLANNED/DYNAMIC
         wv::RunResult run;
@@ -420,15 +420,22 @@ private slots:
 
     // 4. A5: Four-class attribution & session-loss destructive scope (#6: data edits are NOT destructive!)
     void testA5_FourClassAttributionAndDestructiveScope() {
-        // ENV attribution
-        const auto dEnv = wv::FailureAttributor::classifyFailure(
+        // PACKAGE attribution (ExeHarbor missing user.WINEREPARSE xattr) + ENV attribution (Xvfb unavailable)
+        const auto dPkg = wv::FailureAttributor::classifyFailure(
             QStringLiteral("PROCESS_EXITED_BEFORE_READY"),
             QStringLiteral("Application exited with code 53"),
             QStringLiteral("WINE_REPARSE_XATTR_MISSING: AppVIsvSubsystems32.dll failed to load"));
+        QCOMPARE(wv::toString(dPkg.attribution), QStringLiteral("PACKAGE"));
+        QVERIFY(!dPkg.countAsAppDefect);
+        QVERIFY(dPkg.isFatalEnvBlock);
+        QVERIFY(!dPkg.fixSuggestion.isEmpty());
+
+        const auto dEnv = wv::FailureAttributor::classifyFailure(
+            QStringLiteral("XVFB_UNAVAILABLE"),
+            QStringLiteral("Xvfb failed to start display :99"));
         QCOMPARE(wv::toString(dEnv.attribution), QStringLiteral("ENV"));
         QVERIFY(!dEnv.countAsAppDefect);
         QVERIFY(dEnv.isFatalEnvBlock);
-        QVERIFY(!dEnv.fixSuggestion.isEmpty());
 
         // APP attribution
         const auto dApp = wv::FailureAttributor::classifyFailure(

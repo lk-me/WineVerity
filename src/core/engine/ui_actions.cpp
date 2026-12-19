@@ -274,7 +274,8 @@ StepResult UiActions::captureFrame(const StepSpec &step,
     }
 
     const QImage frame = display->captureWindow(session.mainWindow.windowId);
-    if (frame.isNull()) {
+    const QImage rootEv = recorder.captureRootEvidenceFrame(session.mainWindow.windowId);
+    if (frame.isNull() && rootEv.isNull()) {
         sr.durationMs = t.elapsed();
         sr.outcome = StepOutcome::Blocked;
         sr.reasonCode = QStringLiteral("DISPLAY_CAPTURE_FAILED");
@@ -283,7 +284,8 @@ StepResult UiActions::captureFrame(const StepSpec &step,
     }
 
     const QString tag = step.params.value(QLatin1String("tag")).toString(ctx.caseId + QLatin1Char('_') + step.id);
-    const QString ev = recorder.saveScreenshot(tag, frame);
+    // Item #3: Save fullscreen root screenshot for step evidence so overlaid dialogs never appear as black boxes!
+    const QString ev = recorder.saveScreenshot(tag, !rootEv.isNull() ? rootEv : frame);
     if (!ev.isEmpty()) {
         sr.evidencePaths.append(ev);
         ctx.caseEvidence.append(ev);
@@ -291,13 +293,14 @@ StepResult UiActions::captureFrame(const StepSpec &step,
 
     const QString bindKey = step.params.value(QLatin1String("bind")).toString().trimmed();
     if (!bindKey.isEmpty()) {
-        ctx.boundFrames.insert(bindKey, frame);
+        ctx.boundFrames.insert(bindKey, !frame.isNull() ? frame : rootEv);
     }
 
-    recorder.emitFrame(frame, HudEvent{ctx.caseId, tag, session.mainWindow.geometry, false});
+    recorder.emitFrame(!rootEv.isNull() ? rootEv : frame, HudEvent{ctx.caseId, tag, session.mainWindow.geometry, false});
     sr.durationMs = t.elapsed();
     sr.outcome = StepOutcome::Pass;
-    sr.observed = QStringLiteral("Captured %1x%2 frame").arg(frame.width()).arg(frame.height());
+    const QImage &szImg = !rootEv.isNull() ? rootEv : frame;
+    sr.observed = QStringLiteral("Captured %1x%2 frame").arg(szImg.width()).arg(szImg.height());
     return sr;
 }
 
@@ -337,7 +340,9 @@ StepResult UiActions::assertFrameNotBlank(const StepSpec &step,
     sr.durationMs = t.elapsed();
     sr.assertionExecuted = true;
     if (!b.valid || b.isBlank) {
-        const QString ev = recorder.saveScreenshot(QStringLiteral("%1_%2_blank").arg(ctx.caseId, step.id), frame);
+        const QString ev = recorder.saveScreenshot(
+            QStringLiteral("%1_%2_blank").arg(ctx.caseId, step.id),
+            recorder.captureRootEvidenceFrame(session.mainWindow.windowId));
         if (!ev.isEmpty()) {
             sr.evidencePaths.append(ev);
             ctx.caseEvidence.append(ev);
@@ -412,6 +417,7 @@ StepResult UiActions::hotkey(const StepSpec &step,
     }
 
     const QImage beforeFrame = display->captureWindow(session.mainWindow.windowId);
+    const QImage beforeRoot = recorder.captureRootEvidenceFrame(session.mainWindow.windowId);
     QString beforeTitle = session.mainWindow.title;
     QSet<quint64> beforeWinIds;
     for (const WindowInfo &w : display->listWindows()) {
@@ -476,6 +482,7 @@ StepResult UiActions::hotkey(const StepSpec &step,
         }
     }
     const QImage afterFrame = mainStillPresent ? display->captureWindow(session.mainWindow.windowId) : QImage();
+    const QImage afterRoot = recorder.captureRootEvidenceFrame(session.mainWindow.windowId);
 
     const bool titleChanged = !beforeTitle.isEmpty() && !afterTitle.isEmpty() && (beforeTitle != afterTitle);
     const bool winSetChanged = (beforeWinIds != afterWinIds);
@@ -495,10 +502,14 @@ StepResult UiActions::hotkey(const StepSpec &step,
         sr.verificationStatus = VerificationStatus::Unverified;
     }
 
-    // F5: Capture before/after frame evidence on non-baseline hotkey steps
-    if (!ctx.caseId.startsWith(QLatin1String("BASE-")) && !beforeFrame.isNull() && !afterFrame.isNull()) {
-        const QString bEv = recorder.saveScreenshot(QStringLiteral("%1_%2_before").arg(ctx.caseId, step.id), beforeFrame);
-        const QString aEv = recorder.saveScreenshot(QStringLiteral("%1_%2_after").arg(ctx.caseId, step.id), afterFrame);
+    // F5 + Item #3: Capture fullscreen root before/after frame evidence on non-baseline hotkey steps
+    if (!ctx.caseId.startsWith(QLatin1String("BASE-")) && (!beforeRoot.isNull() || !beforeFrame.isNull())) {
+        const QString bEv = recorder.saveScreenshot(
+            QStringLiteral("%1_%2_before").arg(ctx.caseId, step.id),
+            !beforeRoot.isNull() ? beforeRoot : beforeFrame);
+        const QString aEv = recorder.saveScreenshot(
+            QStringLiteral("%1_%2_after").arg(ctx.caseId, step.id),
+            !afterRoot.isNull() ? afterRoot : afterFrame);
         if (!bEv.isEmpty()) {
             sr.beforeFrameThumb = bEv;
             sr.evidencePaths.append(bEv);
@@ -1343,6 +1354,31 @@ static StepResult runVisualMatchCheck(const StepSpec &step,
         return sr;
     }
 
+    // Item #2 (F6): Validate BOTH reference_image and sample_document BEFORE any UI/filesystem side effects!
+    const QString rawSample = step.params.value(QLatin1String("sample_document")).toString().trimmed();
+    QString samplePath = rawSample;
+    if (!rawSample.isEmpty()) {
+        if (!QFileInfo(samplePath).isAbsolute()) {
+            const QString underProfiles = QDir(session.profilesDir).filePath(rawSample);
+            if (QFileInfo(underProfiles).isFile()) {
+                samplePath = underProfiles;
+            } else {
+                const QString underTask = QDir(session.taskDocsDir()).filePath(rawSample);
+                if (QFileInfo(underTask).isFile()) {
+                    samplePath = underTask;
+                }
+            }
+        }
+        if (!QFileInfo(samplePath).isFile()) {
+            sr.durationMs = t.elapsed();
+            sr.outcome = StepOutcome::Blocked;
+            sr.reasonCode = QStringLiteral("RENDER_SAMPLE_MISSING");
+            sr.expected = QStringLiteral("Open sample document '%1' and compare against visual baseline").arg(rawSample);
+            sr.observed = QStringLiteral("Sample document '%1' does not exist; cannot execute render visual verification").arg(samplePath);
+            return sr;
+        }
+    }
+
     const QString rawRef = step.params.value(QLatin1String("reference_image")).toString().trimmed();
     QString refPath = rawRef;
     if (!QFileInfo(refPath).isAbsolute()) {
@@ -1383,6 +1419,58 @@ static StepResult runVisualMatchCheck(const StepSpec &step,
         return sr;
     }
 
+    // Both sample_document (if specified) and reference_image are valid; now open sample_document cleanly.
+    if (!rawSample.isEmpty()) {
+        const QString taskCopy = QDir(session.taskDocsDir()).filePath(QFileInfo(samplePath).fileName());
+        if (QFileInfo(samplePath).canonicalFilePath() != QFileInfo(taskCopy).canonicalFilePath()) {
+            QFile::remove(taskCopy);
+            (void)QFile::copy(samplePath, taskCopy);
+        }
+        if (session.availableCaps.contains(QLatin1String("keyboard"))) {
+            QSet<quint64> beforeWins;
+            for (const WindowInfo &w : display->listWindows()) {
+                beforeWins.insert(w.windowId);
+            }
+            const KeyComboResult openRes = display->sendKeyCombo(
+                {QStringLiteral("Ctrl"), QStringLiteral("O")},
+                session.mainWindow.windowId, session.options().cancelFlag);
+            if (openRes.ok) {
+                ctx.hadInteractiveAction = true;
+                sr.dispatchStatus = DispatchStatus::Dispatched;
+                QThread::msleep(450);
+                auto findOpenDlg = [&]() -> quint64 {
+                    for (const WindowInfo &w : display->listWindows()) {
+                        if (w.windowId != session.mainWindow.windowId && !beforeWins.contains(w.windowId)) {
+                            return w.windowId;
+                        }
+                    }
+                    return 0;
+                };
+                quint64 dlgId = findOpenDlg();
+                if (dlgId == 0 && (session.mainWindow.title.contains(QLatin1String("Excel"), Qt::CaseInsensitive)
+                                   || session.mainWindow.title.contains(QLatin1String("Word"), Qt::CaseInsensitive)
+                                   || session.mainWindow.title.contains(QLatin1String("PowerPoint"), Qt::CaseInsensitive))) {
+                    (void)display->sendKeyCombo({QStringLiteral("Escape")}, session.mainWindow.windowId, session.options().cancelFlag);
+                    QThread::msleep(250);
+                    (void)display->sendKeyCombo({QStringLiteral("Ctrl"), QStringLiteral("F12")}, session.mainWindow.windowId, session.options().cancelFlag);
+                    QThread::msleep(800);
+                    dlgId = findOpenDlg();
+                }
+                if (dlgId != 0) {
+                    const QString winPath = QStringLiteral("Z:") + QString(taskCopy).replace(QLatin1Char('/'), QLatin1Char('\\'));
+                    (void)display->sendKeyCombo({QStringLiteral("Ctrl"), QStringLiteral("A")}, dlgId, session.options().cancelFlag);
+                    QThread::msleep(80);
+                    (void)display->sendText(winPath, dlgId, session.options().cancelFlag);
+                    QThread::msleep(120);
+                    (void)display->sendKeyCombo({QStringLiteral("Return")}, dlgId, session.options().cancelFlag);
+                    QThread::msleep(1000);
+                } else {
+                    QThread::msleep(500);
+                }
+            }
+        }
+    }
+
     const QImage actualImg = display->captureWindow(session.mainWindow.windowId);
     if (actualImg.isNull()) {
         sr.durationMs = t.elapsed();
@@ -1393,13 +1481,20 @@ static StepResult runVisualMatchCheck(const StepSpec &step,
     }
 
     const QString tag = step.params.value(QLatin1String("tag")).toString(ctx.caseId + QLatin1Char('_') + step.id);
-    const QString actualEv = recorder.saveScreenshot(tag + QStringLiteral("_actual"), actualImg);
+    const QImage rootActual = recorder.captureRootEvidenceFrame(session.mainWindow.windowId);
+    const QString actualEv = recorder.saveScreenshot(
+        tag + QStringLiteral("_actual"), !rootActual.isNull() ? rootActual : actualImg);
     if (!actualEv.isEmpty()) {
         sr.evidencePaths.append(actualEv);
         ctx.caseEvidence.append(actualEv);
     }
 
-    const ImageDiffResult diff = ImageDiff::compare(refImg, actualImg, roi, chanTol);
+    const QImage compareActual = (!rootActual.isNull()
+                                  && refImg.size() != actualImg.size()
+                                  && refImg.size() == rootActual.size())
+        ? rootActual
+        : actualImg;
+    const ImageDiffResult diff = ImageDiff::compare(refImg, compareActual, roi, chanTol);
     sr.durationMs = t.elapsed();
     sr.extra = diff.toJson();
     sr.extra.insert(QStringLiteral("reference_image"), rawRef);
@@ -1432,6 +1527,9 @@ static StepResult runVisualMatchCheck(const StepSpec &step,
     const bool ratioOk = (diff.pixelDiffRatio <= maxDiffRatio);
     const bool hammingOk = (diff.hammingDistance <= maxHamming);
     if (ssimOk && ratioOk && hammingOk) {
+        ctx.hadVisualBaselineAssertion = true;
+        ctx.hadBusinessAssertionVerified = true;
+        sr.verificationStatus = VerificationStatus::Verified;
         sr.outcome = StepOutcome::Pass;
         sr.observed = QStringLiteral("Visual match passed (ssim=%1, diff_ratio=%2, hamming=%3, size=%4x%5)")
                           .arg(diff.ssim, 0, 'f', 4)
@@ -1598,17 +1696,41 @@ StepResult UiActions::typeText(const StepSpec &step,
     }
     const QImage afterFrame = display->captureWindow(session.mainWindow.windowId);
     bool observed = (!beforeTitle.isEmpty() && !afterTitle.isEmpty() && beforeTitle != afterTitle);
+    double visualDiff = 0.0;
     if (!observed && !beforeFrame.isNull() && !afterFrame.isNull()) {
         const ImageDiffResult diff = ImageDiff::compare(beforeFrame, afterFrame, QRect(), 8);
-        if (diff.comparable && diff.pixelDiffRatio > 0.00001) {
-            observed = true;
+        if (diff.comparable) {
+            visualDiff = diff.pixelDiffRatio;
+            if (diff.pixelDiffRatio > 0.00001) {
+                observed = true;
+            }
         }
     }
     if (observed) {
         ctx.hadObservableBusinessEffect = true;
+        ctx.hadBusinessAssertionVerified = true;
         sr.verificationStatus = VerificationStatus::Verified;
+    } else {
+        sr.verificationStatus = VerificationStatus::Unverified;
     }
+    const bool requireObs = step.params.value(QLatin1String("require_observable_effect")).toBool(false);
     sr.extra.insert(QStringLiteral("text_input_mode"), display->lastTextInputMode());
+    sr.extra.insert(QStringLiteral("business_effect_observed"), observed);
+    sr.extra.insert(QStringLiteral("visual_diff_ratio"), visualDiff);
+    if (requireObs) {
+        sr.isAssertion = true;
+        sr.assertionExecuted = true;
+        if (!observed) {
+            sr.verificationStatus = VerificationStatus::Contradicted;
+            sr.outcome = StepOutcome::Fail;
+            sr.reasonCode = QStringLiteral("TEXT_INPUT_NO_OBSERVABLE_EFFECT");
+            sr.observed = QStringLiteral("Typed %1 char(s) into window 0x%2, but observed no title or visual change")
+                              .arg(expanded.size())
+                              .arg(session.mainWindow.windowId, 0, 16);
+            return sr;
+        }
+        ctx.hadNonLivenessAssertion = true;
+    }
     sr.outcome = StepOutcome::Pass;
     sr.observed = QStringLiteral("Typed %1 character(s) into window 0x%2 [%3]")
                       .arg(expanded.size())

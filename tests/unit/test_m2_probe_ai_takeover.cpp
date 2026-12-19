@@ -434,7 +434,8 @@ void TestM2ProbeAiTakeover::testHighPreflightBlocksWhenAiUnavailable() {
     const wv::RunOutcome out = runner.run(opts);
     QVERIFY(!displayCreated); // Blocked in preflight BEFORE launching sandbox/display!
     QCOMPARE(wv::toString(out.result.runStatus), QStringLiteral("BLOCKED"));
-    QCOMPARE(wv::toString(out.result.summary.verdict), QStringLiteral("INCOMPLETE"));
+    QCOMPARE(wv::toString(out.result.summary.verdict), QStringLiteral("PREFLIGHT_BLOCKED"));
+    QCOMPARE(out.result.cases.size(), 0);
     QCOMPARE(out.result.defects.size(), 0);
 }
 
@@ -445,14 +446,14 @@ void TestM2ProbeAiTakeover::testHighModeFullPipelineIp1Ip2Ip4StressAndLowExport(
     QVERIFY(!debPath.isEmpty());
 
     auto transport = std::make_shared<MockAiTransport>();
-    // IP-1 proposes 1 valid AI_PLANNED case + 1 invalid unregistered action (must be rejected)
+    // IP-1 proposes 1 valid interactive AI_PLANNED case + 1 invalid unregistered action (must be rejected)
     transport->ip1Response = QStringLiteral(
         "{\"suggested_profile_id\":\"PROFILE_UTILITY_TOOL\",\"suggested_login_gate\":\"NONE\",\"candidate_cases\":["
-        "{\"case_id\":\"TC-AI-PLAN-001\",\"name\":\"AI Planned Render Check\",\"category_id\":\"CAT_RENDER\","
+        "{\"case_id\":\"TC-AI-PLAN-001\",\"name\":\"AI Planned Click Action Check\",\"category_id\":\"CAT_INTERACTION\","
         "\"severity\":\"P2\",\"required\":false,\"intensity\":\"LOW\",\"source\":\"AI_PLANNED\","
-        "\"depends_on\":[\"BASE-02\"],\"platforms\":[\"WINE\"],\"requires\":[\"display_capture\"],"
+        "\"depends_on\":[\"BASE-02\"],\"platforms\":[\"WINE\"],\"requires\":[\"pointer\",\"display_capture\"],"
         "\"preconditions\":[\"APP_BUSINESS_READY\"],"
-        "\"steps\":[{\"id\":\"s1\",\"action\":\"assert_frame_not_blank\"}]},"
+        "\"steps\":[{\"id\":\"s1\",\"action\":\"click\",\"target_name\":\"Ping Action\",\"require_observable_effect\":true},{\"id\":\"s2\",\"action\":\"assert_frame_not_blank\"}]},"
         "{\"case_id\":\"TC-AI-BOGUS\",\"name\":\"Invalid Action\",\"category_id\":\"CAT_RENDER\","
         "\"severity\":\"P2\",\"required\":false,\"intensity\":\"LOW\",\"source\":\"AI_PLANNED\","
         "\"depends_on\":[\"BASE-02\"],\"platforms\":[\"WINE\"],\"requires\":[],\"preconditions\":[],"
