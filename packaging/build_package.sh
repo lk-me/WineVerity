@@ -108,8 +108,10 @@ fi
 cmake "${CMAKE_ARGS[@]}"
 cmake --build "${BUILD_DIR}" -j"$(nproc)"
 
-echo "=== [2/7] Ensuring cross-compiled Win32 probes exist ==="
-if [[ ! -f "${ROOT_DIR}/build/fixtures/wv-win32-probe-x86.exe" || ! -f "${ROOT_DIR}/build/fixtures/wv-win32-probe-x64.exe" ]]; then
+echo "=== [2/7] Ensuring cross-compiled Win32 probes exist and are up to date ==="
+if [[ ! -f "${ROOT_DIR}/build/fixtures/wv-win32-probe-x86.exe" \
+      || ! -f "${ROOT_DIR}/build/fixtures/wv-win32-probe-x64.exe" \
+      || "${ROOT_DIR}/src/probes/win32_probe/wv_win32_probe.c" -nt "${ROOT_DIR}/build/fixtures/wv-win32-probe-x86.exe" ]]; then
     if command -v i686-w64-mingw32-gcc >/dev/null 2>&1; then
         bash "${ROOT_DIR}/tests/fixtures/win32_gui/build_fixtures.sh"
     else
@@ -212,7 +214,7 @@ Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
 Maintainer: WineVerity Project <dev@wineverity.local>
 Depends: libc6 (>= 2.28), libstdc++6, libqt5core5a (>= 5.11) | libqt5core5t64, libqt5gui5 (>= 5.11) | libqt5gui5t64, libqt5widgets5 (>= 5.11) | libqt5widgets5t64, libqt5network5 (>= 5.11) | libqt5network5t64, libxcb1, libxcb-ewmh2, libxcb-icccm4, libxcb-image0, libxcb-xtest0, bubblewrap, xvfb, openbox, xclip, unzip, dpkg, desktop-file-utils, hicolor-icon-theme
-Recommends: xserver-xephyr, x11vnc, tesseract-ocr, tesseract-ocr-chi-sim, wine
+Recommends: xserver-xephyr, x11vnc, tesseract-ocr, tesseract-ocr-chi-sim, ffmpeg, poppler-utils, wine
 Homepage: https://github.com/lk-me/WineVerity
 Description: Automated verification workbench for Windows apps under Wine
  WineVerity provides an Apple-styled Qt5 desktop workbench and headless CLI for

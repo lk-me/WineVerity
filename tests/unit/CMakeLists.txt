@@ -180,3 +180,27 @@ target_compile_definitions(test_m3_windows_parity PRIVATE
     WV_BUILD_DIR="${CMAKE_BINARY_DIR}"
 )
 add_test(NAME test_m3_windows_parity COMMAND test_m3_windows_parity)
+
+add_executable(test_progress_ai_office_exec test_progress_ai_office_exec.cpp)
+target_link_libraries(test_progress_ai_office_exec PRIVATE wineverity-core wineverity-drivers Qt5::Test)
+target_compile_definitions(test_progress_ai_office_exec PRIVATE
+    WV_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    WV_BUILD_DIR="${CMAKE_BINARY_DIR}"
+)
+add_test(NAME test_progress_ai_office_exec COMMAND test_progress_ai_office_exec)
+
+add_executable(test_universal_u1_u5 test_universal_u1_u5.cpp)
+target_link_libraries(test_universal_u1_u5 PRIVATE wineverity-core wineverity-drivers Qt5::Test)
+target_compile_definitions(test_universal_u1_u5 PRIVATE
+    WV_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    WV_BUILD_DIR="${CMAKE_BINARY_DIR}"
+)
+add_test(NAME test_universal_u1_u5 COMMAND test_universal_u1_u5)
+
+add_executable(test_tutorial_ingestor test_tutorial_ingestor.cpp)
+target_link_libraries(test_tutorial_ingestor PRIVATE wineverity-core wineverity-drivers Qt5::Test)
+target_compile_definitions(test_tutorial_ingestor PRIVATE
+    WV_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    WV_BUILD_DIR="${CMAKE_BINARY_DIR}"
+)
+add_test(NAME test_tutorial_ingestor COMMAND test_tutorial_ingestor)

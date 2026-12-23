@@ -282,6 +282,10 @@ QString StateKeeper::extractWineBacktraceFromLog(const QString &wineLogPath, qin
         if (startIdx < 0) startIdx = text.lastIndexOf(QLatin1String("wine: Unhandled"));
         if (startIdx < 0) startIdx = text.lastIndexOf(QLatin1String("Backtrace:"));
         if (startIdx < 0) {
+            // Never mistake a winedbg CLI Usage: stub for a real crash backtrace!
+            if (text.contains(QLatin1String("Usage:")) && text.contains(QLatin1String("winedbg"))) {
+                return {};
+            }
             if (!allowRawContent || text.trimmed().size() < 40) return {};
             startIdx = 0;
         }

@@ -8,8 +8,8 @@ namespace wv {
 
 namespace {
 
-bool isSessionOrFrameworkAnomaly(const CaseResult &cr, const QString &rcUpper) {
-    static const QSet<QString> kAnomalyReasons = {
+bool isSessionFatalAnomaly(const QString &rcUpper) {
+    static const QSet<QString> kSessionFatalReasons = {
         QStringLiteral("WINDOW_ACTIVATE_FAILED"),
         QStringLiteral("DISPLAY_CAPTURE_FAILED"),
         QStringLiteral("FRAME_CAPTURE_FAILED"),
@@ -21,13 +21,16 @@ bool isSessionOrFrameworkAnomaly(const CaseResult &cr, const QString &rcUpper) {
         QStringLiteral("CONTROL_PROBE_CRASHED"),
         QStringLiteral("CONTROL_PROBE_FAILED"),
         QStringLiteral("CONTROL_PROBE_UNAVAILABLE"),
-        QStringLiteral("CLICK_TARGET_NOT_FOUND"),
         QStringLiteral("CLICK_SEND_FAILED"),
         QStringLiteral("TEXT_INPUT_FAILED"),
         QStringLiteral("FAST_PASS_NO_EVIDENCE_GUARD"),
         QStringLiteral("DISPLAY_DRIVER_ERROR"),
     };
-    if (kAnomalyReasons.contains(rcUpper)) {
+    return kSessionFatalReasons.contains(rcUpper);
+}
+
+bool isSessionOrFrameworkAnomaly(const CaseResult &cr, const QString &rcUpper) {
+    if (isSessionFatalAnomaly(rcUpper) || rcUpper == QLatin1String("CLICK_TARGET_NOT_FOUND")) {
         return true;
     }
     return cr.attribution == FailureAttribution::Framework;
@@ -87,13 +90,29 @@ HealthCheckResult RunHealthMonitor::recordCaseOutcome(const CaseResult &cr,
         ? toString(cr.status)
         : cr.reasonCode.trimmed().toUpper();
     const bool isFastNonPass = (cr.durationMs >= 0 && cr.durationMs < m_cfg.fastFailDurationThresholdMs);
+
+    // U5: Genuine slow locator misses (CLICK_TARGET_NOT_FOUND with duration >= 50ms) mean a specific UI label
+    // wasn't found — NOT a dead app or broken X11 session! Never trigger CONSECUTIVE_SAME_REASON app restarts
+    // or abort 80+ downstream keyboard/editing cases on slow locator misses (still track <50ms spin loops in FAST_FAIL_STORM!).
+    if (rc == QLatin1String("CLICK_TARGET_NOT_FOUND") && !isFastNonPass) {
+        m_lastReasonCode.clear();
+        m_consecutiveSameReason = 0;
+        m_window.append(WindowSample{monoMs, false, rc});
+        return res;
+    }
+
     m_window.append(WindowSample{monoMs, isFastNonPass, rc});
 
-    if (rc == m_lastReasonCode) {
-        m_consecutiveSameReason += 1;
+    if (isSessionFatalAnomaly(rc)) {
+        if (rc == m_lastReasonCode) {
+            m_consecutiveSameReason += 1;
+        } else {
+            m_lastReasonCode = rc;
+            m_consecutiveSameReason = 1;
+        }
     } else {
-        m_lastReasonCode = rc;
-        m_consecutiveSameReason = 1;
+        m_lastReasonCode.clear();
+        m_consecutiveSameReason = 0;
     }
     res.consecutiveCount = m_consecutiveSameReason;
     res.dominantReasonCode = rc;

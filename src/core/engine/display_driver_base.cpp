@@ -65,6 +65,30 @@ bool IDisplayDriver::keyNameToKeySym(const QString &keyName, quint32 *keysymOut)
         {QStringLiteral("F10"),       0xffc7u},
         {QStringLiteral("F11"),       0xffc8u},
         {QStringLiteral("F12"),       0xffc9u},
+        {QStringLiteral("Equal"),        0x003du}, // XK_equal
+        {QStringLiteral("="),            0x003du},
+        {QStringLiteral("Plus"),         0x002bu}, // XK_plus
+        {QStringLiteral("+"),            0x002bu},
+        {QStringLiteral("Minus"),        0x002du}, // XK_minus
+        {QStringLiteral("-"),            0x002du},
+        {QStringLiteral("Grave"),        0x0060u}, // XK_grave
+        {QStringLiteral("`"),            0x0060u},
+        {QStringLiteral("BracketLeft"),  0x005bu}, // XK_bracketleft
+        {QStringLiteral("["),            0x005bu},
+        {QStringLiteral("BracketRight"), 0x005du}, // XK_bracketright
+        {QStringLiteral("]"),            0x005du},
+        {QStringLiteral("Semicolon"),    0x003bu}, // XK_semicolon
+        {QStringLiteral(";"),            0x003bu},
+        {QStringLiteral("Comma"),        0x002cu}, // XK_comma
+        {QStringLiteral(","),            0x002cu},
+        {QStringLiteral("Period"),       0x002eu}, // XK_period
+        {QStringLiteral("."),            0x002eu},
+        {QStringLiteral("Slash"),        0x002fu}, // XK_slash
+        {QStringLiteral("/"),            0x002fu},
+        {QStringLiteral("Backslash"),    0x005cu}, // XK_backslash
+        {QStringLiteral("\\"),           0x005cu},
+        {QStringLiteral("Apostrophe"),   0x0027u}, // XK_apostrophe
+        {QStringLiteral("'"),            0x0027u},
     };
 
     auto it = kSpecial.constFind(keyName);

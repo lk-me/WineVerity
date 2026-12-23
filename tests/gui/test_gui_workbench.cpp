@@ -44,6 +44,7 @@ private slots:
     void testReview7Batch3_LayoutAndQssRegressionMatrix();
     void testReview7Batch3_RunDocumentAndHistoricalReportLoading();
     void testM3_SideBySideDiffAndWindowsReplayPanel();
+    void testHybridTutorialDocVideoControlsAndStudio();
 };
 
 void TestGuiWorkbench::testBilingualHotSwitching() {
@@ -1232,6 +1233,90 @@ void TestGuiWorkbench::testM3_SideBySideDiffAndWindowsReplayPanel() {
         }
     }
     QVERIFY2(sawIp5Box, "IP-5 advisory box was not shown/populated in ParityCompareWidget");
+}
+
+void TestGuiWorkbench::testHybridTutorialDocVideoControlsAndStudio() {
+    qputenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG", "1");
+    QTemporaryDir td;
+    QVERIFY(td.isValid());
+
+    const QString docPath = td.filePath(QStringLiteral("quickstart.md"));
+    {
+        QFile f(docPath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("# UnknownTool 入门\n1. 点击 视图 > 标尺\n2. 按 Ctrl+B 切换加粗\n");
+    }
+    const QString vidPath = td.filePath(QStringLiteral("demo.mp4"));
+    const QString srtPath = td.filePath(QStringLiteral("demo.srt"));
+    {
+        QFile f(vidPath); QVERIFY(f.open(QIODevice::WriteOnly)); f.write("stub");
+        QFile s(srtPath); QVERIFY(s.open(QIODevice::WriteOnly));
+        s.write("1\n00:00:01,000 --> 00:00:03,000\n按 Ctrl+I 切换斜体\n");
+    }
+
+    wv::MainWindow win(QStringLiteral(WV_SOURCE_DIR) + QStringLiteral("/profiles"));
+    win.resize(1280, 800);
+    win.show();
+    win.selectWorkspacePage(5, false); // AI Case Studio page
+    QApplication::processEvents();
+
+    auto *studio = win.aiCaseStudioWidget();
+    QVERIFY(studio != nullptr);
+    QVERIFY(studio->webTutorialSearchEnabled());
+    studio->addTutorialFiles({docPath});
+    studio->addTutorialVideos({vidPath});
+    studio->addTutorialUrl(QStringLiteral("https://docs.example.com/guide"));
+    studio->addTutorialUrl(QStringLiteral("file:///etc/passwd")); // Must be rejected by SSRF guard!
+    QCOMPARE(studio->tutorialFiles().size(), 1);
+    QCOMPARE(studio->tutorialVideos().size(), 1);
+    QCOMPARE(studio->tutorialUrls().size(), 1);
+
+    studio->setWebTutorialSearchEnabled(false);
+    QVERIFY(!studio->webTutorialSearchEnabled());
+
+    // Run Studio authoring offline with uploaded doc + video subtitles
+    wv::AppManifest man;
+    man.debPackage = QStringLiteral("unknowntool");
+    man.debVersion = QStringLiteral("1.0");
+    wv::CandidateEntry e;
+    e.entryId = QStringLiteral("unknowntool");
+    e.displayName = QStringLiteral("UnknownTool");
+    e.winEntryPath = QStringLiteral("C:/UnknownTool/app.exe");
+    e.valid = true;
+    wv::TestPlan basePlan;
+    basePlan.appProfile = QStringLiteral("PROFILE_UTILITY_TOOL");
+    basePlan.intensity = wv::Intensity::Low;
+    studio->setTargetContext(man, e, basePlan, QStringLiteral(WV_SOURCE_DIR) + QStringLiteral("/profiles"));
+    studio->setAiSettings(false, wv::AiConfig{});
+    studio->setWebTutorialSearchEnabled(false);
+
+    studio->startGenerateAsync();
+    QTRY_VERIFY_WITH_TIMEOUT(!studio->isBusy(), 15000);
+    QVERIFY(studio->hasAuthoredCasesForCurrentTarget());
+    QCOMPARE(studio->lastResult().productDoc.sourceMode, QStringLiteral("tutorial_doc_only"));
+    QVERIFY(studio->lastResult().tutorialBundle.hasUsableContent());
+    QVERIFY(studio->lastResult().tutorialBundle.shortcuts.contains(QStringLiteral("Ctrl+B")));
+    QVERIFY(studio->lastResult().tutorialBundle.shortcuts.contains(QStringLiteral("Ctrl+I")));
+
+    studio->clearTutorialSources();
+    QVERIFY(studio->tutorialFiles().isEmpty());
+    QVERIFY(studio->tutorialVideos().isEmpty());
+    QVERIFY(studio->tutorialUrls().isEmpty());
+
+    // Also test uploading an entire video+doc tutorial folder via addTutorialFolder
+    const QString courseDir = td.filePath(QStringLiteral("course_folder"));
+    QVERIFY(QDir().mkpath(courseDir + QStringLiteral("/part2")));
+    {
+        QFile f1(courseDir + QStringLiteral("/1_intro.mp4")); QVERIFY(f1.open(QIODevice::WriteOnly)); f1.write("v1");
+        QFile s1(courseDir + QStringLiteral("/1_intro.srt")); QVERIFY(s1.open(QIODevice::WriteOnly)); s1.write("1\n00:00:01,000 --> 00:00:02,000\n按 Ctrl+U\n");
+        QFile f2(courseDir + QStringLiteral("/part2/2_adv.mp4")); QVERIFY(f2.open(QIODevice::WriteOnly)); f2.write("v2");
+        QFile d1(courseDir + QStringLiteral("/notes.md")); QVERIFY(d1.open(QIODevice::WriteOnly)); d1.write("# Notes\n");
+    }
+    studio->addTutorialFolder(courseDir);
+    QCOMPARE(studio->tutorialVideos().size(), 2);
+    QCOMPARE(studio->tutorialFiles().size(), 1); // paired 1_intro.srt deduplicated!
+    studio->clearTutorialSources();
+    qunsetenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG");
 }
 
 QTEST_MAIN(TestGuiWorkbench)

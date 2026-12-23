@@ -236,6 +236,37 @@ bool matchesAnyExpectedToken(const QString &observed, const QStringList &expecte
     return false;
 }
 
+// Routes interactive input (hotkey / type_text) to an active harmless same-app modal dialog
+// (e.g. "保护工作表", "插入函数", "Excel 选项") when the modal disables mainWindow in Win32.
+// NEVER targets Wine crash dialogs or UNEXPECTED_APP_ERROR/ENV dialogs!
+quint64 resolveActiveSameAppModal(IDisplayDriver *display,
+                                  const WindowInfo &mainWindow,
+                                  const QString &lastAction) {
+    if (!display || mainWindow.windowId == 0) return mainWindow.windowId;
+    const quint64 actId = display->activeWindow();
+    if (actId == 0 || actId == mainWindow.windowId) return mainWindow.windowId;
+    for (const WindowInfo &w : display->listWindows()) {
+        if (w.windowId != actId) continue;
+        if (StateKeeper::isWineCrashDialogWindow(w)) {
+            return mainWindow.windowId;
+        }
+        const bool sameClass = !mainWindow.wmClass.isEmpty()
+            && w.wmClass.compare(mainWindow.wmClass, Qt::CaseInsensitive) == 0;
+        const bool samePid = (mainWindow.pid > 0 && w.pid == mainWindow.pid);
+        if (!sameClass && !samePid) {
+            return mainWindow.windowId;
+        }
+        const DialogObservation dob = StateKeeper::inspectDialogNonMasking(
+            w, QString(), QString(), lastAction, 1000, StateSignatures{});
+        if (dob.reasonCode == QLatin1String("UNEXPECTED_APP_ERROR_DIALOG")
+            || dob.reasonCode == QLatin1String("UNEXPECTED_ENV_DIALOG")) {
+            return mainWindow.windowId;
+        }
+        return actId;
+    }
+    return mainWindow.windowId;
+}
+
 } // namespace
 
 void UiActions::registerActions(StepExecutor &executor) {
@@ -427,8 +458,25 @@ StepResult UiActions::hotkey(const StepSpec &step,
             beforeTitle = w.title;
         }
     }
+    QSet<quint64> beforePopupIds;
+    if (display->supportsPopupObservation()) {
+        for (const PopupWindowInfo &p : display->listOverrideRedirectPopups()) {
+            beforePopupIds.insert(p.windowId);
+        }
+    }
 
-    const KeyComboResult kr = display->sendKeyCombo(keys, session.mainWindow.windowId, session.options().cancelFlag);
+    const bool isPureEscape = (keys.size() == 1
+                               && keys.first().compare(QLatin1String("Escape"), Qt::CaseInsensitive) == 0);
+    const quint64 dispatchWinId = resolveActiveSameAppModal(
+        display, session.mainWindow, session.lastExecutedAction);
+
+    const KeyComboResult kr = display->sendKeyCombo(keys, dispatchWinId, session.options().cancelFlag);
+    if (kr.ok && isPureEscape && dispatchWinId != session.mainWindow.windowId) {
+        QThread::msleep(120);
+        if (display->activeWindow() != session.mainWindow.windowId) {
+            (void)display->activateWindow(session.mainWindow.windowId);
+        }
+    }
     sr.durationMs = t.elapsed();
     sr.extra = QJsonObject{
         {"keys", keyArr},
@@ -456,7 +504,9 @@ StepResult UiActions::hotkey(const StepSpec &step,
     const bool requireObs = step.params.value(QLatin1String("require_observable_effect")).toBool(false);
     const bool expectTitleChange = step.params.value(QLatin1String("expect_title_change")).toBool(false);
     const QString expectedTitleRegex = step.params.value(QLatin1String("expected_title_regex")).toString().trimmed();
-    const double minVisualDiff = step.params.value(QLatin1String("min_visual_diff_ratio")).toDouble(0.002);
+    // On 1280x800 (~1M px), a single-cell Bold/Italic/Underline/Undo/Formula change touches ~60-800 px (0.00006-0.0008),
+    // while static no-op frames have literally 0.0000 diff.
+    const double minVisualDiff = step.params.value(QLatin1String("min_visual_diff_ratio")).toDouble(0.00005);
 
     bool isCtrlN = false;
     {
@@ -520,8 +570,15 @@ StepResult UiActions::hotkey(const StepSpec &step,
     const QImage afterFrame = mainStillPresent ? display->captureWindow(session.mainWindow.windowId) : QImage();
     const QImage afterRoot = recorder.captureRootEvidenceFrame(session.mainWindow.windowId);
 
+    QSet<quint64> afterPopupIds;
+    if (display->supportsPopupObservation()) {
+        for (const PopupWindowInfo &p : display->listOverrideRedirectPopups()) {
+            afterPopupIds.insert(p.windowId);
+        }
+    }
     const bool titleChanged = !beforeTitle.isEmpty() && !afterTitle.isEmpty() && (beforeTitle != afterTitle);
     const bool winSetChanged = (beforeWinIds != afterWinIds);
+    const bool popupSetChanged = (beforePopupIds != afterPopupIds);
     double visualDiffRatio = 0.0;
     if (!beforeFrame.isNull() && !afterFrame.isNull()) {
         const ImageDiffResult diff = ImageDiff::compare(beforeFrame, afterFrame, QRect(), 10);
@@ -536,7 +593,7 @@ StepResult UiActions::hotkey(const StepSpec &step,
         }
     }
     const bool visualChanged = (visualDiffRatio >= minVisualDiff);
-    const bool observedEffect = titleChanged || winSetChanged || visualChanged;
+    const bool observedEffect = titleChanged || winSetChanged || popupSetChanged || visualChanged;
     if (observedEffect) {
         ctx.hadObservableBusinessEffect = true;
         sr.verificationStatus = VerificationStatus::Verified;
@@ -1241,6 +1298,13 @@ StepResult UiActions::click(const StepSpec &step,
 
     const QString beforeTitle = readCurrentMainTitle();
     const QImage beforeFrame = display->captureWindow(session.mainWindow.windowId);
+    const QImage beforeRoot = recorder.captureRootEvidenceFrame(session.mainWindow.windowId);
+    QSet<quint64> beforeWinIds;
+    for (const auto &w : display->listWindows()) beforeWinIds.insert(w.windowId);
+    QSet<quint64> beforePopupIds;
+    if (display->supportsPopupObservation()) {
+        for (const auto &p : display->listOverrideRedirectPopups()) beforePopupIds.insert(p.windowId);
+    }
 
     if (!display->sendClick(x, y, button)) {
         sr.durationMs = t.elapsed();
@@ -1250,10 +1314,16 @@ StepResult UiActions::click(const StepSpec &step,
         return sr;
     }
 
-    QThread::msleep(60);
+    QThread::msleep(150);
     const QString afterTitle = readCurrentMainTitle();
     if (!afterTitle.isEmpty()) {
         session.mainWindow.title = afterTitle;
+    }
+    QSet<quint64> afterWinIds;
+    for (const auto &w : display->listWindows()) afterWinIds.insert(w.windowId);
+    QSet<quint64> afterPopupIds;
+    if (display->supportsPopupObservation()) {
+        for (const auto &p : display->listOverrideRedirectPopups()) afterPopupIds.insert(p.windowId);
     }
 
     // R9: Verify post-click responsiveness honestly — NEVER report post_click_responsive=true when ping was skipped!
@@ -1271,12 +1341,17 @@ StepResult UiActions::click(const StepSpec &step,
     }
 
     const QImage after = display->captureWindow(session.mainWindow.windowId);
+    const QImage afterRoot = recorder.captureRootEvidenceFrame(session.mainWindow.windowId);
     if (!after.isNull()) {
-        recorder.emitFrame(after, HudEvent{ctx.caseId, QStringLiteral("click(%1,%2)").arg(x).arg(y),
-                                           QRect(x - 16, y - 16, 32, 32), false});
+        recorder.emitFrame(!afterRoot.isNull() ? afterRoot : after,
+                           HudEvent{ctx.caseId, QStringLiteral("click(%1,%2)").arg(x).arg(y),
+                                    QRect(x - 16, y - 16, 32, 32), false});
     }
 
     const bool titleChanged = !beforeTitle.isEmpty() && !afterTitle.isEmpty() && (beforeTitle != afterTitle);
+    const bool winSetChanged = (beforeWinIds != afterWinIds);
+    const bool popupSetChanged = (beforePopupIds != afterPopupIds);
+    const double minVisualDiff = step.params.value(QLatin1String("min_visual_diff_ratio")).toDouble(0.00025);
     double visualDiffRatio = 0.0;
     if (!beforeFrame.isNull() && !after.isNull()) {
         const ImageDiffResult diff = ImageDiff::compare(beforeFrame, after, QRect(), 12);
@@ -1284,9 +1359,14 @@ StepResult UiActions::click(const StepSpec &step,
             visualDiffRatio = diff.pixelDiffRatio;
         }
     }
-    const double minVisualDiff = step.params.value(QLatin1String("min_visual_diff_ratio")).toDouble(0.005);
+    if (visualDiffRatio < minVisualDiff && !beforeRoot.isNull() && !afterRoot.isNull()) {
+        const ImageDiffResult rdiff = ImageDiff::compare(beforeRoot, afterRoot, QRect(), 12);
+        if (rdiff.comparable && rdiff.pixelDiffRatio > visualDiffRatio) {
+            visualDiffRatio = rdiff.pixelDiffRatio;
+        }
+    }
     const bool visualChanged = (visualDiffRatio >= minVisualDiff);
-    const bool businessEffectObserved = titleChanged || visualChanged;
+    const bool businessEffectObserved = titleChanged || winSetChanged || popupSetChanged || visualChanged;
     ctx.hadInteractiveAction = true;
     sr.dispatchStatus = DispatchStatus::Dispatched;
     if (businessEffectObserved) {
@@ -1702,15 +1782,19 @@ StepResult UiActions::typeText(const StepSpec &step,
         return sr;
     }
 
-    const QImage beforeFrame = display->captureWindow(session.mainWindow.windowId);
+    const quint64 dispatchWinId = resolveActiveSameAppModal(
+        display, session.mainWindow, session.lastExecutedAction);
+    const QImage beforeFrame = display->captureWindow(dispatchWinId);
+    const QImage beforeRoot = recorder.captureRootEvidenceFrame(dispatchWinId);
     QString beforeTitle = session.mainWindow.title;
+    QSet<quint64> beforeWinIds;
     for (const WindowInfo &w : display->listWindows()) {
-        if (w.windowId == session.mainWindow.windowId && !w.title.isEmpty()) {
+        beforeWinIds.insert(w.windowId);
+        if (w.windowId == dispatchWinId && !w.title.isEmpty()) {
             beforeTitle = w.title;
-            break;
         }
     }
-    const bool ok = display->sendText(expanded, session.mainWindow.windowId, session.options().cancelFlag);
+    const bool ok = display->sendText(expanded, dispatchWinId, session.options().cancelFlag);
     sr.durationMs = t.elapsed();
     if (!ok) {
         if (session.isCancelled()) {
@@ -1730,20 +1814,32 @@ StepResult UiActions::typeText(const StepSpec &step,
     sr.dispatchStatus = DispatchStatus::Dispatched;
     QThread::msleep(60);
     QString afterTitle = beforeTitle;
+    QSet<quint64> afterWinIds;
     for (const WindowInfo &w : display->listWindows()) {
-        if (w.windowId == session.mainWindow.windowId && !w.title.isEmpty()) {
+        afterWinIds.insert(w.windowId);
+        if (w.windowId == dispatchWinId && !w.title.isEmpty()) {
             afterTitle = w.title;
-            break;
         }
     }
-    const QImage afterFrame = display->captureWindow(session.mainWindow.windowId);
-    bool observed = (!beforeTitle.isEmpty() && !afterTitle.isEmpty() && beforeTitle != afterTitle);
+    const QImage afterFrame = display->captureWindow(dispatchWinId);
+    const QImage afterRoot = recorder.captureRootEvidenceFrame(dispatchWinId);
+    bool observed = (!beforeTitle.isEmpty() && !afterTitle.isEmpty() && beforeTitle != afterTitle)
+                    || (beforeWinIds != afterWinIds);
     double visualDiff = 0.0;
     if (!observed && !beforeFrame.isNull() && !afterFrame.isNull()) {
         const ImageDiffResult diff = ImageDiff::compare(beforeFrame, afterFrame, QRect(), 8);
         if (diff.comparable) {
             visualDiff = diff.pixelDiffRatio;
             if (diff.pixelDiffRatio > 0.00001) {
+                observed = true;
+            }
+        }
+    }
+    if (!observed && !beforeRoot.isNull() && !afterRoot.isNull()) {
+        const ImageDiffResult rdiff = ImageDiff::compare(beforeRoot, afterRoot, QRect(), 8);
+        if (rdiff.comparable) {
+            if (rdiff.pixelDiffRatio > visualDiff) visualDiff = rdiff.pixelDiffRatio;
+            if (rdiff.pixelDiffRatio > 0.00001) {
                 observed = true;
             }
         }

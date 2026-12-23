@@ -74,6 +74,8 @@ add_library(wineverity-core STATIC
     engine/deep_ui_crawler.cpp
     engine/vnc_takeover.h
     engine/vnc_takeover.cpp
+    engine/workspace_bootstrap.h
+    engine/workspace_bootstrap.cpp
     engine/telemetry_actions.h
     engine/telemetry_actions.cpp
     engine/case_executor.h
@@ -94,6 +96,8 @@ add_library(wineverity-core STATIC
     ai/ai_gateway.cpp
     ai/app_case_author.h
     ai/app_case_author.cpp
+    tutorial/tutorial_ingestor.h
+    tutorial/tutorial_ingestor.cpp
     parity/image_diff.h
     parity/image_diff.cpp
     parity/parity_comparator.h

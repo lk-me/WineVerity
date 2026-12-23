@@ -163,6 +163,25 @@ bool GuiLifecycle::isLoginDialogWindow(const WindowInfo &w) {
         || t.contains(QStringLiteral("身份验证"));
 }
 
+bool GuiLifecycle::isOfficeRecoveryDialog(const WindowInfo &w) {
+    if (!w.geometry.isValid()) return false;
+    if (StateKeeper::isWineCrashDialogWindow(w)) return false;
+    // Office crash-recovery / Safe Mode prompt is a compact modal dialog (e.g. 329x96 "Microsoft Excel")
+    // asking "Excel 上次启动失败...是否要在安全模式中启动? [是(Y)] [否(N)]".
+    const bool compactModal = (w.geometry.width() >= 180 && w.geometry.width() <= 560
+                               && w.geometry.height() >= 60 && w.geometry.height() <= 240);
+    if (!compactModal) return false;
+    const QString t = w.title.trimmed().toLower();
+    return t == QLatin1String("microsoft excel")
+        || t == QLatin1String("microsoft word")
+        || t == QLatin1String("microsoft powerpoint")
+        || t == QLatin1String("excel")
+        || t == QLatin1String("word")
+        || t == QLatin1String("powerpoint")
+        || t.contains(QStringLiteral("安全模式"))
+        || t.contains(QLatin1String("safe mode"));
+}
+
 bool GuiLifecycle::ensureLiveMainWindow(RunSession &session, RunRecorder *recorder) {
     IDisplayDriver *display = session.display();
     if (!display || session.mainWindow.windowId == 0) {
@@ -189,8 +208,10 @@ bool GuiLifecycle::ensureLiveMainWindow(RunSession &session, RunRecorder *record
         }
     }
 
+    const int rebindMinW = std::max(100, session.result().plan.thresholds.minMainWidth);
+    const int rebindMinH = std::max(80, session.result().plan.thresholds.minMainHeight);
     const WindowCandidateEval bestEval = selectBestWindowCandidate(
-        wins, infraPids, bizPids, display, 100, 80, true, nullptr, nullptr);
+        wins, infraPids, bizPids, display, rebindMinW, rebindMinH, true, nullptr, nullptr);
     if (bestEval.valid && bestEval.nonBlank && bestEval.meetsSize) {
         const quint64 oldId = session.mainWindow.windowId;
         session.mainWindow = bestEval.win;
@@ -498,6 +519,9 @@ StepResult GuiLifecycle::waitBusinessReady(const StepSpec &step,
     constexpr qint64 kMaxTemplateSeedGraceMs = 180000;
     bool waitingForTemplateSeed = expectTemplateSeeding;
     bool sawBusinessProc = false;
+    int safeModeDismissAttempts = 0;
+    const int effMinW = std::max(1, session.result().plan.thresholds.minMainWidth);
+    const int effMinH = std::max(1, session.result().plan.thresholds.minMainHeight);
     QString failReason;
     QString failDetail;
     WindowInfo lastCandidate;
@@ -559,16 +583,55 @@ StepResult GuiLifecycle::waitBusinessReady(const StepSpec &step,
         }
 
         const QList<WindowInfo> wins = session.display()->listWindows();
+
+        // Detect and non-maskingly dismiss Office Safe Mode crash-recovery prompts (e.g. 329x96 "Microsoft Excel")
+        // by selecting No ('N') so the full business workspace launches instead of binding a tiny dialog!
+        if (safeModeDismissAttempts < 2 && session.result().plan.appProfile == QLatin1String("PROFILE_OFFICE")) {
+            bool hasFullMainWin = false;
+            WindowInfo recoveryDlg;
+            for (const WindowInfo &w : wins) {
+                if (w.geometry.width() >= std::max(420, effMinW) && w.geometry.height() >= std::max(260, effMinH)
+                    && !isWineInfraWindow(w, infraPids) && !isSplashWindow(w)) {
+                    hasFullMainWin = true;
+                    break;
+                }
+                if (recoveryDlg.windowId == 0 && isOfficeRecoveryDialog(w)) {
+                    recoveryDlg = w;
+                }
+            }
+            if (!hasFullMainWin && recoveryDlg.windowId != 0) {
+                ++safeModeDismissAttempts;
+                const QImage dlgShot = recorder.captureRootEvidenceFrame(recoveryDlg.windowId);
+                const QString ev = recorder.saveScreenshot(
+                    QStringLiteral("base02_attempt%1_safemode_%2").arg(attempt).arg(safeModeDismissAttempts), dlgShot);
+                if (!ev.isEmpty()) {
+                    sr.evidencePaths.append(ev);
+                    ctx.caseEvidence.append(ev);
+                }
+                recorder.recordEvent(
+                    QStringLiteral("lifecycle"), ctx.caseId, step.id,
+                    QStringLiteral("RECOVERY_SAFE_MODE_DIALOG"), QStringLiteral("RECOVERY_SAFE_MODE_DIALOG"),
+                    QStringLiteral("Detected Office Safe Mode / recovery dialog '%1' (%2x%3); sending 'N' to launch normal mode")
+                        .arg(recoveryDlg.title).arg(recoveryDlg.geometry.width()).arg(recoveryDlg.geometry.height()),
+                    ev);
+                (void)session.display()->activateWindow(recoveryDlg.windowId);
+                QThread::msleep(100);
+                (void)session.display()->sendKeyCombo({QStringLiteral("N")}, recoveryDlg.windowId, session.options().cancelFlag);
+                QThread::msleep(350);
+                continue;
+            }
+        }
+
         bool sawSplashThisTick = false;
         bool hadBlankOnlyThisTick = false;
         const WindowCandidateEval best = selectBestWindowCandidate(
             wins, infraPids, bizPids, session.display(),
-            1, 1, excludeSplash, &sawSplashThisTick, &hadBlankOnlyThisTick);
+            effMinW, effMinH, excludeSplash, &sawSplashThisTick, &hadBlankOnlyThisTick);
 
         if (sawSplashThisTick) {
             session.sawSplashWindow = true;
         }
-        if (best.valid) {
+        if (best.valid && best.meetsSize) {
             const qint64 mapElapsed = session.launchAttemptTimer.isValid()
                 ? session.launchAttemptTimer.elapsed()
                 : stepTimer.elapsed();
@@ -718,9 +781,12 @@ StepResult GuiLifecycle::assertWindowReady(const StepSpec &step,
     sr.action = step.action;
     sr.isAssertion = true;
 
-    // Strictly read min_width, min_height, timeout_ms from the frozen StepSpec (R1)!
-    const int minWidth = step.params.value(QLatin1String("min_width")).toInt(100);
-    const int minHeight = step.params.value(QLatin1String("min_height")).toInt(80);
+    // Strictly read min_width, min_height, timeout_ms from the frozen StepSpec (R1),
+    // tightened by profile-declared min_main_width/min_main_height (e.g. 420x260 for Office)!
+    const int minWidth = std::max(step.params.value(QLatin1String("min_width")).toInt(100),
+                                  session.result().plan.thresholds.minMainWidth);
+    const int minHeight = std::max(step.params.value(QLatin1String("min_height")).toInt(80),
+                                   session.result().plan.thresholds.minMainHeight);
     const int rawTimeoutMs = step.params.value(QLatin1String("timeout_ms")).toInt(5000);
     // F3: Continuous stability window requirement (default 0 for fast legacy mocks, 3000ms for Office, overridable via CLI/GUI)
     const int stableWindowMs = session.resolvedStableWindowMs();
@@ -990,6 +1056,39 @@ StepResult GuiLifecycle::requestGracefulExit(const StepSpec &step,
             return sr;
         }
     } else {
+        // Before activating mainWindow for graceful close, dismiss any lingering harmless modal dialog
+        // opened by an earlier test case (e.g. "Excel 选项" / "保护工作表") that disables mainWindow in Win32.
+        // Never dismiss Wine crash dialogs or save-changes prompts here.
+        for (int mTry = 0; mTry < 2 && !session.isCancelled(); ++mTry) {
+            const quint64 actId = display->activeWindow();
+            if (actId == 0 || actId == session.mainWindow.windowId) break;
+            WindowInfo actWin;
+            bool foundAct = false;
+            for (const WindowInfo &w : display->listWindows()) {
+                if (w.windowId == actId) {
+                    actWin = w;
+                    foundAct = true;
+                    break;
+                }
+            }
+            if (!foundAct) break;
+            if (StateKeeper::isWineCrashDialogWindow(actWin) || StateKeeper::isSaveChangesDialogWindow(actWin)) {
+                break;
+            }
+            const DialogObservation dob = StateKeeper::inspectDialogNonMasking(
+                actWin, QString(), QString(), session.lastExecutedAction, 1000, StateSignatures{});
+            if (dob.reasonCode == QLatin1String("UNEXPECTED_APP_ERROR_DIALOG")
+                || dob.reasonCode == QLatin1String("UNEXPECTED_ENV_DIALOG")) {
+                break;
+            }
+            if (mTry == 0) {
+                (void)display->sendKeyCombo({QStringLiteral("Escape")}, actId, session.options().cancelFlag);
+                QThread::msleep(160);
+            } else {
+                (void)display->closeWindow(actId);
+                QThread::msleep(200);
+            }
+        }
         if (!display->activateWindow(session.mainWindow.windowId)) {
             sr.durationMs = t.elapsed();
             sr.outcome = StepOutcome::Blocked;

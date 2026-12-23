@@ -60,7 +60,8 @@ QJsonObject ExplorationSummary::toJson() const {
 ExplorationSummary HighIntensityExplorer::explore(RunSession &session,
                                                   RunRecorder &recorder,
                                                   const CaseExecutor &caseExecutor,
-                                                  AiGateway &aiGateway) {
+                                                  AiGateway &aiGateway,
+                                                  ProgressCallback progressCb) {
     ExplorationSummary summary;
     summary.ran = true;
     summary.maxDepth = aiGateway.config().maxExploreDepth;
@@ -89,15 +90,18 @@ ExplorationSummary HighIntensityExplorer::explore(RunSession &session,
         crawlOpts.maxExecuteCases = std::max(0, aiGateway.config().maxExecDynamicCases);
         crawlOpts.useAiComboAugment = aiGateway.config().enabled;
 
-        auto progressCb = [&](int pct, const QString &detail) {
-            if (session.options().callbacks.onProgress) {
-                const int mapped = 62 + (std::clamp(pct, 0, 100) * 20) / 100;
+        auto crawlProgressCb = [&](int pct, const QString &detail) {
+            const int clamped = std::clamp(pct, 0, 100);
+            if (progressCb) {
+                progressCb(clamped, detail);
+            } else if (session.options().callbacks.onProgress) {
+                const int mapped = 84 + (clamped * 10) / 100;
                 session.options().callbacks.onProgress(mapped, QStringLiteral("ai_explore"), detail);
             }
         };
 
         const DeepCrawlResult crawl = DeepUiCrawler::crawlAndAuthor(
-            session, recorder, caseExecutor, &aiGateway, crawlOpts, progressCb);
+            session, recorder, caseExecutor, &aiGateway, crawlOpts, crawlProgressCb);
 
         summary.deepUiCrawlRan = true;
         summary.maxDepth = crawlOpts.maxCrawlDepth;

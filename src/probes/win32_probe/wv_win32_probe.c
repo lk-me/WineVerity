@@ -289,28 +289,78 @@ static const char *infer_control_role(const wchar_t *cls, LONG style, BOOL *expa
     return "control";
 }
 
+static BOOL is_skip_login_phrase(const wchar_t *text) {
+    if (!text || !text[0]) return FALSE;
+    static const wchar_t *kSkip[] = {
+        L"\u6682\u4e0d\u767b\u5f55", /* 暂不登录 */
+        L"\u8df3\u8fc7\u767b\u5f55", /* 跳过登录 */
+        L"\u7a0d\u540e\u767b\u5f55", /* 稍后登录 */
+        L"\u4ee5\u540e\u767b\u5f55", /* 以后登录 */
+        L"\u4e0d\u767b\u5f55",       /* 不登录 */
+        L"\u514d\u767b\u5f55",       /* 免登录 */
+        L"\u672a\u767b\u5f55",       /* 未登录 */
+        L"\u4ee5\u540e\u518d\u8bf4", /* 以后再说 */
+        L"not now", L"skip sign in", L"skip login",
+        L"continue without signing in", L"stay signed out", L"maybe later"
+    };
+    for (size_t i = 0; i < sizeof(kSkip) / sizeof(kSkip[0]); ++i) {
+        if (contains_ci(text, kSkip[i])) return TRUE;
+    }
+    return FALSE;
+}
+
 static BOOL is_sensitive_control(const wchar_t *cls, const wchar_t *text, LONG style) {
-    if (cls && (_wcsicmp(cls, L"EDIT") == 0 || contains_ci(cls, L"RICHEDIT")) && ((style & ES_PASSWORD) != 0)) {
+    const BOOL is_edit = cls && (_wcsicmp(cls, L"EDIT") == 0 || contains_ci(cls, L"RICHEDIT"));
+    if (is_edit && ((style & ES_PASSWORD) != 0)) {
         return TRUE;
     }
-    static const wchar_t *kSensitive[] = {
+    static const wchar_t *kStrictSensitive[] = {
         L"password", L"passwd", L"secret", L"token", L"captcha", L"otp",
-        L"sign in", L"log in", L"login", L"cvv", L"credit card",
-        L"\u5bc6\u7801", L"\u9a8c\u8bc1\u7801", L"\u767b\u5f55", L"\u652f\u4ed8", L"\u94f6\u884c\u5361"
+        L"cvv", L"credit card",
+        L"\u5bc6\u7801",             /* 密码 */
+        L"\u9a8c\u8bc1\u7801",       /* 验证码 */
+        L"\u626b\u7801\u767b\u5f55", /* 扫码登录 */
+        L"\u5fae\u4fe1\u626b\u7801", /* 微信扫码 */
+        L"\u652f\u4ed8",             /* 支付 */
+        L"\u94f6\u884c\u5361"        /* 银行卡 */
     };
-    for (size_t i = 0; i < sizeof(kSensitive) / sizeof(kSensitive[0]); ++i) {
-        if (contains_ci(text, kSensitive[i])) return TRUE;
+    for (size_t i = 0; i < sizeof(kStrictSensitive) / sizeof(kStrictSensitive[0]); ++i) {
+        if (contains_ci(text, kStrictSensitive[i])) return TRUE;
+    }
+    if (is_edit) {
+        static const wchar_t *kEditLogin[] = {
+            L"sign in", L"log in", L"login", L"account",
+            L"\u8d26\u53f7", /* 账号 */
+            L"\u767b\u5f55"  /* 登录 */
+        };
+        for (size_t i = 0; i < sizeof(kEditLogin) / sizeof(kEditLogin[0]); ++i) {
+            if (contains_ci(text, kEditLogin[i])) return TRUE;
+        }
     }
     return FALSE;
 }
 
 static BOOL is_destructive_control(const wchar_t *text) {
+    if (is_skip_login_phrase(text)) {
+        static const wchar_t *kHardDestructive[] = {
+            L"delete", L"format", L"erase", L"wipe", L"uninstall", L"destroy",
+            L"pay", L"purchase", L"transfer",
+            L"\u5220\u9664", L"\u6e05\u7a7a", L"\u683c\u5f0f\u5316",
+            L"\u5378\u8f7d", L"\u4ed8\u6b3e", L"\u8d2d\u4e70"
+        };
+        for (size_t i = 0; i < sizeof(kHardDestructive) / sizeof(kHardDestructive[0]); ++i) {
+            if (contains_ci(text, kHardDestructive[i])) return TRUE;
+        }
+        return FALSE;
+    }
     static const wchar_t *kDestructive[] = {
         L"delete", L"remove", L"format", L"erase", L"wipe", L"reset",
-        L"uninstall", L"destroy", L"logout", L"sign out", L"close", L"exit",
+        L"uninstall", L"destroy", L"logout", L"sign out",
+        L"sign in", L"log in", L"login", L"close", L"exit",
         L"send", L"pay", L"purchase", L"transfer",
         L"\u5220\u9664", L"\u6e05\u7a7a", L"\u683c\u5f0f\u5316", L"\u5378\u8f7d",
-        L"\u6ce8\u9500", L"\u5173\u95ed", L"\u9000\u51fa", L"\u53d1\u9001", L"\u4ed8\u6b3e", L"\u8d2d\u4e70"
+        L"\u6ce8\u9500", L"\u7acb\u5373\u767b\u5f55", L"\u767b\u5f55",
+        L"\u5173\u95ed", L"\u9000\u51fa", L"\u53d1\u9001", L"\u4ed8\u6b3e", L"\u8d2d\u4e70"
     };
     for (size_t i = 0; i < sizeof(kDestructive) / sizeof(kDestructive[0]); ++i) {
         if (contains_ci(text, kDestructive[i])) return TRUE;
@@ -726,6 +776,11 @@ static void enum_msaa_recursive(HWND top_hwnd,
     free(children);
 }
 
+static BOOL is_running_under_wine(void) {
+    HMODULE hntdll = GetModuleHandleW(L"ntdll.dll");
+    return (hntdll != NULL && GetProcAddress(hntdll, "wine_get_version") != NULL) ? TRUE : FALSE;
+}
+
 static void probe_msaa_window(HWND hwnd, WindowItem *win) {
     if (!g_pfnAccFromWin || !win) return;
     IAccessible *root = NULL;
@@ -777,8 +832,13 @@ static BOOL CALLBACK enum_top_proc(HWND hwnd, LPARAM lparam) {
         enum_menu_recursive(hwnd, hmenu, L"", 1, win, &visited);
     }
 
-    /* Layer 3: MSAA (oleacc.dll) recursive tree with strict 2000ms budget & hang guard */
-    {
+    /* Layer 3: MSAA (oleacc.dll) recursive tree with strict 2000ms budget & hang guard.
+     * NOTE: Under Wine, cross-process AccessibleObjectFromWindow (WM_GETOBJECT) into apps hosting
+     * RichEdit20 / Office NetUIHWND triggers Wine's unimplemented oleacc.dll!CreateStdAccessibleProxyW
+     * stub and crashes the target application process (e.g. Excel 2024 on Wine 11.16 WOW64).
+     * Keep Layer 1 (HWND) + Layer 2 (HMENU) active on Wine and rely on crash-free OCR/KeyTips/SoM
+     * for owner-drawn Ribbons; only run cross-process MSAA on native Windows! */
+    if (!is_running_under_wine()) {
         DWORD start_tick = GetTickCount();
         DWORD_PTR ping_res = 0;
         if (SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, &ping_res) != 0) {

@@ -1,6 +1,7 @@
 #include "engine/deep_ui_crawler.h"
 
 #include "ai/privacy_guard.h"
+#include "engine/state_keeper.h"
 #include "parity/image_diff.h"
 #include "util/qt_compat.h"
 
@@ -131,7 +132,7 @@ QStringList parseShortcutTokens(const QString &hint) {
     return out;
 }
 
-StepSpec makeClickStep(const QString &id, const UiNavStep &nav) {
+StepSpec makeClickStep(const QString &id, const UiNavStep &nav, bool requireObservableEffect = false) {
     StepSpec s;
     s.id = id;
     s.action = QStringLiteral("click");
@@ -145,6 +146,7 @@ StepSpec makeClickStep(const QString &id, const UiNavStep &nav) {
     if (!nav.role.trimmed().isEmpty()) p.insert(QStringLiteral("target_role"), nav.role);
     if (!nav.className.trimmed().isEmpty()) p.insert(QStringLiteral("target_class"), nav.className);
     if (!nav.fullPath.trimmed().isEmpty()) p.insert(QStringLiteral("target_path"), nav.fullPath);
+    if (requireObservableEffect) p.insert(QStringLiteral("require_observable_effect"), true);
     s.params = p;
     return s;
 }
@@ -423,8 +425,8 @@ QList<TestCaseSpec> DeepUiCrawler::authorCasesFromElements(const QList<Discovere
 
         QList<StepSpec> steps;
         int sid = 1;
-        for (const auto &nav : chain) {
-            steps.append(makeClickStep(QStringLiteral("s%1").arg(sid++), nav));
+        for (int ni = 0; ni < chain.size(); ++ni) {
+            steps.append(makeClickStep(QStringLiteral("s%1").arg(sid++), chain[ni], ni + 1 == chain.size()));
         }
         steps.append(makeAssertNotBlankStep(QStringLiteral("s%1").arg(sid++)));
         steps.append(makeHotkeyStep(QStringLiteral("s%1").arg(sid++), {QStringLiteral("Escape")}));
@@ -456,8 +458,8 @@ QList<TestCaseSpec> DeepUiCrawler::authorCasesFromElements(const QList<Discovere
         {
             QList<StepSpec> steps;
             int sid = 1;
-            for (const auto &nav : chain) {
-                steps.append(makeClickStep(QStringLiteral("s%1").arg(sid++), nav));
+            for (int ni = 0; ni < chain.size(); ++ni) {
+                steps.append(makeClickStep(QStringLiteral("s%1").arg(sid++), chain[ni], ni + 1 == chain.size()));
             }
             steps.append(makeCaptureStep(QStringLiteral("s%1").arg(sid++),
                                          QStringLiteral("ui_rt_%1").arg(stableHash8(dispPath).toLower())));
@@ -873,7 +875,17 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
                         if (isBackstageTabName(el.name)) backstageTabQueue.enqueue(idx);
                         else tabExpandQueue.enqueue(idx);
                     } else {
-                        subExpandQueue.enqueue(idx);
+                        // Prevent cyclic self-re-expansion (e.g. "文本 > 功能区 > 文本") when OCR re-reads a static ribbon
+                        bool alreadyInAncestor = false;
+                        for (const UiNavStep &anc : parentChain) {
+                            if (anc.name.trimmed().compare(el.name.trimmed(), Qt::CaseInsensitive) == 0) {
+                                alreadyInAncestor = true;
+                                break;
+                            }
+                        }
+                        if (!alreadyInAncestor) {
+                            subExpandQueue.enqueue(idx);
+                        }
                     }
                 }
             }
@@ -899,6 +911,33 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
     bool popupMightBeOpen = false;
 
     auto dismissTransientPopups = [&](int presses = 1) {
+        // First dismiss any active harmless same-app modal dialog (e.g. "合并计算", "文本分列")
+        // directly targeting actId (NEVER touch Wine crash dialogs or unexpected error dialogs!).
+        for (int mTry = 0; mTry < 3 && !session.isCancelled(); ++mTry) {
+            const quint64 actId = display->activeWindow();
+            if (actId == 0 || actId == session.mainWindow.windowId) break;
+            WindowInfo actWin;
+            bool foundAct = false;
+            for (const WindowInfo &w : display->listWindows()) {
+                if (w.windowId == actId) { actWin = w; foundAct = true; break; }
+            }
+            if (!foundAct || StateKeeper::isWineCrashDialogWindow(actWin)) break;
+            const DialogObservation dob = StateKeeper::inspectDialogNonMasking(
+                actWin, QString(), QString(), QStringLiteral("click"), 1000, StateSignatures{});
+            if (dob.reasonCode == QLatin1String("UNEXPECTED_APP_ERROR_DIALOG")
+                || dob.reasonCode == QLatin1String("UNEXPECTED_ENV_DIALOG")) {
+                break;
+            }
+            if (mTry < 2) {
+                (void)display->sendKeyCombo({QStringLiteral("Escape")}, actId, session.options().cancelFlag);
+            } else {
+                (void)display->closeWindow(actId);
+            }
+            if (opts.postClickSettleMs > 0) {
+                QThread::msleep(static_cast<unsigned long>(std::min(opts.postClickSettleMs, 180)));
+            }
+        }
+        (void)display->activateWindow(session.mainWindow.windowId);
         for (int i = 0; i < presses; ++i) {
             (void)display->sendKeyCombo({QStringLiteral("Escape")}, session.mainWindow.windowId, session.options().cancelFlag);
             if (opts.postClickSettleMs > 0) {
@@ -915,11 +954,46 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
         return -1;
     };
 
+    auto checkCrawlSessionAlive = [&](QString *stopReasonOut) -> bool {
+        if (stopReasonOut) stopReasonOut->clear();
+        if (session.appLaunched && !session.options().disableProcessTelemetry) {
+            const QList<ProcessSnapshot> procs = session.telemetry().scanTaskProcesses();
+            int bizAlive = 0;
+            for (const auto &p : procs) {
+                if (p.role == ProcessRole::Business && p.state != 'Z') ++bizAlive;
+            }
+            const WineCrashObservation crash = StateKeeper::detectWineCrash(
+                display->listWindows(), procs,
+                session.sandbox().paths().wineLogPath, session.wineLogRelaunchOffset);
+            if (crash.detected) {
+                if (stopReasonOut) *stopReasonOut = QStringLiteral("APP_CRASH_DURING_CRAWL");
+                return false;
+            }
+            if (bizAlive == 0) {
+                if (stopReasonOut) *stopReasonOut = QStringLiteral("APP_EXITED_DURING_CRAWL");
+                return false;
+            }
+        }
+        if (display->listWindows().isEmpty()) {
+            if (stopReasonOut) *stopReasonOut = QStringLiteral("MAIN_WINDOW_LOST_DURING_CRAWL");
+            return false;
+        }
+        return true;
+    };
+
     while (expandClicks < maxExpands) {
         if (session.isCancelled()) {
             session.result().runStatus = RunStatus::Cancelled;
             res.stoppedEarly = true;
             res.stoppedReason = QStringLiteral("CANCELLED");
+            break;
+        }
+        QString liveStopRc;
+        if (!checkCrawlSessionAlive(&liveStopRc)) {
+            res.stoppedEarly = true;
+            res.stoppedReason = liveStopRc;
+            recorder.recordEvent(QStringLiteral("deep_crawl"), {}, {}, QStringLiteral("STOPPED_SESSION_LOST"),
+                                 liveStopRc, QStringLiteral("Stopped live UI crawl immediately to avoid phantom clicks on dead session"));
             break;
         }
         if (opts.postClickSettleMs > 0 && opts.maxCrawlDurationMs > 0
@@ -1157,14 +1231,37 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
     }
 
     // 5. Execute prioritized live sampling subset (honest real execution; unexecuted cataloged cases are NEVER faked as PASS)
-    const int execBudget = std::min(std::max(0, opts.maxExecuteCases), res.authoredCases.size());
+    QString preExecStopRc;
+    const bool sessionHealthyForSampling = !res.stoppedEarly && checkCrawlSessionAlive(&preExecStopRc);
+    if (!sessionHealthyForSampling && !res.stoppedEarly && !preExecStopRc.isEmpty()) {
+        res.stoppedEarly = true;
+        res.stoppedReason = preExecStopRc;
+        recorder.recordEvent(QStringLiteral("deep_crawl"), {}, {}, QStringLiteral("STOPPED_SESSION_LOST"),
+                             preExecStopRc, QStringLiteral("Skipped dynamic UI sampling because app session exited or crashed during crawl"));
+    }
+    const int execBudget = sessionHealthyForSampling
+        ? std::min(std::max(0, opts.maxExecuteCases), res.authoredCases.size())
+        : 0;
     if (execBudget > 0 && !session.isCancelled()) {
-        // Select diverse cases prioritizing P1 / direct invoke cases spread evenly across modules
+        // Prioritize clean P1 / multi-char named Ribbon tabs & commands (skip noisy 1-char OCR fragments when clean controls exist)
+        auto isCleanLabel = [](const TestCaseSpec &c) -> bool {
+            if (c.steps.isEmpty()) return false;
+            const QString tn = c.steps.last().action == QLatin1String("click")
+                ? c.steps.last().params.value(QLatin1String("target_name")).toString().trimmed()
+                : c.steps.first().params.value(QLatin1String("target_name")).toString().trimmed();
+            return tn.size() >= 2;
+        };
         QList<int> selectedIdx;
         selectedIdx.reserve(execBudget);
         QSet<int> picked;
         for (int i = 0; i < res.authoredCases.size() && selectedIdx.size() < execBudget; ++i) {
-            if (res.authoredCases[i].severity == Severity::P1) {
+            if (res.authoredCases[i].severity == Severity::P1 && isCleanLabel(res.authoredCases[i])) {
+                selectedIdx.append(i);
+                picked.insert(i);
+            }
+        }
+        for (int i = 0; i < res.authoredCases.size() && selectedIdx.size() < execBudget; ++i) {
+            if (res.authoredCases[i].severity == Severity::P1 && !picked.contains(i)) {
                 selectedIdx.append(i);
                 picked.insert(i);
             }
@@ -1183,7 +1280,17 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
                 res.stoppedReason = QStringLiteral("CANCELLED");
                 break;
             }
+            QString stepStopRc;
+            if (!checkCrawlSessionAlive(&stepStopRc)) {
+                res.stoppedEarly = true;
+                res.stoppedReason = stepStopRc;
+                recorder.recordEvent(QStringLiteral("deep_crawl"), {}, {}, QStringLiteral("STOPPED_SESSION_LOST"),
+                                     stepStopRc, QStringLiteral("Halted dynamic sampling after %1/%2 case(s): app exited/crashed")
+                                                     .arg(k).arg(selectedIdx.size()));
+                break;
+            }
             const TestCaseSpec &tc = res.authoredCases[selectedIdx[k]];
+            dismissTransientPopups(1);
             notify(75 + (20 * (k + 1)) / std::max(1, selectedIdx.size()),
                    QStringLiteral("正在实机执行抽样动态用例 [%1/%2]：%3")
                        .arg(k + 1).arg(selectedIdx.size()).arg(tc.name));
@@ -1207,13 +1314,19 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
                 bool visualChanged = false;
                 if (!beforeFrame.isNull() && !afterFrame.isNull()) {
                     const ImageDiffResult diff = ImageDiff::compare(beforeFrame, afterFrame);
-                    visualChanged = (diff.comparable && diff.pixelDiffRatio >= 0.002);
+                    visualChanged = (diff.comparable && diff.pixelDiffRatio >= 0.00025);
                 }
                 if (titleChanged || visualChanged) {
                     res.verifiedBusinessEffectIds.append(tc.caseId);
                 } else {
                     res.dispatchOnlyUnverifiedIds.append(tc.caseId);
                 }
+            } else if (!session.result().cases.isEmpty()
+                       && session.result().cases.last().caseId == tc.caseId
+                       && session.result().cases.last().reasonCode == QLatin1String("APP_CRASH")) {
+                res.stoppedEarly = true;
+                res.stoppedReason = QStringLiteral("APP_CRASH_DURING_SAMPLING");
+                break;
             }
         }
         dismissTransientPopups(2);

@@ -73,6 +73,8 @@ ProfileThresholds parseThresholds(const QJsonObject &obj) {
     if (obj.contains(QLatin1String("memory_min_samples"))) t.memoryMinSamples = obj.value(QLatin1String("memory_min_samples")).toInt(t.memoryMinSamples);
     if (obj.contains(QLatin1String("stable_window_ms"))) t.stableWindowMs = std::max(0, obj.value(QLatin1String("stable_window_ms")).toInt(t.stableWindowMs));
     if (obj.contains(QLatin1String("max_auto_relaunch"))) t.maxAutoRelaunch = std::max(0, obj.value(QLatin1String("max_auto_relaunch")).toInt(t.maxAutoRelaunch));
+    if (obj.contains(QLatin1String("min_main_width"))) t.minMainWidth = std::max(0, obj.value(QLatin1String("min_main_width")).toInt(t.minMainWidth));
+    if (obj.contains(QLatin1String("min_main_height"))) t.minMainHeight = std::max(0, obj.value(QLatin1String("min_main_height")).toInt(t.minMainHeight));
     return t;
 }
 
@@ -137,7 +139,7 @@ QJsonObject TestCaseSpec::toJson() const {
 }
 
 QJsonObject ProfileThresholds::toJson() const {
-    return QJsonObject{
+    QJsonObject o{
         {"ready_timeout_ms", readyTimeoutMs},
         {"cross_arch_ready_timeout_ms", crossArchReadyTimeoutMs},
         {"graceful_exit_timeout_ms", gracefulExitTimeoutMs},
@@ -151,6 +153,9 @@ QJsonObject ProfileThresholds::toJson() const {
         {"stable_window_ms", stableWindowMs},
         {"max_auto_relaunch", maxAutoRelaunch},
     };
+    if (minMainWidth > 0) o.insert(QStringLiteral("min_main_width"), minMainWidth);
+    if (minMainHeight > 0) o.insert(QStringLiteral("min_main_height"), minMainHeight);
+    return o;
 }
 
 QJsonObject TestPlan::toJson() const {
@@ -927,22 +932,49 @@ DynamicPlanResolution PlanCompiler::resolveDynamicPlan(const TestPlan &staticPla
 
     auto hasKeytipMatch = [&](const QString &path, const QString &name) -> bool {
         if (!caps.keytipsAvailable || ktBindings.isEmpty()) return false;
-        if (!path.isEmpty() && ktBindings.contains(path)) return true;
-        if (!name.isEmpty() && ktBindings.contains(name)) return true;
-        // Case-insensitive match
-        for (auto it = ktBindings.constBegin(); it != ktBindings.constEnd(); ++it) {
-            if (!path.isEmpty() && it.key().compare(path, Qt::CaseInsensitive) == 0) return true;
-            if (!name.isEmpty() && it.key().compare(name, Qt::CaseInsensitive) == 0) return true;
+        auto matchKey = [&](const QString &k) -> bool {
+            if (k.isEmpty()) return false;
+            if (ktBindings.contains(k)) return true;
+            for (auto it = ktBindings.constBegin(); it != ktBindings.constEnd(); ++it) {
+                if (it.key().compare(k, Qt::CaseInsensitive) == 0) return true;
+            }
+            return false;
+        };
+        if (matchKey(path)) return true;
+        // 3+ level path collapse: "开始 > 字体 > 边框" -> "开始 > 边框" (matches LocatorChain::lookupKeyTipSequence)
+        if (path.contains(QLatin1Char('>'))) {
+            const QString firstSeg = path.section(QLatin1Char('>'), 0, 0).trimmed();
+            const QString lastSeg = path.section(QLatin1Char('>'), -1).trimmed();
+            if (!firstSeg.isEmpty() && !lastSeg.isEmpty() && firstSeg != lastSeg) {
+                if (matchKey(firstSeg + QStringLiteral(" > ") + lastSeg)) return true;
+            }
+            if (!lastSeg.isEmpty() && matchKey(lastSeg)) return true;
         }
+        if (matchKey(name)) return true;
         return false;
     };
 
-    auto hasOcrMatch = [&](const QString &name) -> bool {
-        if (!caps.offlineOcrAvailable || name.trimmed().isEmpty()) return false;
+    auto hasOcrMatch = [&](const QString &path, const QString &name) -> bool {
+        if (!caps.offlineOcrAvailable) return false;
         if (ocrLowerSet.isEmpty()) return false;
-        const QString nLow = name.trimmed().toLower();
-        for (const QString &lbl : ocrLowerSet) {
-            if (lbl == nLow || lbl.contains(nLow)) return true;
+        auto matchToken = [&](const QString &tok) -> bool {
+            const QString tLow = tok.trimmed().toLower();
+            if (tLow.isEmpty()) return false;
+            for (const QString &lbl : ocrLowerSet) {
+                if (lbl == tLow || lbl.contains(tLow)) return true;
+            }
+            return false;
+        };
+        if (matchToken(name)) return true;
+        // U4 parent-tab path walking: if parent Ribbon tab (e.g. "插入" or "页面布局"->"页面") is visible via OCR,
+        // LocatorChain can walk to that tab first and locate the leaf!
+        if (path.contains(QLatin1Char('>'))) {
+            const QString firstSeg = path.section(QLatin1Char('>'), 0, 0).trimmed();
+            if (matchToken(firstSeg)) return true;
+            if ((firstSeg == QStringLiteral("页面布局") || firstSeg == QStringLiteral("布局"))
+                && matchToken(QStringLiteral("页面"))) {
+                return true;
+            }
         }
         return false;
     };
@@ -995,7 +1027,7 @@ DynamicPlanResolution PlanCompiler::resolveDynamicPlan(const TestPlan &staticPla
             const bool locatable =
                 caps.controlTreeUsable
                 || hasKeytipMatch(targetPath, targetName)
-                || hasOcrMatch(targetName)
+                || hasOcrMatch(targetPath, targetName)
                 || (caps.visionModelAvailable && caps.somAvailable);
             if (!locatable) {
                 unlocatableClick = true;

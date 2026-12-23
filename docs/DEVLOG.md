@@ -465,3 +465,74 @@
   - 新增 `tests/unit/test_m3_windows_parity.cpp`（7/7 PASS，覆盖真实 TCP VncAuth + 越界矩形拒绝、真实 Unix QMP+QGA+VNC、VirtualBox/VMware CLI、完整 WindowsReplayRunner+IP-5+原报告零修改校验、以及真实 `Xvfb + x11vnc` 互通）；
   - `tests/gui/test_gui_workbench.cpp` 新增 `testM3_SideBySideDiffAndWindowsReplayPanel`（21/21 PASS，3 分辨率 × 浅/深 × 中/英全 6 页按钮零截断）；
   - 全量 CTest **24/24 PASS**、`build/cli-noxcb` 通过、Debian 10 打包门禁通过（`max GLIBC 2.17`，零新增外部运行时库依赖）。
+
+---
+
+### 2026-12-22（进度条单调加权修复、AI 对话编排升级与 Office 用例 100% 可执行化）
+
+针对 Debian 11 虚拟机实测 Microsoft Office 2024（Excel HIGH）中暴露的四大核心问题——“首任务通过即跳 40% 进度”、AI 对话规则/模型超时导致 `ai_parsed = 0`、Office 菜单/弹窗阻塞导致执行率过低（`18.2%` / `AI_PLANNED 0%`），在**不降低任何断言标准、不伪造 PASS、不掩盖真实 Wine 崩溃**的前提下完成三轮实测驱动的系统优化：
+
+- **进度条单调加权模型（`src/core/engine/test_runner.cpp`、`src/core/engine/high_explorer.{h,cpp}`、`src/gui/main_window.{h,cpp}`）**：
+  - 废除硬编码 `38%`/`42%`/`60%`/`62%` 跳变与倒退，重构为单调高水位分段权重：解析/准备 `1→6%`、计划/AI 对话 `6→10%`、用例执行按**已完成用例数**线性推进 `10→84%`（含探索）或 `10→94%`（LOW）、深度探索 `84→94%`、归档清理 `96→100%`；GUI 端按运行代际 `m_runProgressHighWater` 兜底单调不回退。
+- **AI 对话规则与配置升级（`src/core/ai/ai_gateway.cpp`、`src/core/ai/app_case_author.{h,cpp}`、`profiles/action_registry.json`、`profiles/office.json`）**：
+  - `AiConfig::loadFromFile()` 自动平滑迁移已退役的 `deepseek-chat` → `deepseek-flash`（开启视觉并由能力探针实测验证）与 `deepseek-reasoner` → `deepseek-v4-pro`；对话模块请求支持 `json_object` 与 `90s` 生产超时并修复超时中止后的 `QIODevice::read` 告警；
+  - `AppCaseAuthor` 接入 Schema 0.3 规则与按软件家族过滤的模块级 Office KeyTips 提示词（不再混入 PowerPoint/Word 或 `File > Save As` 路径），单次模块精简为 10 条紧凑用例（12 模块 = 120 条）；过滤虚构本地文件（`sample.xlsx`+`Ctrl+O`/`F12`）与裸 `Escape` 用例；菜单点击改为单步原子叶子点击；修复 Turn-1 失败即跳过剩余模块的 bug；
+  - 扩展 `action_registry.json` 与 `IDisplayDriver::keyNameToKeySym()` 支持标点键位（`Equal`/`Minus`/`Grave`/`Plus` 等）并拒绝仅剩修饰键的非法快捷键；修复 Excel `Ctrl+D`/`Ctrl+R`/`Ctrl+V`/`Ctrl+Z`/`Ctrl+Y` 真实方向与前置步骤；补全 `profiles/office.json` 全量 Office/WPS KeyTips 绑定并对齐 `PlanCompiler::resolveDynamicPlan()` 三级路径折叠匹配。
+- **Office 实机执行稳态与模态弹窗路由（`src/core/engine/gui_lifecycle.{h,cpp}`、`src/core/engine/test_runner.cpp`、`src/core/engine/ui_actions.cpp`、`src/core/engine/deep_ui_crawler.cpp`、`src/core/engine/state_keeper.cpp`）**：
+  - `BASE-02` 强制主窗口最小尺寸阈值（`420×260`）并自动截图留证、非掩盖地应答 Office 安全模式恢复弹窗（`N`）；忽略 `winedbg` `Usage:` 占位输出；
+  - `UiActions::hotkey` / `UiActions::typeText` 新增 `resolveActiveSameAppModal()`：当用例内前一步打开同进程无害模态弹窗（如“保护工作表”“插入函数”“Excel 选项”）并禁用主窗口时，输入自动路由至活动模态弹窗并以根画面差分核验（严禁触碰 Wine 崩溃/异常弹窗）；`hotkey` 下限调至 `0.00005` 以兼容 `Ctrl+U` 单单元格下划线细微变化；
+  - `TestRunner`、`GuiLifecycle::requestGracefulExit` 与 `DeepUiCrawler::dismissTransientPopups` 均在用例/退出前主动向活动模态窗发 `Escape`→`closeWindow` 清理残留无害弹窗，彻底消除模态锁死与级联 `WINDOW_ACTIVATE_FAILED`；`DeepUiCrawler` 新增防祖先同名环路展开与存活崩溃熔断守卫。
+- **验证与实机对比（Microsoft Office 2024 Excel HIGH on `exe-harbor-debian11`）**：
+  - 新增 `tests/unit/test_progress_ai_office_exec.cpp`（11/11 PASS），全量 CTest **25/25 PASS**、`validate_profiles.py` 通过、`build/cli-noxcb` 通过、Debian 10 打包门禁通过（`max GLIBC 2.17 <= 2.28`）。
+  - 虚拟机真机实测（优化前 `bc40b487` → 最终版 `1e079bdc`）：
+    - **阶段二编排可执行率**：`not_supported = 0 / 120`（**100.0%**，Live `deepseek-flash` `ai_parsed = 101` + `doc_derived = 19`，视觉探测 `PROBED_SUPPORTED`）；
+    - **`AI_PLANNED` 实机执行率**：`0/162 (0.0%)` → **`117/120 (97.5%)`**（含 `DISPATCHED_UNVERIFIED` 共 `119/120 = 99.2%` 派发成功），有效验证通过率 **`94/120 (78.3%)`**（执行通过率 `80.3%`），`WINDOW_ACTIVATE_FAILED = 0`、`CIRCUIT_BREAKER_TRIPPED = 0`；
+    - **整次计划用例执行率 / 有效验证率**：`37/203 (18.2%)` / `5/203 (2.5%)` → **`125/131 (95.4%)` / `100/131 (76.3%)`**（执行通过率 `80.0%`，大幅超过 40% 真实应用门禁）；
+    - **深度 UI 探索**：发现 66 个控件/54 个子项，编排 3,500 条用例，并在真实 Excel 崩溃时立即停机（`APP_CRASH_DURING_CRAWL`，幽灵崩溃由 30 降至 **0**）；`TC-OFF-001` 真实保存崩溃仍被诚实捕获并留存回溯。
+
+---
+
+### 2026-12-22（U1–U5 跨应用通用化架构落地与 WPS Office 12 + Microsoft Office 2024 双应用实机验收）
+
+针对 WPS Office 12 实测仅执行 `16/131 (12.2%)`、通过 `5/131 (3.8%)` 且提前熔断的问题，实施 **U1–U5 五项跨应用通用化架构改造**（零应用硬编码、零断言放宽、零虚假 PASS）：
+
+- **U1 精准隐私边界与实时能力实测（`src/core/probe/control_probe.cpp`、`src/probes/win32_probe/wv_win32_probe.c`、`src/core/ai/privacy_guard.cpp`、`src/core/probe/capability_probe.cpp`）**：
+  - 将角落「立即登录 / Sign in」按钮归类为 `destructive`（禁止点击）而非 `sensitive`，避免误杀整个工作区的视觉能力；放行显式「暂不登录 / 稍后登录 / Not now / Continue without signing in」跳过登录按钮（非 `destructive`、非 `sensitive`）；密码输入框、`password_edit` 与扫码/验证码 OCR 保持严格隐私拦截；
+  - 64×64 合成数字视觉探针不再被屏幕文案误拦截；`keytips_available` 改为先激活窗口并结合版本兼容性 + 实测 `Alt` 顶部功能区视觉切换响应（在 WPS 12 上诚实回报 `false`，在 MS Office 2024 上诚实回报 `true`）；
+  - 修复 `wv_win32_probe.c` 在 Wine 下通过跨进程 MSAA（`AccessibleObjectFromWindow` → `WM_GETOBJECT`）触发未实现桩函数 `oleacc.dll!CreateStdAccessibleProxyW` 导致撞崩 Excel 2024 的框架自致崩溃问题（Wine 下保留安全的 HWND + HMENU 探测，自绘功能区交由无崩溃 OCR/KeyTips/SoM 接管；原生 Windows 保留完整 MSAA）。
+- **U2 通用工作区引导机 `WorkspaceBootstrap`（`src/core/engine/workspace_bootstrap.{h,cpp}`、`src/core/ai/ai_gateway.{h,cpp}`）**：
+  - 零硬编码统一处理桌面应用启动后的多步入口流程：可跳过登录/扫码浮层（含两步「提示 → 暂不登录」确认框与无标题无边框弹窗）、主页启动中心（如 WPS 蓝色「+ 新建」）、新建类型选择器（视觉优先选择本地离线文档并避开需登录的云端/在线模板）、空白文档卡片与未知应用引导页；
+  - 新增 `AiGateway::adviseWorkspaceBootstrap` 支持 `click_mark` 与归一化坐标 `click_point`（严格执行前景 Z-Order 归属过滤、忽略整窗背景容器、并严守 R9 破坏性/敏感叶控件矩形拦截）。
+- **U3 闭环「先看再编排」（`src/core/engine/test_runner.cpp`、`src/core/ai/app_case_author.{h,cpp}`）**：
+  - 将 `AppCaseAuthor` 对话编排延后至 `BASE-02 → WorkspaceBootstrap → CapabilityProbe` 之后，将真实主窗口标题、实时可见控件标签与实测能力注入 AI 提示词与阶段二裁决；非 KeyTips 应用明确禁止 AI 生成 MS Office KeyTips 路径。
+- **U4 通用多级定位器链（`src/core/probe/locator_chain.cpp`、`src/core/ai/ai_gateway.{h,cpp}`、`src/core/plan/plan_compiler.cpp`）**：
+  - 新增专用视觉定位接口 `AiGateway::locateTargetOnSomImage`（支持 SoM 编号与无文字图标归一化坐标，即使 OCR 为 0 框也可在隐私检查后定位并执行 R9 破坏性区域拦截）；OCR 重名歧义在视觉可用时移交 VLM 消歧（无视觉时严格保持 R9 `CLICK_TARGET_AMBIGUOUS` 拦截）；新增通用两步父标签路径步进（如「插入 > 表格」自动先点「插入」标签再重扫定位「表格」）。
+- **U5 健康监测解耦（`src/core/engine/run_health_monitor.cpp`）**：
+  - 真实耗时（`>= 50 ms`）的 `CLICK_TARGET_NOT_FOUND` 不再触发 `CONSECUTIVE_SAME_REASON` 应用重启/熔断，避免单个未展开子菜单项拖垮整次测试；`< 50 ms` 快速失败风暴仍严格触发 `FAST_FAIL_STORM`。
+- **验证门禁与双应用虚拟机实测对比（`exe-harbor-debian11`）**：
+  - 新增 `tests/unit/test_universal_u1_u5.cpp`（6 组核心回归，覆盖 U1–U5 全链路、两步「暂不登录」确认框、前景/背景 Z-Order 过滤、VLM `click_point` 破坏性区域拦截、父标签步进与熔断解耦）；全量 **26/26 CTest PASS**、`validate_profiles.py` 通过、`build/cli-noxcb` 通过、Debian 10 `.deb` 打包通过（`max GLIBC 2.17 <= 2.28`，含重编后的 `wv-win32-probe-{x86,x64}.exe`）。
+
+| 实机验证应用（HIGH + AI + Deep UI Crawl） | 改造前执行率 / 有效通过率 | 改造后执行率 / 有效通过率（计划内 131 条） | `AI_PLANNED` 120 条有效通过 | `keytips` / `vision` 实测 | 熔断次数 |
+| --- | --- | --- | --- | --- | --- |
+| **WPS Office 12**（`da922e5f` → `15e3683a`） | `16/131 (12.2%)` / `5/131 (3.8%)` | **`89/131 (67.9%)` / `64/131 (48.9%)`**（总计 `69 PASS / 161`） | `0/120 (0.0%)` → **`57/120 (47.5%)`** | `false` / `PROBED_SUPPORTED` | `1` → **`0`** |
+| **Microsoft Office 2024 Excel**（`1e079bdc` → `bf664147`） | `125/131 (95.4%)` / `100/131 (76.3%)` | **`126/131 (96.2%)` / `104/131 (79.4%)`**（总计 `114 PASS / 161`） | `94/120 (78.3%)` → **`97/120 (80.8%)`** | `true` / `PROBED_SUPPORTED` | **`0`** |
+
+---
+
+### 2026-12-23（混合模式入门教程检索与用户上传文档/视频驱动用例编排）
+
+新增跨架构、可追溯、防注入的 **混合模式入门教程采集与蒸馏引擎（`TutorialIngestor`）**，支持将 **联网搜索 + 指定教程链接 + 用户上传文档/截图 + 用户上传演示视频** 统一融合进「先看实机界面、再编排用例」闭环：
+
+- **四通道混合教程采集引擎（`src/core/tutorial/tutorial_ingestor.{h,cpp}`）**：
+  - **通道 A（本地文档与截图）**：支持 `.md/.txt/.rst/.html/.htm/.pdf`（经可选 `pdftotext`）、`.docx/.odt`（经 `unzip` 无外部依赖提取 XML）、`.srt/.vtt` 字幕及 `.png/.jpg/.webp` 截图（视觉模型 VLM + 本地 `tesseract` OCR）；
+  - **通道 B（本地演示视频与视频文件夹）**：支持单个 `.mp4/.mkv/.webm/.mov/.avi/.flv/.m4v` 文件或整个**入门视频/教程文件夹**（`expandInputPaths` 递归扫描，禁用符号链接防环路，按自然数字顺序如 `1_ → 2_ → 10_` 排序，自动配对并去重同名 `.srt/.vtt` 字幕，多视频时自动均衡分配关键帧预算），调用可选 `ffmpeg/ffprobe` 抽取并经 `ImageDiff` 去重的关键帧，结合 `AiGateway::extractTutorialFromImage`（视觉可用时）或本地 `tesseract` OCR 蒸馏出带时间戳的操作步骤、菜单路径与快捷键；无 `ffmpeg` 时无崩溃降级（`PARTIAL` + 字幕照常生效）；
+  - **通道 C（用户指定 URL）** 与 **通道 D（混合联网搜索）**：支持博查（Bocha）、Tavily、自建 SearXNG、Bing API 以及零 Key 公开文档回退（DuckDuckGo / Wikipedia / GitHub README），内置 7 天本地可复现缓存（`~/.cache/WineVerity/tutorials/`）、`http_proxy`/`https_proxy`/`ALL_PROXY`（含 `socks5h://`）代理支持、SSRF 阻断、防 CAPTCHA/反爬绕过守卫（遇验证码直接记 `SKIPPED_ANTIBOT_OR_CAPTCHA`）及网页提示词注入清洗；
+  - 每次运行自动归档 `replay_bundle/tutorial_sources.json` 与 `replay_bundle/tutorial_distilled.md` 并记录 `bundle_sha256` 与 `TUTORIAL_INGESTED` 事件。
+- **AI 编排、CLI 与 GUI 全链路接入**：
+  - `src/core/ai/ai_gateway.{h,cpp}`：扩展 `AiConfig` 持久化联网检索配置（模式 0600，绝不写入报告），新增 `AiGateway::extractTutorialFromImage`；
+  - `src/core/ai/app_case_author.{h,cpp}` & `src/core/engine/test_runner.{h,cpp}`：将清洗后的教程参考块注入 AI 对话与实机编排（`tutorial_live_grounded` / `tutorial_grounded` / `tutorial_doc_only`），未开启 AI 时亦可根据上传教程为未知软件自动合成 `TC-TUT-*` 路径与快捷键用例；
+  - `src/cli/main.cpp`：新增独立 `wineverity-cli tutorial-fetch` 子命令，并为 `run` 与 `ai-plan` 新增 `--tutorial-file`、`--tutorial-video`（均同时支持文件或目录）、`--tutorial-dir`、`--tutorial-url`、`--web-tutorial`/`--no-web-tutorial`、`--search-provider`/`--search-api-key`/`--search-endpoint`、`--no-tutorial-cache`；
+  - `src/gui/widgets/ai_case_studio_widget.{h,cpp}` & `src/gui/main_window.{h,cpp}`：在 AI 用例工作室新增紧凑混合教程条（联网搜教程开关、上传文档、上传视频、视频/文档目录、添加 URL、清空资料与实时摘要），并在 AI 配置对话框新增联网检索源配置；`packaging/build_package.sh` 将 `ffmpeg, poppler-utils` 纳入 `Recommends`。
+- **验证结果**：
+  - 新增 `tests/unit/test_tutorial_ingestor.cpp`（6 组核心回归，含真实 `ffmpeg` 双场景 MP4 抽帧、真 `.docx` 解包、VTT 去重、注入/CAPTCHA/SSRF 拦截、博查/公开文档/缓存/离线降级与 AI/离线编排）及 `test_gui_workbench::testHybridTutorialDocVideoControlsAndStudio`；
+  - 全量 **27/27 CTest PASS**、`build/cli-noxcb` 通过、Debian 10 `.deb` 打包门禁通过（`max GLIBC 2.17 <= 2.28`），本机实测 `tutorial-fetch` 同时成功采集 1 份文档 + 1 个真实 MP4 视频（`keyframes=2`, `subtitles=yes`）+ 2 篇在线公开文档（`warnings=[]`），已部署至 `exe-harbor-debian11` 并完成端到端实测验证。

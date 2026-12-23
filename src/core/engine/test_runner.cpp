@@ -14,6 +14,7 @@
 #include "engine/state_keeper.h"
 #include "engine/step_executor.h"
 #include "engine/vnc_takeover.h"
+#include "engine/workspace_bootstrap.h"
 #include "plan/action_registry.h"
 #include "plan/plan_compiler.h"
 #include "probe/capability_probe.h"
@@ -21,12 +22,14 @@
 #include "sandbox/l1_sandbox.h"
 #include "sandbox/prepared_package.h"
 #include "spec/requirements_spec.h"
+#include "tutorial/tutorial_ingestor.h"
 #include "util/qt_compat.h"
 
 #include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QRegularExpression>
 #include <QThread>
 
 #include <algorithm>
@@ -97,7 +100,12 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         return finalizer.finish(true);
     }
 
+    int progressHighWater = 0;
     auto emitProgress = [&](int pct, const QString &stage, const QString &detail) {
+        if (pct >= 0) {
+            pct = std::clamp(pct, progressHighWater, 100);
+            progressHighWater = pct;
+        }
         if (opts.callbacks.onProgress) {
             opts.callbacks.onProgress(pct, stage, detail);
         }
@@ -105,7 +113,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
 
     // 1. Static package analysis & content-addressed rootfs preparation (PreparedPackage)
     recorder.recordEvent(QStringLiteral("parse"), {}, {}, QStringLiteral("START"), {}, opts.inputPath);
-    emitProgress(2, QStringLiteral("parse"), QFileInfo(opts.inputPath).fileName());
+    emitProgress(1, QStringLiteral("parse"), QFileInfo(opts.inputPath).fileName());
 
     const QFileInfo inputFi(opts.inputPath);
     const AppManifest *reusableManifest = nullptr;
@@ -121,7 +129,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
 
     auto prepProgressCb = [&](const AnalyzeProgress &ap) {
         if (ap.percent >= 0) {
-            emitProgress(2 + (ap.percent * 33) / 100, ap.stage, ap.detail);
+            emitProgress(1 + (std::clamp(ap.percent, 0, 100) * 5) / 100, ap.stage, ap.detail);
         } else {
             emitProgress(-1, ap.stage, ap.detail);
         }
@@ -165,7 +173,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                              QStringLiteral("XATTR_") + prepared.xattrReport.health, {},
                              prepared.xattrReport.detail);
     }
-    emitProgress(38, QStringLiteral("plan"),
+    emitProgress(6, QStringLiteral("plan"),
                  prepared.fromCache
                      ? QStringLiteral("Using cached read-only rootfs")
                      : QStringLiteral("Package rootfs prepared"));
@@ -359,12 +367,15 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
     QList<TestCaseSpec> pendingDynamicCases;
 
     bool aiHealthy = false;
+    bool deferGroundedAiAuthoring = false;
+    AiConfig effectiveAiCfg = opts.aiConfig;
     if (!isFixedStressReplay && opts.aiEnabled) {
         AiConfig effAi = opts.aiConfig;
         effAi.enabled = true;
         if (!opts.aiModel.isEmpty()) {
             effAi.model = opts.aiModel;
         }
+        effectiveAiCfg = effAi;
         if (res.aiModel.isEmpty()) {
             res.aiModel = effAi.model;
         }
@@ -399,7 +410,9 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
             }
             recorder.recordWarning(QStringLiteral("AI unavailable in LOW mode (%1); continuing with fixed plan only").arg(healthDetail));
         } else {
-            // Collect AI-authored candidate cases into Stage-2 pending queue (resolved against CapabilityReport post-launch)
+            // Collect pre-authored GUI cases into Stage-2 pending queue; when AI doc authoring is enabled
+            // without pre-authored cases, defer authoring until AFTER BASE-02 + WorkspaceBootstrap + CapabilityProbe
+            // so the AI grounds every case in the ACTUAL live workspace UI & probed runtime locators (U3)!
             if (!opts.extraPlannedCases.isEmpty()) {
                 for (TestCaseSpec cand : opts.extraPlannedCases) {
                     if (cand.caseId.startsWith(QLatin1String("BASE-"))) continue;
@@ -423,39 +436,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                     }
                 }
             } else if (opts.enableAiDocAuthoring) {
-                AiAuthoringOptions aOpts;
-                aOpts.targetMinCasesKnown = std::max(100, effAi.minPlannedCasesForKnownApp);
-                aOpts.intensity = res.plan.intensity;
-                auto authProgress = [&](const AiAuthoringProgress &ap) {
-                    emitProgress(38 + (std::clamp(ap.percent, 0, 100) * 4) / 100,
-                                 QStringLiteral("ai_plan"),
-                                 ap.detail);
-                };
-                const AiAuthoringResult ar = AppCaseAuthor::authorCasesWithAiDialogue(
-                    gw.get(), res.manifest, selected, res.plan, session.actionRegistry(),
-                    aOpts, authProgress, opts.cancelFlag);
-                if (ar.cancelled) {
-                    res.runStatus = RunStatus::Cancelled;
-                    res.cleanupStatus = CleanupStatus::NotNeeded;
-                    recorder.recordEvent(QStringLiteral("ai_plan"), {}, {}, QStringLiteral("CANCELLED"),
-                                         QStringLiteral("CANCELLED"), QStringLiteral("AI doc authoring cancelled"));
-                    return finalizer.finish(true);
-                }
-                if (ar.ok && !ar.authoredCases.isEmpty()) {
-                    pendingDynamicCases.append(ar.authoredCases);
-                    QString docP, casesP, txP, expErr;
-                    const QString replayDir = session.outcome().reportDir + QStringLiteral("/replay_bundle");
-                    if (AppCaseAuthor::exportAuthoredArtifacts(ar, replayDir, &docP, &casesP, &txP, &expErr)) {
-                        res.evidenceIndex.insert(QStringLiteral("ai_product_doc"), QStringLiteral("replay_bundle/ai_product_doc.md"));
-                        res.evidenceIndex.insert(QStringLiteral("ai_planned_cases"), QStringLiteral("replay_bundle/ai_planned_cases.json"));
-                        res.evidenceIndex.insert(QStringLiteral("ai_dialogue_transcript"), QStringLiteral("replay_bundle/ai_dialogue_transcript.json"));
-                    }
-                    QJsonObject sumObj = ar.toJson();
-                    sumObj.remove(QStringLiteral("cases"));
-                    sumObj.remove(QStringLiteral("transcript"));
-                    res.aiDocAuthoring = sumObj;
-                    recorder.recordEvent(QStringLiteral("ai_plan"), {}, {}, QStringLiteral("STAGED_FOR_STAGE2"), {}, ar.summary);
-                }
+                deferGroundedAiAuthoring = true;
             } else {
                 const AiPlanProposal ip1 = gw->planCandidates(res.manifest, res.plan, session.actionRegistry(), opts.cancelFlag);
                 if (ip1.ok && !ip1.candidateCases.isEmpty()) {
@@ -556,23 +537,41 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
 
     const StepExecutor stepExecutor = StepExecutor::createDefault();
     const CaseExecutor caseExecutor(stepExecutor);
+    const bool expectExplorePhase = !isFixedStressReplay
+        && ((opts.intensity == Intensity::High && opts.aiEnabled) || opts.deepUiCrawl);
+    const int caseStartPct = 10;
+    const int caseEndPct = expectExplorePhase ? 84 : 94;
     int totalPlannedCases = std::max(1, res.plan.cases.size() + pendingDynamicCases.size());
-    int executedCasesCount = 0;
-    auto reportCaseProgress = [&](const TestCaseSpec &sp) {
-        ++executedCasesCount;
-        const int pct = std::min(90, 42 + (executedCasesCount * 48) / std::max(1, totalPlannedCases));
-        emitProgress(pct,
+    int completedCasesCount = 0;
+
+    auto computeCasePct = [&](int completed) -> int {
+        const int span = std::max(1, caseEndPct - caseStartPct);
+        return std::min(caseEndPct, caseStartPct + (completed * span) / std::max(1, totalPlannedCases));
+    };
+    auto reportCaseStart = [&](const TestCaseSpec &sp) {
+        const int idxDisplay = std::min(totalPlannedCases, completedCasesCount + 1);
+        emitProgress(computeCasePct(completedCasesCount),
                      QStringLiteral("execute"),
                      QStringLiteral("[%1/%2] %3 · %4")
-                         .arg(executedCasesCount)
+                         .arg(idxDisplay)
+                         .arg(totalPlannedCases)
+                         .arg(sp.caseId, sp.name));
+    };
+    auto reportCaseDone = [&](const TestCaseSpec &sp) {
+        ++completedCasesCount;
+        emitProgress(computeCasePct(completedCasesCount),
+                     QStringLiteral("execute"),
+                     QStringLiteral("[%1/%2] %3 · %4")
+                         .arg(std::min(totalPlannedCases, completedCasesCount))
                          .arg(totalPlannedCases)
                          .arg(sp.caseId, sp.name));
     };
 
     // Stage 1: Prepare sandbox & display (BASE-01)
     if (hasBase01) {
-        reportCaseProgress(base01Spec);
+        reportCaseStart(base01Spec);
         const CaseStatus st = caseExecutor.executeCase(base01Spec, QStringLiteral("prepare"), session, recorder);
+        reportCaseDone(base01Spec);
         if (st != CaseStatus::Pass) {
             if (session.isCancelled()) res.runStatus = RunStatus::Cancelled;
             else if (st == CaseStatus::Blocked) res.runStatus = RunStatus::Blocked;
@@ -591,8 +590,9 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
     // Stage 2: Launch original entry & verify readiness (BASE-02)
     CaseStatus base02Status = CaseStatus::Blocked;
     if (hasBase02) {
-        reportCaseProgress(base02Spec);
+        reportCaseStart(base02Spec);
         base02Status = caseExecutor.executeCase(base02Spec, QStringLiteral("launch"), session, recorder);
+        reportCaseDone(base02Spec);
     }
 
     // Stage 2b: Optional localhost VNC manual login takeover when login dialog detected (M2 Section 5.3.2)
@@ -600,94 +600,47 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         && !session.isCancelled()
         && (opts.loginStrategy == QLatin1String("manual_takeover")
             || opts.loginStrategy == QLatin1String("interactive"))) {
-        emitProgress(60, QStringLiteral("login_takeover"), QStringLiteral("Waiting for manual VNC login takeover..."));
+        emitProgress(progressHighWater, QStringLiteral("login_takeover"), QStringLiteral("Waiting for manual VNC login takeover..."));
         const VncTakeoverResult tk = VncTakeoverManager::performTakeover(session, recorder);
         if (tk.outcome != TakeoverOutcome::Completed && !tk.detail.isEmpty()) {
             recorder.recordWarning(tk.detail);
         }
     }
 
-    // Stage 2c: Enter Office / productivity blank workspace automatically if app landed on Start/Backstage screen
-    if (!isFixedStressReplay
-        && session.mainWindowReady
-        && !session.isCancelled()
-        && (res.plan.appProfile == QLatin1String("PROFILE_OFFICE") || opts.deepUiCrawl)
-        && session.display()
-        && session.controlProbe()
-        && session.controlProbe()->isAvailable()) {
-        (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
-        const ControlTreeSnapshot startTree = session.controlProbe()->probe(session, 5000);
-        if (startTree.valid) {
-            static const QStringList kBlankCardLabels = {
-                QStringLiteral("空白工作簿"), QStringLiteral("空白文档"), QStringLiteral("空白演示文稿"),
-                QStringLiteral("新建空白文档"), QStringLiteral("新建空白表格"),
-                QStringLiteral("Blank workbook"), QStringLiteral("Blank document"), QStringLiteral("Blank presentation"),
-            };
-            ControlNode blankCard;
-            bool foundBlankCard = false;
-            for (const auto &w : startTree.windows) {
-                for (const auto &c : w.controls) {
-                    if (!c.isSafeInteractive()) continue;
-                    const QString nm = c.name.trimmed();
-                    for (const QString &lbl : kBlankCardLabels) {
-                        if (nm.compare(lbl, Qt::CaseInsensitive) == 0 || nm.contains(lbl, Qt::CaseInsensitive)) {
-                            blankCard = c;
-                            foundBlankCard = true;
-                            break;
-                        }
-                    }
-                    if (foundBlankCard) break;
-                }
-                if (foundBlankCard) break;
-            }
-            if (foundBlankCard) {
-                (void)session.display()->activateWindow(session.mainWindow.windowId);
-                (void)session.display()->sendClick(blankCard.rect.center().x(), blankCard.rect.center().y(), 1);
-                QThread::msleep(1200);
-                (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
-                recorder.recordEvent(QStringLiteral("lifecycle"), {}, {}, QStringLiteral("START_SCREEN_ENTERED"), {},
-                                     QStringLiteral("Clicked start-screen card '%1' to enter main workspace")
-                                         .arg(blankCard.name));
+    // Helper: U2 Universal Workspace Bootstrap (navigates past optional overlays/hubs/start screens
+    // into the real interactive workspace after initial launch OR controlled relaunch).
+    auto bootstrapWorkspaceIfNeeded = [&]() -> WorkspaceBootstrapResult {
+        if (isFixedStressReplay || !session.mainWindowReady || session.isCancelled() || !session.display()) {
+            return {};
+        }
+        // Probe synthetic 64x64 vision capability once beforehand so unknown-app VLM bootstrap advice is ready
+        if (session.aiGateway() && session.aiGateway()->config().enabled && !session.aiGateway()->hasProbedVision()) {
+            (void)session.aiGateway()->probeVisionCapability(opts.cancelFlag);
+        }
+        const WorkspaceBootstrapResult boot = WorkspaceBootstrap::enterInteractiveWorkspace(
+            session, recorder, session.aiGateway());
+        // If WorkspaceBootstrap uncovered a genuine mandatory login screen and user chose manual_takeover,
+        // invoke VNC login takeover now and re-bootstrap once completed!
+        if (boot.mandatoryLoginGateDetected
+            && session.loginGateDetected
+            && !session.isCancelled()
+            && (opts.loginStrategy == QLatin1String("manual_takeover")
+                || opts.loginStrategy == QLatin1String("interactive"))) {
+            emitProgress(progressHighWater, QStringLiteral("login_takeover"), QStringLiteral("Waiting for manual VNC login takeover..."));
+            const VncTakeoverResult tk = VncTakeoverManager::performTakeover(session, recorder);
+            if (tk.outcome == TakeoverOutcome::Completed) {
+                return WorkspaceBootstrap::enterInteractiveWorkspace(session, recorder, session.aiGateway());
+            } else if (!tk.detail.isEmpty()) {
+                recorder.recordWarning(tk.detail);
             }
         }
-        // Item #10: Wait until the app stably reaches AppState::Document BEFORE running CapabilityProbe!
-        // If Office is still on StartScreen without clickable Win32 blank card, press Return to open blank doc.
-        StateSignatures docSigs;
-        QElapsedTimer docWait;
-        docWait.start();
-        QElapsedTimer stableDocTimer;
-        bool stableDocRunning = false;
-        bool sentStartReturn = false;
-        while (docWait.elapsed() < 8000 && !session.isCancelled()) {
-            (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
-            const QList<WindowInfo> wins = session.display()->listWindows();
-            const QImage fr = (session.mainWindow.windowId != 0)
-                ? session.display()->captureWindow(session.mainWindow.windowId)
-                : QImage();
-            const FrameBlankAnalysis ba = IDisplayDriver::analyzeBlankness(fr);
-            const StateObservation obs = StateKeeper::detectState(
-                wins, session.mainWindow.windowId, session.display()->activeWindow(),
-                true, ba.valid && !ba.isBlank, {}, docSigs);
-            if (obs.state == AppState::Document) {
-                if (!stableDocRunning) {
-                    stableDocRunning = true;
-                    stableDocTimer.start();
-                } else if (stableDocTimer.elapsed() >= 900) {
-                    break;
-                }
-            } else {
-                stableDocRunning = false;
-                if (obs.state == AppState::StartScreen && !sentStartReturn && docWait.elapsed() >= 800) {
-                    sentStartReturn = true;
-                    (void)session.display()->activateWindow(session.mainWindow.windowId);
-                    (void)session.display()->sendKeyCombo({QStringLiteral("Return")}, session.mainWindow.windowId, opts.cancelFlag);
-                }
-            }
-            QThread::msleep(250);
-        }
-    }
+        return boot;
+    };
 
-    // Stage 2d: A3 Runtime Capability Discovery & Stage-2 Dynamic Plan Resolution!
+    // Stage 2c: Universal Workspace Bootstrap (WPS Hub / MS Office Start Screen / Optional Overlays / Unknown Apps)
+    const WorkspaceBootstrapResult bootRes = bootstrapWorkspaceIfNeeded();
+
+    // Stage 2d: U1 Runtime Capability Discovery + U3 Grounded Live-UI Authoring + Stage-2 Resolution!
     QList<TestCaseSpec> stage2DynamicSpecs;
     if (!isFixedStressReplay && !session.isCancelled()) {
         const CapabilityReport caps = CapabilityProbe::probeRuntime(
@@ -703,9 +656,135 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
             }
         }
 
+        // U3: Grounded "See-First, Then Author" + Hybrid Tutorial Knowledge Ingestion (Docs/Videos/URLs/Web Search)
+        const bool hasManualTutorialInputs = !opts.tutorialFiles.isEmpty()
+                                             || !opts.tutorialVideos.isEmpty()
+                                             || !opts.tutorialUrls.isEmpty()
+                                             || opts.precomputedTutorialBundle.hasUsableContent();
+        const bool effectiveWebSearch = opts.webTutorialSearchExplicit
+            ? opts.enableWebTutorialSearch
+            : (effectiveAiCfg.enableWebTutorialSearch
+               && effectiveAiCfg.webSearchProvider.trimmed().toLower() != QLatin1String("off")
+               && (!opts.aiTransportFactory || opts.webFetchTransportFactory != nullptr)
+               && !qEnvironmentVariableIsSet("WINEVERITY_DISABLE_WEB_TUTORIAL"));
+
+        TutorialBundle activeTutorialBundle = opts.precomputedTutorialBundle;
+        const bool shouldRunTutorialIngest = !activeTutorialBundle.hasUsableContent()
+            && base02Status == CaseStatus::Pass
+            && !session.loginGateDetected
+            && (hasManualTutorialInputs || (deferGroundedAiAuthoring && effectiveWebSearch));
+
+        if (shouldRunTutorialIngest) {
+            TutorialIngestOptions tOpts;
+            tOpts.appName = !selected.displayName.trimmed().isEmpty() ? selected.displayName : res.appName;
+            tOpts.appVersion = res.appVersion;
+            tOpts.packageName = res.manifest.debPackage;
+            tOpts.domainHint = res.plan.appProfile;
+            tOpts.localDocFiles = opts.tutorialFiles;
+            tOpts.localVideoFiles = opts.tutorialVideos;
+            tOpts.userUrls = opts.tutorialUrls;
+            tOpts.enableWebSearch = effectiveWebSearch;
+            tOpts.webSearchProvider = effectiveAiCfg.webSearchProvider;
+            tOpts.webSearchEndpoint = effectiveAiCfg.webSearchEndpoint;
+            tOpts.webSearchApiKey = effectiveAiCfg.resolveWebSearchApiKey();
+            tOpts.maxWebPages = effectiveAiCfg.maxWebTutorialPages;
+            tOpts.maxVideoKeyframes = effectiveAiCfg.maxVideoKeyframes;
+            tOpts.disableCache = opts.disableTutorialCache;
+            std::shared_ptr<IWebFetchTransport> webTx = opts.webFetchTransportFactory
+                ? opts.webFetchTransportFactory()
+                : nullptr;
+            activeTutorialBundle = TutorialIngestor::ingest(
+                tOpts,
+                session.aiGateway(),
+                std::move(webTx),
+                [&](const TutorialIngestProgress &tp) {
+                    emitProgress(progressHighWater, QStringLiteral("ai_plan"), tp.detail);
+                },
+                opts.cancelFlag);
+            if (activeTutorialBundle.cancelled) {
+                res.runStatus = RunStatus::Cancelled;
+                res.cleanupStatus = CleanupStatus::NotNeeded;
+                recorder.recordEvent(QStringLiteral("ai_plan"), {}, {}, QStringLiteral("CANCELLED"),
+                                     QStringLiteral("CANCELLED"), QStringLiteral("Tutorial ingestion cancelled"));
+                return finalizer.finish(true);
+            }
+            for (const QString &tw : activeTutorialBundle.warnings) {
+                recorder.recordWarning(QStringLiteral("[Tutorial] %1").arg(tw));
+            }
+        }
+
+        if (activeTutorialBundle.hasUsableContent() || !activeTutorialBundle.sources.isEmpty()) {
+            const QString replayDir = session.outcome().reportDir + QStringLiteral("/replay_bundle");
+            QString tSrcP, tMdP, tErr;
+            if (TutorialIngestor::exportArtifacts(activeTutorialBundle, replayDir, &tSrcP, &tMdP, &tErr)) {
+                res.evidenceIndex.insert(QStringLiteral("tutorial_sources"), QStringLiteral("replay_bundle/tutorial_sources.json"));
+                res.evidenceIndex.insert(QStringLiteral("tutorial_distilled"), QStringLiteral("replay_bundle/tutorial_distilled.md"));
+            }
+            recorder.recordEvent(QStringLiteral("ai_plan"), {}, {}, QStringLiteral("TUTORIAL_INGESTED"), {},
+                                 QStringLiteral("%1 (sha256=%2)")
+                                     .arg(activeTutorialBundle.summary, activeTutorialBundle.bundleSha256.left(12)));
+        }
+
+        // Run AI case authoring AFTER entering the real live workspace and ingesting tutorials,
+        // passing live visible UI labels, exact runtime capabilities, and distilled tutorial knowledge!
+        const bool runTutorialAuthorOffline = !deferGroundedAiAuthoring
+            && !session.aiGateway()
+            && activeTutorialBundle.hasUsableContent()
+            && opts.extraPlannedCases.isEmpty()
+            && base02Status == CaseStatus::Pass
+            && !session.loginGateDetected;
+
+        if (((deferGroundedAiAuthoring && session.aiGateway()) || runTutorialAuthorOffline)
+            && base02Status == CaseStatus::Pass && !session.loginGateDetected) {
+            AiAuthoringOptions aOpts;
+            aOpts.targetMinCasesKnown = std::max(100, effectiveAiCfg.minPlannedCasesForKnownApp);
+            aOpts.intensity = res.plan.intensity;
+            aOpts.liveUi.available = true;
+            aOpts.liveUi.windowTitle = !bootRes.finalWindowTitle.isEmpty() ? bootRes.finalWindowTitle : session.mainWindow.title;
+            aOpts.liveUi.visibleLabels = bootRes.visibleLabels;
+            aOpts.liveUi.keytipsAvailable = caps.keytipsAvailable;
+            aOpts.liveUi.controlTreeUsable = caps.controlTreeUsable;
+            aOpts.liveUi.offlineOcrAvailable = caps.offlineOcrAvailable;
+            aOpts.liveUi.visionModelAvailable = caps.visionModelAvailable;
+            aOpts.tutorialBundle = activeTutorialBundle;
+
+            const int authBasePct = progressHighWater;
+            const int authSpanPct = std::max(1, std::min(16, caseStartPct + 8) - authBasePct);
+            auto authProgress = [&](const AiAuthoringProgress &ap) {
+                emitProgress(authBasePct + (std::clamp(ap.percent, 0, 100) * authSpanPct) / 100,
+                             QStringLiteral("ai_plan"),
+                             ap.detail);
+            };
+            const AiAuthoringResult ar = AppCaseAuthor::authorCasesWithAiDialogue(
+                session.aiGateway(), res.manifest, selected, res.plan, session.actionRegistry(),
+                aOpts, authProgress, opts.cancelFlag);
+            if (ar.cancelled) {
+                res.runStatus = RunStatus::Cancelled;
+                res.cleanupStatus = CleanupStatus::NotNeeded;
+                recorder.recordEvent(QStringLiteral("ai_plan"), {}, {}, QStringLiteral("CANCELLED"),
+                                     QStringLiteral("CANCELLED"), QStringLiteral("AI doc authoring cancelled"));
+                return finalizer.finish(true);
+            }
+            if (ar.ok && !ar.authoredCases.isEmpty()) {
+                pendingDynamicCases.append(ar.authoredCases);
+                QString docP, casesP, txP, expErr;
+                const QString replayDir = session.outcome().reportDir + QStringLiteral("/replay_bundle");
+                if (AppCaseAuthor::exportAuthoredArtifacts(ar, replayDir, &docP, &casesP, &txP, &expErr)) {
+                    res.evidenceIndex.insert(QStringLiteral("ai_product_doc"), QStringLiteral("replay_bundle/ai_product_doc.md"));
+                    res.evidenceIndex.insert(QStringLiteral("ai_planned_cases"), QStringLiteral("replay_bundle/ai_planned_cases.json"));
+                    res.evidenceIndex.insert(QStringLiteral("ai_dialogue_transcript"), QStringLiteral("replay_bundle/ai_dialogue_transcript.json"));
+                }
+                QJsonObject sumObj = ar.toJson();
+                sumObj.remove(QStringLiteral("cases"));
+                sumObj.remove(QStringLiteral("transcript"));
+                res.aiDocAuthoring = sumObj;
+                recorder.recordEvent(QStringLiteral("ai_plan"), {}, {}, QStringLiteral("STAGED_FOR_STAGE2"), {}, ar.summary);
+            }
+        }
+
         if (!pendingDynamicCases.isEmpty()) {
             const DynamicPlanResolution dynRes = PlanCompiler::resolveDynamicPlan(
-                res.plan, pendingDynamicCases, caps, res.plan.keytipsMap);
+                res.plan, pendingDynamicCases, caps, res.plan.keytipsMap, bootRes.visibleLabels);
             res.planPhases = dynRes.toPlanPhasesJson(staticCaseCount);
             if (!dynRes.rejectedDestructiveCases.isEmpty()) {
                 recorder.recordWarning(QStringLiteral("Rejected %1 unguarded session-destructive AI case(s) at Stage-2 planning")
@@ -781,6 +860,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                                  QStringLiteral("Controlled session relaunch #%1/%2 passed BASE-02 readiness")
                                      .arg(session.autoRelaunchCount)
                                      .arg(session.resolvedMaxAutoRelaunch()));
+            (void)bootstrapWorkspaceIfNeeded();
             session.healthMonitor.resetAfterRecovery();
             return true;
         }
@@ -816,7 +896,27 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                 bizAlive = false;
             }
         }
-        const bool winMapped = GuiLifecycle::ensureLiveMainWindow(session, &recorder);
+        // Snapshot elapsed time since last executed action BEFORE any transient rebind wait so
+        // destructive-action timing attribution (<= 2000ms) is never skewed by the rebind poll!
+        const qint64 msSinceLast = (session.lastActionMonoMs >= 0)
+            ? std::max<qint64>(0, session.elapsedMs() - session.lastActionMonoMs)
+            : -1;
+        const bool lastActionWasDestructive = FailureAttributor::isSessionDestructiveAction(
+            session.lastExecutedAction, session.lastExecutedStepParams);
+
+        bool winMapped = GuiLifecycle::ensureLiveMainWindow(session, &recorder);
+        // Transient window-transition tolerance: when the business process is alive after a NON-destructive action
+        // (e.g. an Office dialog just closed while the successor main window is still mapping), poll briefly before
+        // declaring SESSION_UNOBSERVABLE.
+        if (bizAlive && !winMapped && !lastActionWasDestructive && !session.isCancelled()) {
+            QElapsedTimer rebindWait;
+            rebindWait.start();
+            while (rebindWait.elapsed() < 2500 && !session.isCancelled()) {
+                QThread::msleep(250);
+                winMapped = GuiLifecycle::ensureLiveMainWindow(session, &recorder);
+                if (winMapped) break;
+            }
+        }
         bool frameNonBlank = false;
         if (winMapped && session.mainWindow.windowId != 0) {
             const QImage curFrame = session.display()->captureWindow(session.mainWindow.windowId);
@@ -880,44 +980,91 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         const bool hasCrashBt = !dedicatedCrashBt.isEmpty();
 
         if (bizAlive && winMapped && frameNonBlank && !hasWineDbgWin && !hasCrashBt) {
-            // Non-masking state reset between functional cases: if the previous functional case left the app
-            // stuck inside Office Backstage ("文件") or a test-opened expected dialog/submenu, send Escape to
-            // return cleanly to AppState::Document so downstream cases are not poisoned (NEVER touch crash/error dialogs!).
-            if (session.needsDocumentStateReset
-                && !upcomingCaseId.startsWith(QLatin1String("BASE-"))
+            // Non-masking state reset between functional cases:
+            // 1) If ANY harmless modal dialog opened by a prior test case (e.g. "Excel 选项", "插入函数", "保护工作表")
+            //    is still active and blocking mainWindow, dismiss it by targeting the ACTIVE modal dialog directly
+            //    (Escape x2 -> closeWindow(actId)) before restoring focus to mainWindow.
+            //    NEVER touch Wine crash dialogs or UNEXPECTED_APP_ERROR/ENV dialogs!
+            if (!upcomingCaseId.startsWith(QLatin1String("BASE-"))
                 && session.display() && session.mainWindow.windowId != 0) {
-                session.needsDocumentStateReset = false;
+                static const QRegularExpression kPrimaryDocTitleRx(
+                    QStringLiteral(R"((工作簿\d+|Workbook\d+|文档\d+|Document\d+|演示文稿\d+|Presentation\d+))"),
+                    QRegularExpression::CaseInsensitiveOption);
                 bool blockedByUnexpectedDialog = false;
-                const quint64 actId = session.display()->activeWindow();
-                if (actId != 0 && actId != session.mainWindow.windowId) {
-                    for (const WindowInfo &w : session.display()->listWindows()) {
-                        if (w.windowId != actId) continue;
-                        if (StateKeeper::isWineCrashDialogWindow(w)) {
-                            blockedByUnexpectedDialog = true;
-                        } else {
-                            const DialogObservation dob = StateKeeper::inspectDialogNonMasking(
-                                w, QString(), QString(), session.lastExecutedAction, 1000, StateSignatures{});
-                            if (!dob.safeToAutoDismiss) {
-                                // Only auto-escape harmless same-app dialogs/backstage; never mask error dialogs
-                                if (dob.reasonCode == QLatin1String("UNEXPECTED_APP_ERROR_DIALOG")
-                                    || dob.reasonCode == QLatin1String("UNEXPECTED_ENV_DIALOG")) {
-                                    blockedByUnexpectedDialog = true;
-                                }
-                            }
-                        }
+                bool dismissedModal = false;
+                QString dismissedTitles;
+                for (int attempt = 0; attempt < 3 && !session.isCancelled(); ++attempt) {
+                    const quint64 actId = session.display()->activeWindow();
+                    if (actId == 0 || actId == session.mainWindow.windowId) {
                         break;
                     }
+                    WindowInfo actWin;
+                    bool foundAct = false;
+                    for (const WindowInfo &w : session.display()->listWindows()) {
+                        if (w.windowId == actId) {
+                            actWin = w;
+                            foundAct = true;
+                            break;
+                        }
+                    }
+                    if (!foundAct) break;
+                    if (StateKeeper::isWineCrashDialogWindow(actWin)) {
+                        blockedByUnexpectedDialog = true;
+                        break;
+                    }
+                    const DialogObservation dob = StateKeeper::inspectDialogNonMasking(
+                        actWin, QString(), QString(), session.lastExecutedAction, 1000, StateSignatures{});
+                    if (dob.reasonCode == QLatin1String("UNEXPECTED_APP_ERROR_DIALOG")
+                        || dob.reasonCode == QLatin1String("UNEXPECTED_ENV_DIALOG")) {
+                        blockedByUnexpectedDialog = true;
+                        break;
+                    }
+                    // If the active window is a non-modal sibling document window and mainWindow can simply be focused,
+                    // just re-focus mainWindow instead of closing the sibling document.
+                    if (kPrimaryDocTitleRx.match(actWin.title).hasMatch()
+                        && session.display()->activateWindow(session.mainWindow.windowId)
+                        && session.display()->activeWindow() == session.mainWindow.windowId) {
+                        break;
+                    }
+                    if (!dismissedTitles.isEmpty()) dismissedTitles += QStringLiteral(", ");
+                    dismissedTitles += QStringLiteral("'%1'(0x%2)").arg(actWin.title).arg(actId, 0, 16);
+                    if (attempt < 2) {
+                        (void)session.display()->sendKeyCombo({QStringLiteral("Escape")}, actId, opts.cancelFlag);
+                        QThread::msleep(180);
+                    } else {
+                        (void)session.display()->closeWindow(actId);
+                        QThread::msleep(220);
+                    }
+                    dismissedModal = true;
                 }
-                if (!blockedByUnexpectedDialog) {
+                if (dismissedModal) {
                     (void)session.display()->activateWindow(session.mainWindow.windowId);
-                    (void)session.display()->sendKeyCombo({QStringLiteral("Escape")}, session.mainWindow.windowId, opts.cancelFlag);
-                    QThread::msleep(150);
-                    (void)session.display()->sendKeyCombo({QStringLiteral("Escape")}, session.mainWindow.windowId, opts.cancelFlag);
-                    QThread::msleep(150);
+                    QThread::msleep(100);
                     recorder.recordEvent(
                         QStringLiteral("lifecycle"), upcomingCaseId, {},
-                        QStringLiteral("STATE_RESET_TO_DOCUMENT"), {},
-                        QStringLiteral("Sent non-masking Escape to clear leftover Backstage/menu state before %1").arg(upcomingCaseId));
+                        QStringLiteral("STATE_RESET_MODAL_DISMISSED"), {},
+                        QStringLiteral("Dismissed leftover test-opened modal dialog(s) [%1] before %2")
+                            .arg(dismissedTitles, upcomingCaseId));
+                }
+
+                // 2) If previous case flagged Backstage/Ribbon reset and mainWindow is now focusable, send Escape to clear it.
+                if (session.needsDocumentStateReset) {
+                    session.needsDocumentStateReset = false;
+                    if (!blockedByUnexpectedDialog) {
+                        const quint64 curAct = session.display()->activeWindow();
+                        const quint64 escTarget = (curAct != 0 && curAct != session.mainWindow.windowId)
+                            ? curAct
+                            : session.mainWindow.windowId;
+                        (void)session.display()->activateWindow(escTarget);
+                        (void)session.display()->sendKeyCombo({QStringLiteral("Escape")}, escTarget, opts.cancelFlag);
+                        QThread::msleep(140);
+                        (void)session.display()->sendKeyCombo({QStringLiteral("Escape")}, session.mainWindow.windowId, opts.cancelFlag);
+                        QThread::msleep(140);
+                        recorder.recordEvent(
+                            QStringLiteral("lifecycle"), upcomingCaseId, {},
+                            QStringLiteral("STATE_RESET_TO_DOCUMENT"), {},
+                            QStringLiteral("Sent non-masking Escape to clear leftover Backstage/menu state before %1").arg(upcomingCaseId));
+                    }
                 }
             }
             return;
@@ -942,9 +1089,6 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         if (hasCrashBt) {
             wineLogTail += QLatin1Char('\n') + dedicatedCrashBt.left(4096);
         }
-        const qint64 msSinceLast = (session.lastActionMonoMs >= 0)
-            ? std::max<qint64>(0, session.elapsedMs() - session.lastActionMonoMs)
-            : -1;
 
         const SessionHealthDecision dec = StateKeeper::evaluateSessionHealth(
             bizAlive, winMapped, frameNonBlank,
@@ -1057,7 +1201,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
     };
 
     auto executeMiddleCaseWithGuards = [&](const TestCaseSpec &sp) {
-        reportCaseProgress(sp);
+        reportCaseStart(sp);
         const bool isBusinessWorkloadCase = !sp.caseId.startsWith(QLatin1String("BASE-"));
         if (!sp.planNotSupported) {
             ensureSessionHealthyOrRecover(sp.caseId);
@@ -1066,6 +1210,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
             sampleActiveOpPoint();
         }
         (void)caseExecutor.executeCase(sp, QStringLiteral("execute"), session, recorder);
+        reportCaseDone(sp);
         if (isBusinessWorkloadCase && !sp.planNotSupported) {
             sampleActiveOpPoint();
         }
@@ -1127,8 +1272,10 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                                 && !session.isCancelled()
                                 && ((opts.intensity == Intensity::High && opts.aiEnabled && session.aiGateway())
                                     || opts.deepUiCrawl);
-    auto executeHighExplorePhase = [&](int progressPct) {
-        emitProgress(progressPct, QStringLiteral("ai_explore"),
+    auto executeHighExplorePhase = [&]() {
+        const int exploreStartPct = std::max(progressHighWater, caseEndPct);
+        const int exploreEndPct = 94;
+        emitProgress(exploreStartPct, QStringLiteral("ai_explore"),
                      opts.deepUiCrawl
                          ? QStringLiteral("正在执行登录后全界面按钮与子菜单深度发现及 3000+ 用例自动编排...")
                          : QStringLiteral("Running AI-guided runtime exploration..."));
@@ -1136,8 +1283,13 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         fallbackCfg.enabled = false;
         AiGateway offlineFallbackGw(fallbackCfg);
         AiGateway &effectiveGw = session.aiGateway() ? *session.aiGateway() : offlineFallbackGw;
+        auto exploreProgressCb = [&](int pct, const QString &detail) {
+            const int mapped = exploreStartPct
+                + (std::clamp(pct, 0, 100) * std::max(1, exploreEndPct - exploreStartPct)) / 100;
+            emitProgress(mapped, QStringLiteral("ai_explore"), detail);
+        };
         const ExplorationSummary exp = HighIntensityExplorer::explore(
-            session, recorder, caseExecutor, effectiveGw);
+            session, recorder, caseExecutor, effectiveGw, exploreProgressCb);
         res.aiExploration = exp.toJson();
         if (exp.stoppedEarly) {
             res.explorationStoppedEarly = true;
@@ -1145,35 +1297,47 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         }
     };
 
-    if (runHighExplore && opts.deepUiCrawl) {
-        QList<const TestCaseSpec *> steadySpecs;
-        QList<const TestCaseSpec *> domainSpecs;
-        for (const TestCaseSpec *sp : orderedMiddle) {
-            if (sp->caseId == QLatin1String("BASE-03")
-                || sp->caseId == QLatin1String("BASE-04")
-                || sp->caseId == QLatin1String("BASE-05")) {
-                steadySpecs.append(sp);
-            } else {
-                domainSpecs.append(sp);
-            }
+    // Always execute planned functional & AI/doc cases BEFORE exploratory deep UI crawling so an exploratory
+    // click on an exotic Ribbon sub-item cannot crash the process and short-circuit 160+ planned cases!
+    // Moreover, when Office already entered a blank Document (NEW_DOC_OPENED) AND dynamic AI/doc cases exist,
+    // run non-file-dialog functional cases before TC-OFF-001/TC-OFF-003 (which exercise Win32 Save-As dialogs)
+    // so all functional cases run on the healthy workspace while TC-OFF-001 still reports any save crash honestly.
+    QList<const TestCaseSpec *> steadySpecs;
+    QList<const TestCaseSpec *> primaryDomainSpecs;
+    QList<const TestCaseSpec *> deferredFileDialogSpecs;
+    const bool deferOfficeSaveRoundtrip = !stage2DynamicSpecs.isEmpty()
+        && res.plan.appProfile == QLatin1String("PROFILE_OFFICE")
+        && session.satisfiedPreconditions.contains(QStringLiteral("NEW_DOC_OPENED"));
+
+    for (const TestCaseSpec *sp : orderedMiddle) {
+        if (sp->caseId == QLatin1String("BASE-03")
+            || sp->caseId == QLatin1String("BASE-04")
+            || sp->caseId == QLatin1String("BASE-05")) {
+            steadySpecs.append(sp);
+        } else if (deferOfficeSaveRoundtrip
+                   && (sp->caseId == QLatin1String("TC-OFF-001")
+                       || sp->caseId == QLatin1String("TC-OFF-003"))) {
+            deferredFileDialogSpecs.append(sp);
+        } else {
+            primaryDomainSpecs.append(sp);
         }
-        for (const TestCaseSpec *sp : steadySpecs) {
-            executeMiddleCaseWithGuards(*sp);
-        }
-        if (session.mainWindowReady && !session.isCancelled() && !session.sessionLostUnrecoverable) {
+    }
+
+    for (const TestCaseSpec *sp : steadySpecs) {
+        executeMiddleCaseWithGuards(*sp);
+    }
+    for (const TestCaseSpec *sp : primaryDomainSpecs) {
+        executeMiddleCaseWithGuards(*sp);
+    }
+    for (const TestCaseSpec *sp : deferredFileDialogSpecs) {
+        executeMiddleCaseWithGuards(*sp);
+    }
+    if (runHighExplore && !session.isCancelled() && !session.sessionLostUnrecoverable) {
+        ensureSessionHealthyOrRecover(QStringLiteral("DEEP_UI_CRAWL"));
+        if (session.mainWindowReady && !session.sessionLostUnrecoverable) {
             (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
-            executeHighExplorePhase(62);
+            executeHighExplorePhase();
             (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
-        }
-        for (const TestCaseSpec *sp : domainSpecs) {
-            executeMiddleCaseWithGuards(*sp);
-        }
-    } else {
-        for (const TestCaseSpec *sp : orderedMiddle) {
-            executeMiddleCaseWithGuards(*sp);
-        }
-        if (runHighExplore && !session.sessionLostUnrecoverable) {
-            executeHighExplorePhase(91);
         }
     }
 
@@ -1203,14 +1367,16 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
 
     // Stage 4: Graceful exit & residual/zombie check BEFORE forced cleanup (BASE-06)
     if (hasBase06) {
-        reportCaseProgress(base06Spec);
+        reportCaseStart(base06Spec);
         (void)caseExecutor.executeCase(base06Spec, QStringLiteral("execute"), session, recorder);
+        reportCaseDone(base06Spec);
     }
 
     // Stage 5: Optional second launch reusing same isolated task prefix (9.2 / A01 / T1)
     if (hasBase02Reuse) {
-        reportCaseProgress(base02ReuseSpec);
+        reportCaseStart(base02ReuseSpec);
         (void)caseExecutor.executeCase(base02ReuseSpec, QStringLiteral("execute"), session, recorder);
+        reportCaseDone(base02ReuseSpec);
     }
 
     // Verify package template directory inside rootfs was never mutated (A01)

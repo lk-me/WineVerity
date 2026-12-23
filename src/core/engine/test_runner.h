@@ -4,6 +4,7 @@
 #include "display/display_driver.h"
 #include "probe/control_probe.h"
 #include "report/result_aggregator.h"
+#include "tutorial/tutorial_ingestor.h"
 
 #include <QImage>
 #include <QRect>
@@ -33,6 +34,7 @@ struct RunProgressCallbacks {
 
 struct RunOptions {
     using AiTransportFactory = std::function<std::shared_ptr<IAiTransport>()>;
+    using WebFetchTransportFactory = std::function<std::shared_ptr<IWebFetchTransport>()>;
     using ControlProbeFactory = std::function<IControlProbe *()>;
     using TakeoverCallback = std::function<TakeoverOutcome(const VncTakeoverInfo &)>;
 
@@ -59,6 +61,14 @@ struct RunOptions {
     QList<TestCaseSpec> extraPlannedCases;           // Pre-authored cases from GUI AI Studio or CLI profile (validated & merged)
     QJsonObject precomputedAiAuthoringSummary;       // Optional summary metadata from GUI AI Studio
     QString precomputedProductDocMarkdown;           // Optional product usage doc from GUI AI Studio
+    // Hybrid Getting-Started Tutorial Knowledge Ingestion (Web Search + Uploaded Docs/Videos/URLs)
+    QStringList tutorialFiles;                       // Uploaded tutorial docs/images (.md .txt .html .pdf .docx .odt .png .jpg)
+    QStringList tutorialVideos;                      // Uploaded tutorial videos (.mp4 .mkv .webm .mov .avi + sidecar .srt/.vtt)
+    QStringList tutorialUrls;                        // Explicit user-provided tutorial URLs
+    bool enableWebTutorialSearch = false;            // Enable automatic web tutorial search (hybrid mode)
+    bool webTutorialSearchExplicit = false;          // True when caller explicitly set enableWebTutorialSearch
+    bool disableTutorialCache = false;               // Skip ~/.cache/WineVerity/tutorials cache
+    TutorialBundle precomputedTutorialBundle;        // Optional pre-ingested tutorial bundle from GUI AI Studio
     QString exportDynamicProfilePath;                // optional path to export HIGH exploration cases as LOW profile
     QString loginStrategy = QStringLiteral("skip");  // "skip" | "manual_takeover" | "interactive"
     int vncTakeoverTimeoutMs = 180000;
@@ -80,6 +90,7 @@ struct RunOptions {
     std::atomic<bool> *cancelFlag = nullptr;
     IReportStorage *reportStorage = nullptr;         // optional injectable report storage for deterministic G3 failure tests
     AiTransportFactory aiTransportFactory;           // optional injectable AI transport (defaults to HttpAiTransport)
+    WebFetchTransportFactory webFetchTransportFactory; // optional injectable HTTP transport for web tutorial search
     ControlProbeFactory controlProbeFactory;         // optional injectable Win32/MSAA control probe
     TakeoverCallback takeoverCallback;               // optional VNC manual login takeover handler
     RunProgressCallbacks callbacks;

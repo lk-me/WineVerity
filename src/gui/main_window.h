@@ -55,6 +55,7 @@ public:
     QWidget *workspaceStack() const { return m_stack; }
     void setDisplayFactoryForTesting(TestRunner::DisplayFactory factory);
     void setAiTransportFactoryForTesting(RunOptions::AiTransportFactory factory);
+    void setWebFetchTransportFactoryForTesting(RunOptions::WebFetchTransportFactory factory);
     void setControlProbeFactoryForTesting(RunOptions::ControlProbeFactory factory);
     void setTakeoverCallbackForTesting(RunOptions::TakeoverCallback cb);
     void setAiConfig(const AiConfig &cfg);
@@ -183,6 +184,7 @@ private:
     QFutureWatcher<AnalyzeOutcome> m_analyzeWatcher;
     TestRunner::DisplayFactory m_testDisplayFactory;
     RunOptions::AiTransportFactory m_testAiTransportFactory;
+    RunOptions::WebFetchTransportFactory m_testWebFetchTransportFactory;
     RunOptions::ControlProbeFactory m_testControlProbeFactory;
     RunOptions::TakeoverCallback m_testTakeoverCallback;
     AiConfig m_aiConfig;
@@ -247,6 +249,7 @@ private:
     QLabel *m_progressLabel = nullptr;
     QProgressBar *m_progressBar = nullptr;
     QPushButton *m_btnCancelAnalyze = nullptr;
+    int m_runProgressHighWater = 0;
 
     // Filter bar (affects ONLY tree view, NEVER summary denominators per v0.2 4.5)
     QLabel *m_lblFilterSev = nullptr;

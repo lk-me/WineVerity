@@ -32,29 +32,69 @@ bool matchesAnyKeyword(const QString &text, const QStringList &keywords) {
 
 bool classifySensitiveCpp(const ControlNode &c) {
     if (c.sensitive || c.role == QLatin1String("password_edit")) return true;
-    static const QStringList kSensitive = {
+    // Actual credential/payment/OTP/QR-login fields remain sensitive (redacted & PrivacyGuard blocked).
+    // Ambient toolbar buttons like "立即登录" / "Sign in" on a normal workspace are marked destructive below
+    // (never clicked by automation) rather than poisoning the entire workspace as a password screen!
+    static const QStringList kStrictSensitive = {
         QStringLiteral("password"), QStringLiteral("passwd"), QStringLiteral("secret"),
         QStringLiteral("token"), QStringLiteral("captcha"), QStringLiteral("otp"),
-        QStringLiteral("sign in"), QStringLiteral("log in"), QStringLiteral("login"),
         QStringLiteral("cvv"), QStringLiteral("credit card"),
-        QStringLiteral("密码"), QStringLiteral("验证码"), QStringLiteral("登录"),
-        QStringLiteral("支付"), QStringLiteral("银行卡")
+        QStringLiteral("密码"), QStringLiteral("验证码"), QStringLiteral("扫码登录"),
+        QStringLiteral("微信扫码"), QStringLiteral("支付"), QStringLiteral("银行卡")
     };
-    return matchesAnyKeyword(c.name, kSensitive) || matchesAnyKeyword(c.parentPath, kSensitive);
+    if (matchesAnyKeyword(c.name, kStrictSensitive) || matchesAnyKeyword(c.parentPath, kStrictSensitive)) {
+        return true;
+    }
+    const bool isTextInput = (c.role == QLatin1String("text_edit") || c.role == QLatin1String("edit"));
+    if (isTextInput) {
+        static const QStringList kInputLoginKeywords = {
+            QStringLiteral("sign in"), QStringLiteral("log in"), QStringLiteral("login"),
+            QStringLiteral("account"), QStringLiteral("账号"), QStringLiteral("登录")
+        };
+        if (matchesAnyKeyword(c.name, kInputLoginKeywords) || matchesAnyKeyword(c.parentPath, kInputLoginKeywords)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isSkipLoginPhrase(const QString &text) {
+    static const QStringList kSkipPhrases = {
+        QStringLiteral("暂不登录"), QStringLiteral("跳过登录"), QStringLiteral("稍后登录"),
+        QStringLiteral("以后登录"), QStringLiteral("暂不注册"), QStringLiteral("不登录"),
+        QStringLiteral("免登录"), QStringLiteral("未登录"), QStringLiteral("以后再说"),
+        QStringLiteral("下次再说"), QStringLiteral("not now"), QStringLiteral("skip sign in"),
+        QStringLiteral("skip login"), QStringLiteral("continue without signing in"),
+        QStringLiteral("use without"), QStringLiteral("stay signed out"), QStringLiteral("maybe later")
+    };
+    return matchesAnyKeyword(text, kSkipPhrases);
 }
 
 bool classifyDestructiveCpp(const ControlNode &c) {
     if (c.destructive) return true;
+    // Explicit skip-login / dismiss-auth-prompt buttons ("暂不登录", "Not now", "Continue without signing in")
+    // safely decline sign-in rather than triggering login; never misclassify them as destructive!
+    if (isSkipLoginPhrase(c.name)) {
+        static const QStringList kHardDestructive = {
+            QStringLiteral("delete"), QStringLiteral("format"), QStringLiteral("erase"),
+            QStringLiteral("wipe"), QStringLiteral("uninstall"), QStringLiteral("destroy"),
+            QStringLiteral("pay"), QStringLiteral("purchase"), QStringLiteral("transfer"),
+            QStringLiteral("删除"), QStringLiteral("清空"), QStringLiteral("格式化"),
+            QStringLiteral("卸载"), QStringLiteral("付款"), QStringLiteral("购买")
+        };
+        return matchesAnyKeyword(c.name, kHardDestructive);
+    }
     static const QStringList kDestructive = {
         QStringLiteral("delete"), QStringLiteral("remove"), QStringLiteral("format"),
         QStringLiteral("erase"), QStringLiteral("wipe"), QStringLiteral("reset"),
         QStringLiteral("uninstall"), QStringLiteral("destroy"), QStringLiteral("logout"),
-        QStringLiteral("sign out"), QStringLiteral("close"), QStringLiteral("exit"),
+        QStringLiteral("sign out"), QStringLiteral("sign in"), QStringLiteral("log in"), QStringLiteral("login"),
+        QStringLiteral("close"), QStringLiteral("exit"),
         QStringLiteral("send"), QStringLiteral("pay"), QStringLiteral("purchase"),
         QStringLiteral("transfer"), QStringLiteral("submit"),
         QStringLiteral("删除"), QStringLiteral("清空"), QStringLiteral("格式化"),
-        QStringLiteral("卸载"), QStringLiteral("注销"), QStringLiteral("关闭"),
-        QStringLiteral("退出"), QStringLiteral("发送"), QStringLiteral("付款"), QStringLiteral("购买")
+        QStringLiteral("卸载"), QStringLiteral("注销"), QStringLiteral("立即登录"), QStringLiteral("登录"),
+        QStringLiteral("关闭"), QStringLiteral("退出"), QStringLiteral("发送"), QStringLiteral("付款"), QStringLiteral("购买")
     };
     return matchesAnyKeyword(c.name, kDestructive);
 }
@@ -694,14 +734,30 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
     }
 
     if (needsOcrAugment && session.mainWindow.windowId != 0 && session.display()) {
-        const PrivacyCheckResult priv = PrivacyGuard::checkScreenContext(session.mainWindow.title, &snap);
+        // Offline tesseract runs 100% locally (zero network upload); always run it so WorkspaceBootstrap
+        // and local OCR can inspect titleless login/welcome overlays as well as owner-drawn Ribbons/Qt UIs!
         const QString tessBin = QStandardPaths::findExecutable(QStringLiteral("tesseract"));
-        if (priv.safeToSend && !tessBin.isEmpty()) {
-            const QImage frame = session.display()->captureWindow(session.mainWindow.windowId);
+        if (!tessBin.isEmpty()) {
+            // If an active foreground modal/popup window from the same app is currently occluding mainWindow
+            // (e.g. WPS "+ 新建" picker or optional login modal), OCR that foreground window using its real origin!
+            quint64 ocrWinId = session.mainWindow.windowId;
+            QPoint ocrOrigin = winOrigin;
+            const quint64 actId = session.display()->activeWindow();
+            if (actId != 0 && actId != session.mainWindow.windowId) {
+                for (const WindowInfo &w : session.display()->listWindows()) {
+                    if (w.windowId != actId) continue;
+                    if (w.geometry.isValid() && w.geometry.width() >= 180 && w.geometry.height() >= 120) {
+                        ocrWinId = actId;
+                        ocrOrigin = w.geometry.topLeft();
+                    }
+                    break;
+                }
+            }
+            const QImage frame = session.display()->captureWindow(ocrWinId);
             const FrameBlankAnalysis blank = IDisplayDriver::analyzeBlankness(frame);
             if (!frame.isNull() && frame.width() >= 100 && frame.height() >= 80 && blank.valid && !blank.isBlank) {
                 const QString langs = resolveTesseractLanguages(tessBin);
-                const QString winHex = QStringLiteral("0x%1").arg(session.mainWindow.windowId, 0, 16);
+                const QString winHex = QStringLiteral("0x%1").arg(ocrWinId, 0, 16);
 
                 auto runOcrOnImage = [&](const QImage &img, double scaleFactor, const QPoint &subOrigin) -> QList<ControlNode> {
                     QByteArray pngBytes;
@@ -732,7 +788,7 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
                             const int sh = std::max(8, static_cast<int>(n.rect.height() / scaleFactor));
                             n.rect = QRect(sx, sy, sw, sh);
                         }
-                        n.rect.translate(winOrigin + subOrigin);
+                        n.rect.translate(ocrOrigin + subOrigin);
                     }
                     return parsed;
                 };

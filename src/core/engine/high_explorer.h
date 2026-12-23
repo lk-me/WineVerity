@@ -10,6 +10,8 @@
 #include <QList>
 #include <QString>
 
+#include <functional>
+
 namespace wv {
 
 struct ExplorationSummary {
@@ -46,10 +48,13 @@ struct ExplorationSummary {
 // and exports verified dynamic cases constrained to LOW-intensity replay.
 class HighIntensityExplorer {
 public:
+    using ProgressCallback = std::function<void(int /*0..100*/, const QString &)>;
+
     static ExplorationSummary explore(RunSession &session,
                                       RunRecorder &recorder,
                                       const CaseExecutor &caseExecutor,
-                                      AiGateway &aiGateway);
+                                      AiGateway &aiGateway,
+                                      ProgressCallback progressCb = {});
 
     // Persists dynamic runtime-expanded cases as a LOW-constrained replayable profile JSON.
     static bool exportDynamicCasesAsLowProfile(const QList<TestCaseSpec> &dynamicSpecs,

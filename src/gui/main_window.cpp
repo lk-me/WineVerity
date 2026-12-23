@@ -135,6 +135,13 @@ void MainWindow::setAiTransportFactoryForTesting(RunOptions::AiTransportFactory 
     }
 }
 
+void MainWindow::setWebFetchTransportFactoryForTesting(RunOptions::WebFetchTransportFactory factory) {
+    m_testWebFetchTransportFactory = std::move(factory);
+    if (m_aiStudioWidget) {
+        m_aiStudioWidget->setWebFetchTransportFactoryForTesting(m_testWebFetchTransportFactory);
+    }
+}
+
 void MainWindow::setControlProbeFactoryForTesting(RunOptions::ControlProbeFactory factory) {
     m_testControlProbeFactory = std::move(factory);
 }
@@ -1497,12 +1504,14 @@ void MainWindow::setRunningState(bool running) {
     m_btnCancel->setEnabled(running);
     if (m_btnCompactCancel) m_btnCompactCancel->setEnabled(running);
     if (running) {
+        m_runProgressHighWater = 1;
         setConfigExpanded(false);
         updateProgressDisplay(true,
-                              2,
-                              formatStageProgressText(false, QStringLiteral("parse"), QFileInfo(m_editInput->text().trimmed()).fileName(), 2),
+                              1,
+                              formatStageProgressText(false, QStringLiteral("parse"), QFileInfo(m_editInput->text().trimmed()).fileName(), 1),
                               false);
     } else if (!m_analyzing) {
+        m_runProgressHighWater = 0;
         updateProgressDisplay(false, 0, QString(), false);
         if (activeWorkspacePage() == 0 && !m_cfgUserOverride) {
             setConfigExpanded(true);
@@ -1542,14 +1551,27 @@ void MainWindow::onStartTestClicked() {
     opts.aiModel = m_aiConfig.model;
     opts.enableAiDocAuthoring = opts.aiEnabled && m_aiConfig.enableDocDrivenAuthoring;
     opts.deepUiCrawl = (opts.intensity == Intensity::High) && m_aiConfig.deepUiCrawl;
-    if (m_aiStudioWidget && m_aiStudioWidget->hasAuthoredCasesForCurrentTarget()) {
-        const AiAuthoringResult &ar = m_aiStudioWidget->lastResult();
-        opts.extraPlannedCases = ar.authoredCases;
-        QJsonObject sumObj = ar.toJson();
-        sumObj.remove(QStringLiteral("cases"));
-        sumObj.remove(QStringLiteral("transcript"));
-        opts.precomputedAiAuthoringSummary = sumObj;
-        opts.precomputedProductDocMarkdown = ar.productDoc.markdownDoc;
+    if (m_aiStudioWidget) {
+        opts.tutorialFiles = m_aiStudioWidget->tutorialFiles();
+        opts.tutorialVideos = m_aiStudioWidget->tutorialVideos();
+        opts.tutorialUrls = m_aiStudioWidget->tutorialUrls();
+        if (!opts.tutorialFiles.isEmpty() || !opts.tutorialVideos.isEmpty() || !opts.tutorialUrls.isEmpty()
+            || !m_aiStudioWidget->webTutorialSearchEnabled()) {
+            opts.webTutorialSearchExplicit = true;
+            opts.enableWebTutorialSearch = m_aiStudioWidget->webTutorialSearchEnabled();
+        }
+        if (m_aiStudioWidget->hasAuthoredCasesForCurrentTarget()) {
+            const AiAuthoringResult &ar = m_aiStudioWidget->lastResult();
+            opts.extraPlannedCases = ar.authoredCases;
+            QJsonObject sumObj = ar.toJson();
+            sumObj.remove(QStringLiteral("cases"));
+            sumObj.remove(QStringLiteral("transcript"));
+            opts.precomputedAiAuthoringSummary = sumObj;
+            opts.precomputedProductDocMarkdown = ar.productDoc.markdownDoc;
+            if (ar.tutorialBundle.hasUsableContent() || !ar.tutorialBundle.sources.isEmpty()) {
+                opts.precomputedTutorialBundle = ar.tutorialBundle;
+            }
+        }
     }
     opts.loginStrategy = m_comboLogin->currentData().toString();
     opts.retainSandbox = !m_chkAutoDeleteSandbox->isChecked();
@@ -1605,6 +1627,7 @@ void MainWindow::onReplayFixedStressRequested(const QString &recipePath) {
 
 void MainWindow::launchRunWithOptions(RunOptions opts) {
     opts.aiTransportFactory = m_testAiTransportFactory;
+    opts.webFetchTransportFactory = m_testWebFetchTransportFactory;
     opts.controlProbeFactory = m_testControlProbeFactory;
     m_cancelFlag.store(false);
     opts.cancelFlag = &m_cancelFlag;
@@ -1677,8 +1700,13 @@ void MainWindow::launchRunWithOptions(RunOptions opts) {
     opts.callbacks.onProgress = [this, runGen](int percent, const QString &stage, const QString &detail) {
         QMetaObject::invokeMethod(this, [this, runGen, percent, stage, detail]() {
             if (m_closing || runGen != m_activeRunGen || !m_running) return;
-            const QString msg = formatStageProgressText(false, stage, detail, percent);
-            updateProgressDisplay(true, percent, msg, false);
+            int effPct = percent;
+            if (effPct >= 0) {
+                effPct = std::clamp(effPct, m_runProgressHighWater, 100);
+                m_runProgressHighWater = effPct;
+            }
+            const QString msg = formatStageProgressText(false, stage, detail, effPct);
+            updateProgressDisplay(true, effPct, msg, false);
             statusBar()->showMessage(msg);
         }, Qt::QueuedConnection);
     };
@@ -2367,10 +2395,35 @@ void MainWindow::onConfigureAiClicked() {
         ctlCard);
     chkUseInstalledOpt->setChecked(m_useInstalledAppRoot);
 
+    auto *cbSearchProv = new QComboBox(ctlCard);
+    cbSearchProv->addItem(trBi("自动混合 (优先搜索Key/降级公开文档)", "Auto Hybrid (Search API / Public Docs)"), QStringLiteral("auto"));
+    cbSearchProv->addItem(trBi("博查中文搜索 (Bocha API)", "Bocha Search API"), QStringLiteral("bocha"));
+    cbSearchProv->addItem(trBi("Tavily AI Search API", "Tavily AI Search API"), QStringLiteral("tavily"));
+    cbSearchProv->addItem(trBi("自建 SearXNG (零 Key)", "Self-Hosted SearXNG"), QStringLiteral("searxng"));
+    cbSearchProv->addItem(trBi("Bing Web Search API", "Bing Web Search API"), QStringLiteral("bing"));
+    cbSearchProv->addItem(trBi("仅公开文档 (Wikipedia/GitHub/DDG)", "Public Docs Only"), QStringLiteral("public_docs"));
+    cbSearchProv->addItem(trBi("关闭联网检索", "Disabled"), QStringLiteral("off"));
+    {
+        const int spIdx = cbSearchProv->findData(m_aiConfig.webSearchProvider.trimmed().toLower());
+        if (spIdx >= 0) cbSearchProv->setCurrentIndex(spIdx);
+    }
+    auto *edSearchKey = new QLineEdit(m_aiConfig.webSearchApiKey, ctlCard);
+    edSearchKey->setEchoMode(QLineEdit::Password);
+    edSearchKey->setPlaceholderText(trBi("可选：博查/Tavily/Bing Key（留空自动用免费公开文档）",
+                                         "Optional: Bocha/Tavily/Bing Key (empty uses zero-key public docs)"));
+    auto *edSearchEndpoint = new QLineEdit(m_aiConfig.webSearchEndpoint, ctlCard);
+    edSearchEndpoint->setPlaceholderText(trBi("可选：SearXNG 或自定义搜索 URL", "Optional: SearXNG or custom search URL"));
+
     budgetGrid->addWidget(new QLabel(trBi("就绪超时覆写 (ms):", "Ready Timeout Override (ms):"), ctlCard), 3, 2);
     budgetGrid->addWidget(spReadyTimeout, 3, 3);
     budgetGrid->addWidget(new QLabel(trBi("稳定窗口覆写 (ms):", "Stable Window Override (ms):"), ctlCard), 4, 0);
     budgetGrid->addWidget(spStableWin, 4, 1);
+    budgetGrid->addWidget(new QLabel(trBi("教程联网检索源:", "Web Tutorial Search:"), ctlCard), 4, 2);
+    budgetGrid->addWidget(cbSearchProv, 4, 3);
+    budgetGrid->addWidget(new QLabel(trBi("搜索 API Key:", "Search API Key:"), ctlCard), 5, 0);
+    budgetGrid->addWidget(edSearchKey, 5, 1);
+    budgetGrid->addWidget(new QLabel(trBi("自定义搜索地址:", "Search Endpoint:"), ctlCard), 5, 2);
+    budgetGrid->addWidget(edSearchEndpoint, 5, 3);
 
     ctlVBox->addLayout(budgetGrid);
     ctlVBox->addWidget(chkDocAuthoring);
@@ -2429,6 +2482,10 @@ void MainWindow::onConfigureAiClicked() {
         c.deepUiCrawl = chkDeepCrawl->isChecked();
         c.maxAuthoredUiCases = spMaxAuthored->value();
         c.maxExecDynamicCases = spMaxExecDyn->value();
+        c.webSearchProvider = cbSearchProv->currentData().toString().trimmed().toLower();
+        c.enableWebTutorialSearch = (c.webSearchProvider != QLatin1String("off"));
+        c.webSearchApiKey = edSearchKey->text().trimmed();
+        c.webSearchEndpoint = edSearchEndpoint->text().trimmed();
         if (c.providerId.isEmpty() || c.providerId == QLatin1String("custom")) {
             c.providerId = AiConfig::inferProviderId(c.endpoint);
         }

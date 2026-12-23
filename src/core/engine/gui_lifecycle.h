@@ -15,6 +15,7 @@ public:
     static bool isWineInfraWindow(const WindowInfo &w, const QSet<qint64> &wineInfraPids);
     static bool isSplashWindow(const WindowInfo &w);
     static bool isLoginDialogWindow(const WindowInfo &w);
+    static bool isOfficeRecoveryDialog(const WindowInfo &w);
 
     // Ensures session.mainWindow still exists in display->listWindows(). If the initial
     // splash/launcher shell window was closed and replaced by a live successor main window

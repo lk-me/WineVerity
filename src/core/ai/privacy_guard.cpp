@@ -94,9 +94,11 @@ PrivacyCheckResult PrivacyGuard::checkScreenContext(const QString &windowTitle,
                                                     const ControlTreeSnapshot *controls,
                                                     const QString &ocrExcerpt) {
     PrivacyCheckResult res;
-    const QString combined = (windowTitle + QLatin1Char('\n') + ocrExcerpt).toLower();
+    const QString titleLow = windowTitle.toLower();
+    const QString ocrLow = ocrExcerpt.toLower();
 
-    static const QStringList kSensitivePhrases = {
+    // Window titles explicitly naming a login/auth/payment dialog always block outbound vision/AI
+    static const QStringList kSensitiveTitlePhrases = {
         QStringLiteral("sign in"), QStringLiteral("log in"), QStringLiteral("login"),
         QStringLiteral("password"), QStringLiteral("verification code"), QStringLiteral("captcha"),
         QStringLiteral("two-factor"), QStringLiteral("2fa"), QStringLiteral("credit card"),
@@ -105,10 +107,26 @@ PrivacyCheckResult PrivacyGuard::checkScreenContext(const QString &windowTitle,
         QStringLiteral("身份验证"), QStringLiteral("扫码登录"), QStringLiteral("支付"),
         QStringLiteral("付款"), QStringLiteral("银行卡")
     };
+    for (const QString &kw : kSensitiveTitlePhrases) {
+        if (titleLow.contains(kw)) {
+            res.matchedSignals.append(QStringLiteral("title:%1").arg(kw));
+        }
+    }
 
-    for (const QString &kw : kSensitivePhrases) {
-        if (combined.contains(kw)) {
-            res.matchedSignals.append(QStringLiteral("text:%1").arg(kw));
+    // OCR body check focuses on genuine credential/QR-login/payment forms so a harmless corner
+    // "立即登录" button on a normal document workspace/hub does not falsely disable vision for the whole run.
+    static const QStringList kSensitiveOcrPhrases = {
+        QStringLiteral("password"), QStringLiteral("verification code"), QStringLiteral("captcha"),
+        QStringLiteral("two-factor"), QStringLiteral("2fa"), QStringLiteral("credit card"),
+        QStringLiteral("payment"), QStringLiteral("checkout"),
+        QStringLiteral("密码"), QStringLiteral("验证码"), QStringLiteral("身份验证"),
+        QStringLiteral("扫码登录"), QStringLiteral("微信扫码"), QStringLiteral("登录一下"),
+        QStringLiteral("账号登录"), QStringLiteral("手机登录"), QStringLiteral("支付"),
+        QStringLiteral("付款"), QStringLiteral("银行卡")
+    };
+    for (const QString &kw : kSensitiveOcrPhrases) {
+        if (ocrLow.contains(kw)) {
+            res.matchedSignals.append(QStringLiteral("ocr:%1").arg(kw));
         }
     }
 

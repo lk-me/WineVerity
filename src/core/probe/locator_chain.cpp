@@ -326,6 +326,12 @@ LocatorMatch LocatorChain::locateViaKeyTips(const LocatorTarget &target, const L
     LocatorMatch m;
     m.strategyUsed = QStringLiteral("keytips_accelerator");
 
+    if (!ctx.capabilities.keytipsAvailable) {
+        m.reasonCode = QStringLiteral("KEYTIPS_UNAVAILABLE");
+        m.detail = QStringLiteral("CapabilityProbe reported keytips_available=false for this application");
+        return m;
+    }
+
     if (!ctx.display || ctx.windowId == 0) {
         m.reasonCode = QStringLiteral("NO_TARGET_WINDOW");
         m.detail = QStringLiteral("No target display/window for KeyTips accelerator");
@@ -644,11 +650,14 @@ LocatorMatch LocatorChain::locateViaVisionSom(const LocatorTarget &target, const
         }
     }
 
+    ControlTreeSnapshot visionOnlyTree;
     const ControlTreeSnapshot *effectiveTree = useAugmented ? &augmentedTree : ctx.controlTree;
     if (!effectiveTree || !effectiveTree->valid) {
-        m.reasonCode = QStringLiteral("SOM_FRAME_UNAVAILABLE");
-        m.detail = QStringLiteral("Window frame or candidate regions unavailable for SoM");
-        return m;
+        // Icon-only / post-tab-switch frames may have 0 Win32 and 0 OCR controls;
+        // still allow PrivacyGuard-checked VLM visual grounding via normalized coordinates!
+        visionOnlyTree.valid = true;
+        visionOnlyTree.probeName = QStringLiteral("vision_only");
+        effectiveTree = &visionOnlyTree;
     }
 
     const PrivacyCheckResult augPriv = PrivacyGuard::checkScreenContext(ctx.windowTitle, effectiveTree);
@@ -661,39 +670,76 @@ LocatorMatch LocatorChain::locateViaVisionSom(const LocatorTarget &target, const
     const QImage redactedFrame = PrivacyGuard::redactImageRegions(
         frame, effectiveTree->allSensitiveRects(), ctx.windowGeometry.topLeft());
     const SomAnnotationResult som = SomAnnotator::annotate(redactedFrame, *effectiveTree, ctx.windowGeometry.topLeft());
-    if (som.markToControl.isEmpty()) {
-        m.reasonCode = QStringLiteral("SOM_NO_MARKS");
-        m.detail = QStringLiteral("No SoM markable candidates on current frame");
-        return m;
-    }
+    const QImage visualInput = !som.annotatedImage.isNull() ? som.annotatedImage : redactedFrame;
 
     const QString wanted = !target.targetPath.isEmpty() ? target.targetPath : target.targetName;
-    const QStringList hist{QStringLiteral("LOCATE_TARGET:%1").arg(wanted)};
-    const AiExploreProposal prop = ctx.aiGateway->proposeExplorationStep(
-        som.annotatedImage, ctx.windowTitle, *effectiveTree, som.markToControl,
-        hist, 1, QStringLiteral("locator_som"), ctx.cancelFlag);
-    if (!prop.ok || prop.targetMarkId <= 0 || !som.markToControl.contains(prop.targetMarkId)) {
-        m.reasonCode = prop.reasonCode.isEmpty() ? QStringLiteral("VISION_SOM_NOT_FOUND") : prop.reasonCode;
-        m.detail = QStringLiteral("Vision SoM could not resolve target '%1'").arg(wanted);
+    const AiVisualTargetMatch vm = ctx.aiGateway->locateTargetOnSomImage(
+        visualInput, ctx.windowTitle, wanted, *effectiveTree, som.markToControl, ctx.cancelFlag);
+    if (!vm.ok || !vm.found) {
+        m.reasonCode = vm.reasonCode.isEmpty() ? QStringLiteral("VISION_SOM_NOT_FOUND") : vm.reasonCode;
+        m.detail = !vm.detail.isEmpty() ? vm.detail : QStringLiteral("Vision SoM could not resolve target '%1'").arg(wanted);
         return m;
     }
 
-    const ControlNode hit = som.markToControl.value(prop.targetMarkId);
-    if (hit.destructive) {
-        m.destructive = true;
-        m.reasonCode = QStringLiteral("CLICK_TARGET_DESTRUCTIVE");
-        m.detail = QStringLiteral("Vision SoM resolved destructive control '%1'; blocked").arg(hit.name);
+    if (vm.markId > 0 && som.markToControl.contains(vm.markId)) {
+        const ControlNode hit = som.markToControl.value(vm.markId);
+        if (hit.destructive) {
+            m.destructive = true;
+            m.reasonCode = QStringLiteral("CLICK_TARGET_DESTRUCTIVE");
+            m.detail = QStringLiteral("Vision SoM resolved destructive control '%1'; blocked").arg(hit.name);
+            return m;
+        }
+        m.ok = true;
+        m.verified = true;
+        m.confidence = std::clamp(vm.confidence, 0.60, 0.92);
+        m.matchedControl = hit;
+        m.bounds = hit.rect;
+        m.clickPoint = hit.rect.center();
+        m.detail = QStringLiteral("Located via PrivacyGuard-redacted vision_som mark #%1 '%2' at (%3,%4)")
+                       .arg(vm.markId).arg(hit.name).arg(m.clickPoint.x()).arg(m.clickPoint.y());
         return m;
     }
 
-    m.ok = true;
-    m.verified = true;
-    m.confidence = 0.82;
-    m.matchedControl = hit;
-    m.bounds = hit.rect;
-    m.clickPoint = hit.rect.center();
-    m.detail = QStringLiteral("Located via PrivacyGuard-redacted vision_som mark #%1 at (%2,%3)")
-                   .arg(prop.targetMarkId).arg(m.clickPoint.x()).arg(m.clickPoint.y());
+    // Universal icon-button fallback: VLM returned normalized coordinates (0..1000) for an unlabeled icon
+    if (vm.hasNormPoint && vm.confidence >= 0.68 && ctx.windowGeometry.isValid()
+        && ctx.windowGeometry.width() >= 64 && ctx.windowGeometry.height() >= 48) {
+        const int gx = std::clamp(ctx.windowGeometry.left() + (vm.xNorm * ctx.windowGeometry.width()) / 1000,
+                                  ctx.windowGeometry.left() + 1, ctx.windowGeometry.right() - 1);
+        const int gy = std::clamp(ctx.windowGeometry.top() + (vm.yNorm * ctx.windowGeometry.height()) / 1000,
+                                  ctx.windowGeometry.top() + 1, ctx.windowGeometry.bottom() - 1);
+        const QPoint pt(gx, gy);
+        if (ctx.windowGeometry.contains(pt)) {
+            // R9 & PrivacyGuard safety check: never click inside any destructive or sensitive leaf control rect!
+            for (const auto &w : effectiveTree->windows) {
+                for (const auto &c : w.controls) {
+                    if (!(c.destructive || c.sensitive) || !c.rect.isValid() || !c.rect.contains(pt)) {
+                        continue;
+                    }
+                    const bool isLargeContainer = (c.role == QLatin1String("control")
+                                                   || c.role == QLatin1String("pane")
+                                                   || c.role == QLatin1String("window"))
+                        && c.rect.width() >= (ctx.windowGeometry.width() * 7) / 10
+                        && c.rect.height() >= (ctx.windowGeometry.height() * 7) / 10;
+                    if (isLargeContainer) continue;
+                    m.destructive = true;
+                    m.reasonCode = QStringLiteral("CLICK_TARGET_DESTRUCTIVE");
+                    m.detail = QStringLiteral("Vision SoM point (%1,%2) intersects blocked control '%3'").arg(gx).arg(gy).arg(c.name);
+                    return m;
+                }
+            }
+            m.ok = true;
+            m.verified = true;
+            m.confidence = std::clamp(vm.confidence, 0.68, 0.86);
+            m.bounds = QRect(gx - 12, gy - 12, 24, 24);
+            m.clickPoint = pt;
+            m.detail = QStringLiteral("Located via PrivacyGuard-redacted vision_som visual point (%1,%2) (%3)")
+                           .arg(gx).arg(gy).arg(vm.detail);
+            return m;
+        }
+    }
+
+    m.reasonCode = QStringLiteral("VISION_SOM_NOT_FOUND");
+    m.detail = QStringLiteral("Vision SoM could not resolve target '%1'").arg(wanted);
     return m;
 }
 
@@ -716,39 +762,165 @@ LocatorMatch LocatorChain::locate(const LocatorTarget &target, const LocatorCont
         }
     }
 
+    const bool visionCanDisambiguate = ctx.capabilities.visionModelAvailable
+                                       && ctx.capabilities.somAvailable
+                                       && ctx.aiGateway != nullptr
+                                       && ctx.aiGateway->config().enabled;
+
+    auto runSinglePass = [&](const LocatorTarget &tgt,
+                             const LocatorContext &passCtx,
+                             bool skipKeyTips,
+                             QStringList *triedOut) -> LocatorMatch {
+        QStringList tried;
+        LocatorMatch unverifiedFallback;
+        bool hasUnverified = false;
+        LocatorMatch deferredAmbiguous;
+        bool hasDeferredAmbiguous = false;
+        LocatorMatch lastFail;
+
+        for (const auto &strat : strategies) {
+            if (skipKeyTips && strat->name() == QLatin1String("keytips_accelerator")) {
+                continue;
+            }
+            tried.append(strat->name());
+            LocatorMatch res = strat->locate(tgt, passCtx);
+            res.triedStrategies = tried;
+            if (res.destructive) {
+                // R9 hard short-circuit: NEVER bypass destructive control rejection!
+                if (triedOut) *triedOut = tried;
+                return res;
+            }
+            if (res.ambiguous) {
+                // R9: when OCR finds duplicate labels AND vision_som is enabled, allow VLM SoM
+                // one disambiguation attempt; if vision cannot uniquely ground it, still return CLICK_TARGET_AMBIGUOUS!
+                if (strat->name() == QLatin1String("offline_ocr") && visionCanDisambiguate) {
+                    deferredAmbiguous = res;
+                    hasDeferredAmbiguous = true;
+                    continue;
+                }
+                if (triedOut) *triedOut = tried;
+                return res;
+            }
+            if (res.ok) {
+                if (triedOut) *triedOut = tried;
+                return res;
+            }
+            if (res.unverified && !hasUnverified) {
+                unverifiedFallback = res;
+                hasUnverified = true;
+            }
+            lastFail = res;
+        }
+
+        if (triedOut) *triedOut = tried;
+        if (hasDeferredAmbiguous) {
+            deferredAmbiguous.triedStrategies = tried;
+            return deferredAmbiguous;
+        }
+        if (hasUnverified) {
+            unverifiedFallback.triedStrategies = tried;
+            return unverifiedFallback;
+        }
+        if (lastFail.reasonCode.isEmpty()) {
+            lastFail.reasonCode = QStringLiteral("CLICK_TARGET_NOT_FOUND");
+            lastFail.detail = QStringLiteral("All locator strategies failed (%1)").arg(tried.join(QStringLiteral(", ")));
+        }
+        lastFail.triedStrategies = tried;
+        return lastFail;
+    };
+
     QStringList tried;
-    LocatorMatch unverifiedFallback;
-    bool hasUnverified = false;
-    LocatorMatch lastFail;
-
-    for (const auto &strat : strategies) {
-        tried.append(strat->name());
-        LocatorMatch res = strat->locate(target, ctx);
-        res.triedStrategies = tried;
-        if (res.ambiguous || res.destructive) {
-            // R9 hard short-circuit: NEVER bypass ambiguous or destructive control rejection!
-            return res;
-        }
-        if (res.ok) {
-            return res;
-        }
-        if (res.unverified && !hasUnverified) {
-            unverifiedFallback = res;
-            hasUnverified = true;
-        }
-        lastFail = res;
+    LocatorMatch first = runSinglePass(target, ctx, false, &tried);
+    if (first.ok || first.destructive || first.ambiguous || first.unverified) {
+        return first;
     }
 
-    if (hasUnverified) {
-        unverifiedFallback.triedStrategies = tried;
-        return unverifiedFallback;
+    // U4: Universal multi-level Ribbon/Menu path walking (e.g. "插入 > 表格" or "页面布局 > 页边距"):
+    // When the leaf target is not visible on the current tab/screen (and KeyTips did not handle it),
+    // locate & click the parent top-level tab/menu first, wait for the sub-ribbon/menu to render,
+    // and then locate the leaf on the freshly revealed screen!
+    if (target.targetPath.contains(QLatin1Char('>')) && ctx.display && ctx.windowId != 0) {
+        const QString parentSeg = target.targetPath.section(QLatin1Char('>'), 0, 0).trimmed();
+        const QString leafSeg = !target.targetName.trimmed().isEmpty()
+            ? target.targetName.trimmed()
+            : target.targetPath.section(QLatin1Char('>'), -1).trimmed();
+        if (!parentSeg.isEmpty() && !leafSeg.isEmpty() && parentSeg.compare(leafSeg, Qt::CaseInsensitive) != 0) {
+            QStringList parentCandidates{parentSeg};
+            if (parentSeg == QStringLiteral("页面布局")) parentCandidates.append(QStringLiteral("页面"));
+            else if (parentSeg == QStringLiteral("布局")) parentCandidates.append(QStringLiteral("页面"));
+            else if (parentSeg == QStringLiteral("页面")) parentCandidates.append(QStringLiteral("页面布局"));
+            else if (parentSeg == QStringLiteral("文件")) parentCandidates.append(QStringLiteral("File"));
+
+            // Find parent tab via ControlTree -> Top-Ribbon OCR -> VisionSoM
+            QPoint parentClickPt;
+            bool foundParent = false;
+            QString parentMatchedName;
+            const QImage preFrame = ctx.display->captureWindow(ctx.windowId);
+            QList<ControlNode> freshOcr;
+            if (!preFrame.isNull()) {
+                if (ctx.ocrOverride) {
+                    freshOcr = ctx.ocrOverride(preFrame, ctx.windowGeometry.topLeft());
+                } else if (ctx.capabilities.offlineOcrAvailable) {
+                    freshOcr = runTesseractOnWindowFrame(preFrame, ctx.windowGeometry.topLeft(), ctx.windowId);
+                }
+            }
+            const int topRibbonMaxY = ctx.windowGeometry.isValid() ? (ctx.windowGeometry.top() + 140) : 140;
+
+            for (const QString &cand : parentCandidates) {
+                QList<ControlNode> topTabHits;
+                QList<ControlNode> anyHits;
+                for (const ControlNode &n : freshOcr) {
+                    if (n.destructive || n.sensitive || !n.rect.isValid()) continue;
+                    if (n.name.trimmed().compare(cand, Qt::CaseInsensitive) == 0) {
+                        anyHits.append(n);
+                        if (n.rect.top() <= topRibbonMaxY) topTabHits.append(n);
+                    }
+                }
+                if (topTabHits.size() == 1) {
+                    parentClickPt = topTabHits.first().rect.center();
+                    parentMatchedName = cand;
+                    foundParent = true;
+                    break;
+                }
+                if (anyHits.size() == 1) {
+                    parentClickPt = anyHits.first().rect.center();
+                    parentMatchedName = cand;
+                    foundParent = true;
+                    break;
+                }
+                LocatorTarget pTgt;
+                pTgt.targetName = cand;
+                const LocatorMatch pm = locateViaControlTree(pTgt, ctx);
+                if (pm.ok) {
+                    parentClickPt = pm.clickPoint;
+                    parentMatchedName = cand;
+                    foundParent = true;
+                    break;
+                }
+            }
+
+            if (foundParent && ctx.display->activateWindow(ctx.windowId)
+                && ctx.display->sendClick(parentClickPt.x(), parentClickPt.y(), 1)) {
+                QThread::msleep(380);
+                // Re-probe fresh OCR on the newly revealed tab/menu without stale controlTree
+                LocatorContext subCtx = ctx;
+                subCtx.controlTree = nullptr;
+                LocatorTarget leafTgt = target;
+                leafTgt.targetName = leafSeg;
+                leafTgt.targetPath = leafSeg;
+                QStringList subTried;
+                LocatorMatch subRes = runSinglePass(leafTgt, subCtx, true, &subTried);
+                if (subRes.ok) {
+                    subRes.detail = QStringLiteral("Path-walked via parent '%1' (%2,%3) -> %4")
+                        .arg(parentMatchedName).arg(parentClickPt.x()).arg(parentClickPt.y()).arg(subRes.detail);
+                    subRes.triedStrategies = tried;
+                    return subRes;
+                }
+            }
+        }
     }
-    if (lastFail.reasonCode.isEmpty()) {
-        lastFail.reasonCode = QStringLiteral("CLICK_TARGET_NOT_FOUND");
-        lastFail.detail = QStringLiteral("All locator strategies failed (%1)").arg(tried.join(QStringLiteral(", ")));
-    }
-    lastFail.triedStrategies = tried;
-    return lastFail;
+
+    return first;
 }
 
 } // namespace wv

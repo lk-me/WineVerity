@@ -5,6 +5,7 @@
 #include "engine/test_runner.h"
 #include "plan/plan_compiler.h"
 
+#include <QCheckBox>
 #include <QFutureWatcher>
 #include <QLabel>
 #include <QLineEdit>
@@ -37,7 +38,20 @@ public:
                           const QString &profilesDir);
     void setAiSettings(bool aiEnabled, const AiConfig &cfg);
     void setAiTransportFactoryForTesting(RunOptions::AiTransportFactory factory);
+    void setWebFetchTransportFactoryForTesting(RunOptions::WebFetchTransportFactory factory);
     void setPostLoginCatalogStats(int controlsDiscovered, int subitemsDiscovered, int authoredUiCases, const QStringList &samplePaths);
+
+    // Hybrid getting-started tutorial attachments (uploaded docs/videos/folders/URLs + web search toggle)
+    void addTutorialFiles(const QStringList &paths);
+    void addTutorialVideos(const QStringList &paths);
+    void addTutorialFolder(const QString &dirPath);
+    void addTutorialUrl(const QString &url);
+    void clearTutorialSources();
+    void setWebTutorialSearchEnabled(bool enabled);
+    bool webTutorialSearchEnabled() const;
+    QStringList tutorialFiles() const { return m_tutorialFiles; }
+    QStringList tutorialVideos() const { return m_tutorialVideos; }
+    QStringList tutorialUrls() const { return m_tutorialUrls; }
 
     bool hasAuthoredCasesForCurrentTarget() const;
     const AiAuthoringResult &lastResult() const { return m_result; }
@@ -58,6 +72,11 @@ private slots:
     void onCancelClicked();
     void onApplyClicked();
     void onExportClicked();
+    void onUploadDocClicked();
+    void onUploadVideoClicked();
+    void onUploadFolderClicked();
+    void onAddTutorialUrlClicked();
+    void onClearTutorialsClicked();
     void onSendFollowUpClicked();
     void onGenerateFinished();
     void onRefineFinished();
@@ -73,6 +92,7 @@ private:
     void setupUi();
     void setBusy(bool busy);
     void refreshViews();
+    void refreshTutorialSummary();
 
     AppManifest m_manifest;
     CandidateEntry m_entry;
@@ -82,6 +102,11 @@ private:
     bool m_aiEnabled = false;
     AiConfig m_aiConfig;
     RunOptions::AiTransportFactory m_testTransportFactory;
+    RunOptions::WebFetchTransportFactory m_testWebFetchTransportFactory;
+
+    QStringList m_tutorialFiles;
+    QStringList m_tutorialVideos;
+    QStringList m_tutorialUrls;
 
     AiAuthoringResult m_result;
     bool m_hasResult = false;
@@ -105,6 +130,15 @@ private:
     QPushButton *m_btnCancel = nullptr;
     QPushButton *m_btnApply = nullptr;
     QPushButton *m_btnExport = nullptr;
+
+    QCheckBox *m_chkWebTutorial = nullptr;
+    QPushButton *m_btnUploadDoc = nullptr;
+    QPushButton *m_btnUploadVideo = nullptr;
+    QPushButton *m_btnUploadFolder = nullptr;
+    QLineEdit *m_editTutorialUrl = nullptr;
+    QPushButton *m_btnAddTutorialUrl = nullptr;
+    QPushButton *m_btnClearTutorials = nullptr;
+    QLabel *m_lblTutorialSummary = nullptr;
 
     QWidget *m_progressWrap = nullptr;
     QLabel *m_lblProgress = nullptr;

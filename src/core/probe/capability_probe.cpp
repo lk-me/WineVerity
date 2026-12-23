@@ -4,7 +4,9 @@
 #include "ai/privacy_guard.h"
 #include "arch/arch_probe.h"
 #include "engine/run_session.h"
+#include "parity/image_diff.h"
 #include "probe/control_probe.h"
+#include "probe/locator_chain.h"
 
 #include <QJsonArray>
 #include <QProcess>
@@ -166,7 +168,9 @@ CapabilityReport CapabilityProbe::probeRuntime(RunSession &session,
     probeLocalOcr(&cap.tesseractAvailable, &cap.tesseractChiSimAvailable);
     cap.offlineOcrAvailable = cap.tesseractAvailable;
 
-    // 2b. KeyTips accelerator capability (A4: requires profile keytips_map + keyboard + verification channel)
+    // 2b. KeyTips accelerator capability (A4 + U1):
+    // NEVER statically assume KeyTips works on every Office-profile app (e.g. WPS Office 12 uses Qt UI,
+    // not MS Office 2024 Alt KeyTips)! Verify BOTH version metadata compatibility AND live Alt response!
     const QJsonObject &ktMap = session.result().plan.keytipsMap;
     if (!ktMap.isEmpty()) {
         const QJsonObject bindings = ktMap.value(QLatin1String("bindings")).isObject()
@@ -180,35 +184,57 @@ CapabilityReport CapabilityProbe::probeRuntime(RunSession &session,
         }
         cap.keytipsUiLanguage = langList.join(QStringLiteral(","));
         const bool canVerify = cap.offlineOcrAvailable || session.availableCaps.contains(QStringLiteral("display_capture"));
+        const QString versionHint = QStringLiteral("%1 %2")
+            .arg(session.result().appName, session.result().appVersion).trimmed();
+        QString compatErr;
+        const bool versionCompat = LocatorChain::isKeyTipsMapCompatible(ktMap, versionHint, QString(), &compatErr);
+        bool liveAltResponds = true;
+        if (versionCompat && !bindings.isEmpty() && session.availableCaps.contains(QStringLiteral("keyboard"))
+            && canVerify && session.display() && session.mainWindowReady && session.mainWindow.windowId != 0) {
+            (void)session.display()->activateWindow(session.mainWindow.windowId);
+            QThread::msleep(120);
+            const QImage beforeAlt = session.display()->captureWindow(session.mainWindow.windowId);
+            const KeyComboResult altKr = session.display()->sendKeyCombo(
+                {QStringLiteral("Alt")}, session.mainWindow.windowId, cancelFlag);
+            if (altKr.ok) {
+                QThread::msleep(280);
+                const QImage afterAlt = session.display()->captureWindow(session.mainWindow.windowId);
+                (void)session.display()->sendKeyCombo(
+                    {QStringLiteral("Escape")}, session.mainWindow.windowId, cancelFlag);
+                QThread::msleep(140);
+                if (!beforeAlt.isNull() && !afterAlt.isNull()) {
+                    const QRect topBand(0, 0, beforeAlt.width(), std::min(beforeAlt.height(), 180));
+                    const ImageDiffResult diff = ImageDiff::compare(beforeAlt, afterAlt, topBand, 8);
+                    liveAltResponds = (diff.comparable && diff.pixelDiffRatio >= 0.0004);
+                } else {
+                    liveAltResponds = false;
+                }
+            } else {
+                liveAltResponds = false;
+            }
+        }
         cap.keytipsAvailable = !bindings.isEmpty()
+                               && versionCompat
+                               && liveAltResponds
                                && session.availableCaps.contains(QStringLiteral("keyboard"))
                                && canVerify;
     }
 
-    // 3. Active vision capability probe (64x64 PNG random-digit verification; overrides name guessing!)
-    // Privacy guard: NEVER trigger outbound vision requests while a sensitive/password screen is active.
+    // 3. Active vision capability probe (64x64 synthetic random-digit PNG in RAM — ZERO app UI pixels sent!).
+    // Therefore NEVER defer this synthetic probe because of an app's current screen; real app screenshots
+    // still enforce PrivacyGuard::checkScreenContext strictly right before outbound transmission.
+    Q_UNUSED(privacyBlockedScreen);
+    Q_UNUSED(privacyBlockReason);
     if (aiGateway && aiGateway->config().enabled) {
-        if (privacyBlockedScreen) {
-            cap.visionModelAvailable = false;
-            cap.visionProbeStatus = QStringLiteral("DEFERRED_PRIVACY_SENSITIVE");
-            cap.visionProbeModel = !aiGateway->config().visionModel.trimmed().isEmpty()
-                ? aiGateway->config().visionModel.trimmed()
-                : aiGateway->config().model.trimmed();
-            cap.visionProbeDetail = privacyBlockReason.isEmpty()
-                ? QStringLiteral("Deferred vision probe on sensitive UI screen")
-                : privacyBlockReason;
-            cap.somAvailable = false;
-        } else {
-            const VisionProbeResult vr = aiGateway->hasProbedVision()
-                ? aiGateway->lastVisionProbe()
-                : aiGateway->probeVisionCapability(cancelFlag);
-            cap.visionModelAvailable = vr.supported;
-            cap.visionProbeStatus = vr.status;
-            cap.visionProbeModel = vr.model;
-            cap.visionProbeLatencyMs = vr.latencyMs;
-            cap.visionProbeDetail = vr.detail;
-            cap.somAvailable = vr.supported && (session.display() != nullptr);
-        }
+        const VisionProbeResult vr = aiGateway->hasProbedVision()
+            ? aiGateway->lastVisionProbe()
+            : aiGateway->probeVisionCapability(cancelFlag);
+        cap.visionModelAvailable = vr.supported;
+        cap.visionProbeStatus = vr.status;
+        cap.visionProbeModel = vr.model;
+        cap.visionProbeLatencyMs = vr.latencyMs;
+        cap.visionProbeDetail = vr.detail;
+        cap.somAvailable = vr.supported && (session.display() != nullptr);
     } else {
         cap.visionModelAvailable = false;
         cap.visionProbeStatus = QStringLiteral("DISABLED");

@@ -52,9 +52,20 @@ struct AiConfig {
     int maxAuthoredUiCases = 3500;
     int maxExecDynamicCases = 30;
 
+    // Hybrid Tutorial Knowledge Engine (Web Search + User Docs/Videos)
+    bool enableWebTutorialSearch = true;                     // Hybrid mode default ON (gracefully degrades offline)
+    QString webSearchProvider = QStringLiteral("auto");      // "auto" | "bocha" | "tavily" | "searxng" | "bing" | "public_docs" | "off"
+    QString webSearchEndpoint;                               // Custom search endpoint (required for searxng)
+    QString webSearchApiKey;                                 // Optional Search API key (bocha/tavily/bing), never serialized into reports/logs
+    QString webSearchApiKeyEnvVar = QStringLiteral("WINEVERITY_SEARCH_API_KEY");
+    int maxWebTutorialPages = 4;
+    int maxVideoKeyframes = 10;
+
     QString resolveApiKey() const;
     QString maskedApiKey() const;
     bool hasApiKey() const;
+    QString resolveWebSearchApiKey() const;
+    QString maskedWebSearchApiKey() const;
     bool shouldSendVisionImage() const;
 
     static QList<AiProviderPreset> providerPresets();
@@ -155,6 +166,41 @@ struct AiExploreProposal {
     QString action; // "click", "hotkey", "assert_visible", "assert_window_responsive"
     QStringList keys;
     Severity suggestedSeverity = Severity::P2;
+};
+
+struct AiVisualTargetMatch {
+    bool ok = false;
+    bool found = false;
+    int markId = -1;
+    bool hasNormPoint = false;
+    int xNorm = -1; // 0..1000 relative to frame width
+    int yNorm = -1; // 0..1000 relative to frame height
+    double confidence = 0.0;
+    QString reasonCode;
+    QString detail;
+};
+
+struct AiVisualTutorialNote {
+    bool ok = false;
+    QString timestampLabel;
+    QString screenSummary;
+    QStringList workflowSteps;
+    QStringList visibleUiLabels;
+    QStringList shortcuts;
+    QString reasonCode;
+    QString detail;
+};
+
+struct AiBootstrapAdvice {
+    bool ok = false;
+    QString state;  // "WORKSPACE" | "HUB_OR_START" | "OPTIONAL_OVERLAY" | "MANDATORY_LOGIN"
+    QString action; // "none" | "click_mark" | "click_point" | "escape" | "close_overlay"
+    int markId = -1;
+    bool hasNormPoint = false;
+    int xNorm = -1; // 0..1000 relative to window frame width
+    int yNorm = -1; // 0..1000 relative to window frame height
+    QString reasonCode;
+    QString detail;
 };
 
 enum class PopupClassification {
@@ -262,6 +308,30 @@ public:
                                              int depth,
                                              const QString &scopeKey,
                                              const std::atomic<bool> *cancelFlag = nullptr);
+
+    // U4: Dedicated visual UI target grounder (picks matching numbered SoM mark or normalized icon center)
+    AiVisualTargetMatch locateTargetOnSomImage(const QImage &somImage,
+                                               const QString &windowTitle,
+                                               const QString &targetDescription,
+                                               const ControlTreeSnapshot &controls,
+                                               const QHash<int, ControlNode> &markMap,
+                                               const std::atomic<bool> *cancelFlag = nullptr);
+
+    // U2: Universal workspace bootstrap advisor (distinguishes main workspace vs hub/start/overlay)
+    AiBootstrapAdvice adviseWorkspaceBootstrap(const QImage &somImage,
+                                               const QString &windowTitle,
+                                               const QString &appName,
+                                               const ControlTreeSnapshot &controls,
+                                               const QHash<int, ControlNode> &markMap,
+                                               const std::atomic<bool> *cancelFlag = nullptr);
+
+    // Tutorial Media Distiller: extracts actionable workflow steps, menu labels & shortcuts from a tutorial
+    // screenshot or sampled video keyframe (enforces PrivacyGuard + vision budget).
+    AiVisualTutorialNote extractTutorialFromImage(const QImage &frame,
+                                                  const QString &appName,
+                                                  const QString &timestampLabel,
+                                                  const QString &subtitleContext = QString(),
+                                                  const std::atomic<bool> *cancelFlag = nullptr);
 
     // IP-3: Classify unexpected popup (never dismisses login/license/error/unknown)
     AiPopupDecision classifyPopup(const QString &popupTitle,

@@ -4,6 +4,7 @@
 #include "model/types.h"
 #include "plan/action_registry.h"
 #include "plan/plan_compiler.h"
+#include "tutorial/tutorial_ingestor.h"
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -70,12 +71,24 @@ struct AiAuthoringProgress {
     int casesAuthored = 0;
 };
 
+struct LiveUiContext {
+    bool available = false;
+    QString windowTitle;
+    QStringList visibleLabels; // Safe visible labels observed via live Win32 + local OCR probe
+    bool keytipsAvailable = false;
+    bool controlTreeUsable = false;
+    bool offlineOcrAvailable = false;
+    bool visionModelAvailable = false;
+};
+
 struct AiAuthoringOptions {
     int targetMinCasesKnown = 120;   // Step 1 target for known large software (>= 100)
     int targetMinCasesUnknown = 30;  // Universal target for unknown software
-    int casesPerModule = 14;
+    int casesPerModule = 10;
     bool ensureMinimumCoverage = true;
     Intensity intensity = Intensity::High;
+    LiveUiContext liveUi;            // U3: Grounded live workspace UI & probed runtime capabilities
+    TutorialBundle tutorialBundle;   // Hybrid web + uploaded doc/video tutorial reference knowledge
 };
 
 struct AiAuthoringResult {
@@ -84,6 +97,7 @@ struct AiAuthoringResult {
     bool usedAiDialogue = false;
     SoftwareRecognition recognition;
     ProductDocOutline productDoc;
+    TutorialBundle tutorialBundle;
     QList<AiDialogueMessage> transcript;
     QList<TestCaseSpec> authoredCases;
     QMap<QString, int> casesByModule;

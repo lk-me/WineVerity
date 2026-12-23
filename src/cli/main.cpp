@@ -12,6 +12,7 @@
 #include "regression/regression_pack.h"
 #include "report/report_writer.h"
 #include "spec/requirements_spec.h"
+#include "tutorial/tutorial_ingestor.h"
 #include "util/qt_compat.h"
 #include "windows/windows_replay_runner.h"
 #include "wine_trace/wine_call_index.h"
@@ -61,7 +62,8 @@ void printUsage() {
         "  wineverity-cli export-report <report_dir|file.md> --out <out.html|out.pdf> [--format <html|pdf>] [--title <text>] [--json]\n"
         "  wineverity-cli md2pdf <file.md> <out.pdf> [--title <text>] [--json]\n"
         "  wineverity-cli ai-test [--ai-provider <deepseek|openai|dashscope|zhipu|moonshot|siliconflow|ollama|custom>] [--ai-endpoint <url>] [--ai-model <name>] [--ai-vision-model <name>] [--ai-api-key <key>] [--ai-api-key-file <path>] [--ai-api-key-env <VAR>] [--ai-text-only] [--ai-config <path>] [--save] [--json]\n"
-        "  wineverity-cli ai-plan <input> [--entry <id>] [--profile <id>] [--profiles-dir <dir>] [--out-dir <dir>] [--min-cases <N>] [--ai] [--ai-provider <id>] [--ai-endpoint <url>] [--ai-model <name>] [--ai-api-key <key>] [--ai-api-key-file <path>] [--ai-api-key-env <VAR>] [--ai-config <path>] [--json]\n"
+        "  wineverity-cli tutorial-fetch <input-or-app-name> [--app-version <ver>] [--tutorial-file <path>] [--tutorial-video <path>] [--tutorial-url <url>] [--web-tutorial|--no-web-tutorial] [--search-provider <auto|bocha|tavily|searxng|bing|public_docs|off>] [--search-api-key <key>] [--search-endpoint <url>] [--no-tutorial-cache] [--out-dir <dir>] [--ai] [--ai-config <path>] [--json]\n"
+        "  wineverity-cli ai-plan <input> [--entry <id>] [--profile <id>] [--profiles-dir <dir>] [--out-dir <dir>] [--min-cases <N>] [--tutorial-file <path>] [--tutorial-video <path>] [--tutorial-url <url>] [--web-tutorial|--no-web-tutorial] [--search-provider <id>] [--search-api-key <key>] [--search-endpoint <url>] [--no-tutorial-cache] [--ai] [--ai-provider <id>] [--ai-endpoint <url>] [--ai-model <name>] [--ai-api-key <key>] [--ai-api-key-file <path>] [--ai-api-key-env <VAR>] [--ai-config <path>] [--json]\n"
         "  wineverity-cli run <input> [options]\n"
         "    --display <xvfb|xephyr>     Display backend (default: xvfb)\n"
         "    --entry <entry_id>          Select candidate entry when package has multiple entries\n"
@@ -84,6 +86,16 @@ void printUsage() {
         "    --max-text-calls <N>        Max text LLM calls per run (default: 120)\n"
         "    --max-explore-depth <N>     Max HIGH exploration / UI crawl depth (default: 6)\n"
         "    --ai-doc-cases              Step 1: enable built-in AI doc dialogue & 100+ case authoring / unknown-app universal suite\n"
+        "    --tutorial-file <path>      Upload getting-started doc/image or folder (.md/.txt/.html/.pdf/.docx/.odt/.png/.jpg/.srt/.vtt, repeatable)\n"
+        "    --tutorial-video <path>     Upload getting-started video file or video folder (.mp4/.mkv/.webm/.mov/.avi + sidecar .srt/.vtt, repeatable)\n"
+        "    --tutorial-dir <dir>        Upload a folder containing tutorial videos/docs/subtitles (recursive, natural sort, repeatable)\n"
+        "    --tutorial-url <url>        Fetch explicit tutorial webpage URL (repeatable)\n"
+        "    --web-tutorial              Enable hybrid automatic web tutorial search (default on with AI; degrades cleanly offline)\n"
+        "    --no-web-tutorial           Disable automatic web tutorial search\n"
+        "    --search-provider <id>      Web search backend: auto|bocha|tavily|searxng|bing|public_docs|off\n"
+        "    --search-api-key <key>      Optional Search API key (Bocha / Tavily / Bing)\n"
+        "    --search-endpoint <url>     Optional custom search endpoint (e.g. SearXNG URL)\n"
+        "    --no-tutorial-cache         Skip ~/.cache/WineVerity/tutorials cache\n"
         "    --min-planned-cases <N>     Step-1 target minimum cases for known large apps (default: 120)\n"
         "    --deep-ui-crawl             Post-login deep recursive UI/submenu crawler & 3,000+ case authoring\n"
         "    --max-authored-cases <N>    Max post-login authored UI cases (default: 3500)\n"
@@ -152,6 +164,12 @@ struct CliAiOverrides {
     int maxAuthoredCases = 3500;
     bool hasMaxExecDynamicCases = false;
     int maxExecDynamicCases = 30;
+    bool hasSearchProvider = false;
+    QString searchProvider;
+    bool hasSearchEndpoint = false;
+    QString searchEndpoint;
+    bool hasSearchApiKey = false;
+    QString searchApiKey;
 };
 
 bool resolveCliAiConfig(const CliAiOverrides &ov, wv::AiConfig *out, QString *errOut) {
@@ -206,6 +224,9 @@ bool resolveCliAiConfig(const CliAiOverrides &ov, wv::AiConfig *out, QString *er
     if (ov.hasMinPlannedCases) cfg.minPlannedCasesForKnownApp = ov.minPlannedCases;
     if (ov.hasMaxAuthoredCases) cfg.maxAuthoredUiCases = ov.maxAuthoredCases;
     if (ov.hasMaxExecDynamicCases) cfg.maxExecDynamicCases = ov.maxExecDynamicCases;
+    if (ov.hasSearchProvider) cfg.webSearchProvider = ov.searchProvider.trimmed().toLower();
+    if (ov.hasSearchEndpoint) cfg.webSearchEndpoint = ov.searchEndpoint.trimmed();
+    if (ov.hasSearchApiKey) cfg.webSearchApiKey = ov.searchApiKey.trimmed();
 
     if (cfg.providerId.isEmpty() || cfg.providerId == QLatin1String("custom")) {
         cfg.providerId = wv::AiConfig::inferProviderId(cfg.endpoint);
@@ -1123,6 +1144,124 @@ int main(int argc, char **argv) {
         return ok ? 0 : 1;
     }
 
+    if (args[1] == QLatin1String("tutorial-fetch")) {
+        if (args.size() < 3 || args[2] == QLatin1String("-h") || args[2] == QLatin1String("--help")) {
+            printUsage();
+            return (args.size() >= 3) ? 0 : 2;
+        }
+        const QString targetArg = args[2];
+        QString appVersion;
+        QString outDir;
+        QStringList tutFiles, tutVideos, tutUrls;
+        bool webSearch = true;
+        bool disableCache = false;
+        bool aiEnabled = false;
+        bool jsonMode = false;
+        CliAiOverrides aiOv;
+
+        for (int i = 3; i < args.size(); ++i) {
+            const QString &a = args[i];
+            auto nextVal = [&](QString *dst) -> bool {
+                if (i + 1 >= args.size()) {
+                    std::fprintf(stderr, "ERROR: missing value for %s\n", qPrintable(a));
+                    return false;
+                }
+                *dst = args[++i];
+                return true;
+            };
+            if (a == QLatin1String("--app-version")) { if (!nextVal(&appVersion)) return 2; }
+            else if (a == QLatin1String("--out-dir")) { if (!nextVal(&outDir)) return 2; }
+            else if (a == QLatin1String("--tutorial-file")) { QString v; if (!nextVal(&v)) return 2; tutFiles.append(v); }
+            else if (a == QLatin1String("--tutorial-video")) { QString v; if (!nextVal(&v)) return 2; tutVideos.append(v); }
+            else if (a == QLatin1String("--tutorial-dir")) { QString v; if (!nextVal(&v)) return 2; tutVideos.append(v); }
+            else if (a == QLatin1String("--tutorial-url")) { QString v; if (!nextVal(&v)) return 2; tutUrls.append(v); }
+            else if (a == QLatin1String("--web-tutorial")) { webSearch = true; }
+            else if (a == QLatin1String("--no-web-tutorial")) { webSearch = false; }
+            else if (a == QLatin1String("--no-tutorial-cache")) { disableCache = true; }
+            else if (a == QLatin1String("--search-provider")) { if (!nextVal(&aiOv.searchProvider)) return 2; aiOv.hasSearchProvider = true; }
+            else if (a == QLatin1String("--search-endpoint")) { if (!nextVal(&aiOv.searchEndpoint)) return 2; aiOv.hasSearchEndpoint = true; }
+            else if (a == QLatin1String("--search-api-key")) { if (!nextVal(&aiOv.searchApiKey)) return 2; aiOv.hasSearchApiKey = true; }
+            else if (a == QLatin1String("--ai")) { aiEnabled = true; }
+            else if (a == QLatin1String("--ai-config")) { if (!nextVal(&aiOv.configPath)) return 2; aiEnabled = true; }
+            else if (a == QLatin1String("--json")) { jsonMode = true; }
+            else {
+                std::fprintf(stderr, "ERROR: unknown tutorial-fetch option '%s'\n", qPrintable(a));
+                return 2;
+            }
+        }
+
+        wv::TutorialIngestOptions tOpts;
+        if (QFileInfo::exists(targetArg)) {
+            wv::AppManifest man;
+            QString err;
+            if (wv::PackageAnalyzer::analyze(targetArg, &man, &err, nullptr, &g_cancelFlag) && !man.entries.isEmpty()) {
+                tOpts.appName = man.entries.first().displayName.isEmpty() ? man.debPackage : man.entries.first().displayName;
+                tOpts.appVersion = appVersion.isEmpty() ? man.debVersion : appVersion;
+                tOpts.packageName = man.debPackage;
+            } else {
+                tOpts.appName = QFileInfo(targetArg).completeBaseName();
+                tOpts.appVersion = appVersion;
+            }
+        } else {
+            tOpts.appName = targetArg;
+            tOpts.appVersion = appVersion;
+        }
+
+        wv::AiConfig aiCfg;
+        QString cfgErr;
+        (void)resolveCliAiConfig(aiOv, &aiCfg, &cfgErr);
+        std::unique_ptr<wv::AiGateway> gw;
+        if (aiEnabled) {
+            aiCfg.enabled = true;
+            gw = std::make_unique<wv::AiGateway>(aiCfg);
+        }
+
+        tOpts.localDocFiles = tutFiles;
+        tOpts.localVideoFiles = tutVideos;
+        tOpts.userUrls = tutUrls;
+        tOpts.enableWebSearch = webSearch;
+        tOpts.webSearchProvider = aiCfg.webSearchProvider;
+        tOpts.webSearchEndpoint = aiCfg.webSearchEndpoint;
+        tOpts.webSearchApiKey = aiCfg.resolveWebSearchApiKey();
+        tOpts.maxWebPages = aiCfg.maxWebTutorialPages;
+        tOpts.maxVideoKeyframes = aiCfg.maxVideoKeyframes;
+        tOpts.disableCache = disableCache;
+
+        const wv::TutorialBundle b = wv::TutorialIngestor::ingest(
+            tOpts, gw.get(), nullptr,
+            [jsonMode](const wv::TutorialIngestProgress &tp) {
+                if (!jsonMode) {
+                    std::fprintf(stderr, "[%3d%%] %s\n", std::clamp(tp.percent, 0, 100), qPrintable(tp.detail));
+                    std::fflush(stderr);
+                }
+            },
+            &g_cancelFlag);
+
+        QString srcPath, mdPath, expErr;
+        if (!outDir.isEmpty()) {
+            if (!wv::TutorialIngestor::exportArtifacts(b, outDir, &srcPath, &mdPath, &expErr)) {
+                std::fprintf(stderr, "ERROR: %s\n", qPrintable(expErr));
+                return 1;
+            }
+        }
+        if (jsonMode) {
+            QJsonObject out = b.toJson(false);
+            if (!srcPath.isEmpty()) out.insert(QStringLiteral("sources_path"), srcPath);
+            if (!mdPath.isEmpty()) out.insert(QStringLiteral("distilled_md_path"), mdPath);
+            printJson(out);
+        } else {
+            std::printf("App           : %s %s\n", qPrintable(b.appName), qPrintable(b.appVersion));
+            std::printf("Provider      : %s (cache=%s)\n", qPrintable(b.searchProviderUsed), b.usedWebCache ? "yes" : "no");
+            std::printf("Summary       : %s\n", qPrintable(b.summary));
+            std::printf("Bundle SHA256 : %s\n", qPrintable(b.bundleSha256));
+            if (!srcPath.isEmpty()) {
+                std::printf("Sources JSON  : %s\n", qPrintable(srcPath));
+                std::printf("Distilled MD  : %s\n", qPrintable(mdPath));
+            }
+        }
+        return b.cancelled ? 1 : 0;
+    }
+
     if (args[1] == QLatin1String("ai-plan")) {
         if (args.size() < 3 || args[2] == QLatin1String("-h") || args[2] == QLatin1String("--help")) {
             printUsage();
@@ -1134,6 +1273,10 @@ int main(int argc, char **argv) {
         bool aiEnabled = false;
         bool jsonMode = false;
         int minCases = 120;
+        QStringList tutFiles, tutVideos, tutUrls;
+        bool webTutorial = true;
+        bool webTutorialExplicit = false;
+        bool disableTutorialCache = false;
         CliAiOverrides aiOv;
 
         for (int i = 3; i < args.size(); ++i) {
@@ -1159,6 +1302,16 @@ int main(int argc, char **argv) {
             else if (a == QLatin1String("--ai-api-key-file")) { if (!nextVal(&aiOv.apiKeyFile)) return 2; aiOv.hasApiKeyFile = true; aiEnabled = true; }
             else if (a == QLatin1String("--ai-api-key-env")) { if (!nextVal(&aiOv.apiKeyEnvVar)) return 2; aiOv.hasApiKeyEnvVar = true; aiEnabled = true; }
             else if (a == QLatin1String("--ai-config")) { if (!nextVal(&aiOv.configPath)) return 2; aiEnabled = true; }
+            else if (a == QLatin1String("--tutorial-file")) { QString v; if (!nextVal(&v)) return 2; tutFiles.append(v); }
+            else if (a == QLatin1String("--tutorial-video")) { QString v; if (!nextVal(&v)) return 2; tutVideos.append(v); }
+            else if (a == QLatin1String("--tutorial-dir")) { QString v; if (!nextVal(&v)) return 2; tutVideos.append(v); }
+            else if (a == QLatin1String("--tutorial-url")) { QString v; if (!nextVal(&v)) return 2; tutUrls.append(v); }
+            else if (a == QLatin1String("--web-tutorial")) { webTutorialExplicit = true; webTutorial = true; }
+            else if (a == QLatin1String("--no-web-tutorial")) { webTutorialExplicit = true; webTutorial = false; }
+            else if (a == QLatin1String("--no-tutorial-cache")) { disableTutorialCache = true; }
+            else if (a == QLatin1String("--search-provider")) { if (!nextVal(&aiOv.searchProvider)) return 2; aiOv.hasSearchProvider = true; }
+            else if (a == QLatin1String("--search-endpoint")) { if (!nextVal(&aiOv.searchEndpoint)) return 2; aiOv.hasSearchEndpoint = true; }
+            else if (a == QLatin1String("--search-api-key")) { if (!nextVal(&aiOv.searchApiKey)) return 2; aiOv.hasSearchApiKey = true; }
             else if (a == QLatin1String("--json")) { jsonMode = true; }
             else {
                 std::fprintf(stderr, "ERROR: unknown ai-plan option '%s'\n", qPrintable(a));
@@ -1198,13 +1351,15 @@ int main(int argc, char **argv) {
                                         &reg, &basePlan, &planErrs, &bCode, &bMsg);
 
         std::unique_ptr<wv::AiGateway> gw;
-        if (aiEnabled) {
-            wv::AiConfig cfg;
+        wv::AiConfig cfg;
+        {
             QString resErr;
-            if (!resolveCliAiConfig(aiOv, &cfg, &resErr)) {
+            if (!resolveCliAiConfig(aiOv, &cfg, &resErr) && aiEnabled) {
                 std::fprintf(stderr, "ERROR: %s\n", qPrintable(resErr));
                 return 2;
             }
+        }
+        if (aiEnabled) {
             cfg.enabled = true;
             gw = std::make_unique<wv::AiGateway>(cfg);
         }
@@ -1212,6 +1367,36 @@ int main(int argc, char **argv) {
         wv::AiAuthoringOptions aOpts;
         aOpts.targetMinCasesKnown = minCases;
         aOpts.intensity = basePlan.intensity;
+        const bool effWebTut = webTutorialExplicit
+            ? webTutorial
+            : (cfg.enableWebTutorialSearch && cfg.webSearchProvider != QLatin1String("off")
+               && !qEnvironmentVariableIsSet("WINEVERITY_DISABLE_WEB_TUTORIAL"));
+        if (!tutFiles.isEmpty() || !tutVideos.isEmpty() || !tutUrls.isEmpty() || effWebTut) {
+            wv::TutorialIngestOptions tOpts;
+            tOpts.appName = selected.displayName.isEmpty() ? manifest.debPackage : selected.displayName;
+            tOpts.appVersion = manifest.debVersion;
+            tOpts.packageName = manifest.debPackage;
+            tOpts.domainHint = basePlan.appProfile;
+            tOpts.localDocFiles = tutFiles;
+            tOpts.localVideoFiles = tutVideos;
+            tOpts.userUrls = tutUrls;
+            tOpts.enableWebSearch = effWebTut;
+            tOpts.webSearchProvider = cfg.webSearchProvider;
+            tOpts.webSearchEndpoint = cfg.webSearchEndpoint;
+            tOpts.webSearchApiKey = cfg.resolveWebSearchApiKey();
+            tOpts.maxWebPages = cfg.maxWebTutorialPages;
+            tOpts.maxVideoKeyframes = cfg.maxVideoKeyframes;
+            tOpts.disableCache = disableTutorialCache;
+            aOpts.tutorialBundle = wv::TutorialIngestor::ingest(
+                tOpts, gw.get(), nullptr,
+                [jsonMode](const wv::TutorialIngestProgress &tp) {
+                    if (!jsonMode) {
+                        std::fprintf(stderr, "[TUT %3d%%] %s\n", std::clamp(tp.percent, 0, 100), qPrintable(tp.detail));
+                        std::fflush(stderr);
+                    }
+                },
+                &g_cancelFlag);
+        }
         auto cb = [jsonMode](const wv::AiAuthoringProgress &ap) {
             if (!jsonMode) {
                 std::fprintf(stderr, "[%3d%%] %s\n", std::clamp(ap.percent, 0, 100), qPrintable(ap.detail));
@@ -1339,6 +1524,39 @@ int main(int argc, char **argv) {
                 aiOv.maxExploreDepth = std::max(1, v.toInt());
             } else if (a == QLatin1String("--ai-doc-cases")) {
                 opts.enableAiDocAuthoring = true;
+            } else if (a == QLatin1String("--tutorial-file")) {
+                QString v;
+                if (!nextVal(&v)) return 2;
+                opts.tutorialFiles.append(v);
+            } else if (a == QLatin1String("--tutorial-video")) {
+                QString v;
+                if (!nextVal(&v)) return 2;
+                opts.tutorialVideos.append(v);
+            } else if (a == QLatin1String("--tutorial-dir")) {
+                QString v;
+                if (!nextVal(&v)) return 2;
+                opts.tutorialVideos.append(v);
+            } else if (a == QLatin1String("--tutorial-url")) {
+                QString v;
+                if (!nextVal(&v)) return 2;
+                opts.tutorialUrls.append(v);
+            } else if (a == QLatin1String("--web-tutorial")) {
+                opts.webTutorialSearchExplicit = true;
+                opts.enableWebTutorialSearch = true;
+            } else if (a == QLatin1String("--no-web-tutorial")) {
+                opts.webTutorialSearchExplicit = true;
+                opts.enableWebTutorialSearch = false;
+            } else if (a == QLatin1String("--no-tutorial-cache")) {
+                opts.disableTutorialCache = true;
+            } else if (a == QLatin1String("--search-provider")) {
+                if (!nextVal(&aiOv.searchProvider)) return 2;
+                aiOv.hasSearchProvider = true;
+            } else if (a == QLatin1String("--search-endpoint")) {
+                if (!nextVal(&aiOv.searchEndpoint)) return 2;
+                aiOv.hasSearchEndpoint = true;
+            } else if (a == QLatin1String("--search-api-key")) {
+                if (!nextVal(&aiOv.searchApiKey)) return 2;
+                aiOv.hasSearchApiKey = true;
             } else if (a == QLatin1String("--min-planned-cases")) {
                 QString v;
                 if (!nextVal(&v)) return 2;
@@ -1412,7 +1630,9 @@ int main(int argc, char **argv) {
             }
         }
 
-        if (opts.aiEnabled || opts.deepUiCrawl) {
+        if (opts.aiEnabled || opts.deepUiCrawl || opts.webTutorialSearchExplicit
+            || !opts.tutorialFiles.isEmpty() || !opts.tutorialVideos.isEmpty() || !opts.tutorialUrls.isEmpty()
+            || aiOv.hasSearchProvider || aiOv.hasSearchEndpoint || aiOv.hasSearchApiKey) {
             QString resolveErr;
             if (!resolveCliAiConfig(aiOv, &opts.aiConfig, &resolveErr)) {
                 if (opts.aiEnabled) {

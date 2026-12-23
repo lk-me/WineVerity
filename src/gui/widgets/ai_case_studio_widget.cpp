@@ -3,9 +3,11 @@
 #include "i18n/i18n.h"
 #include "plan/action_registry.h"
 #include "report/report_writer.h"
+#include "tutorial/tutorial_ingestor.h"
 #include "widgets/apple_widgets.h"
 
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QHBoxLayout>
 #include <QMessageBox>
 #include <QMetaObject>
@@ -93,6 +95,39 @@ void AiCaseStudioWidget::setupUi() {
     btnRow->addStretch(1);
     topLay->addLayout(btnRow);
 
+    // Hybrid Tutorial Sources bar: Web Search + Uploaded Docs + Uploaded Videos + Tutorial URLs
+    auto *tutRow = new QHBoxLayout();
+    tutRow->setSpacing(6);
+    m_chkWebTutorial = new QCheckBox(topCard);
+    m_chkWebTutorial->setChecked(true);
+    m_btnUploadDoc = new QPushButton(topCard);
+    m_btnUploadDoc->setCursor(Qt::PointingHandCursor);
+    m_btnUploadVideo = new QPushButton(topCard);
+    m_btnUploadVideo->setCursor(Qt::PointingHandCursor);
+    m_btnUploadFolder = new QPushButton(topCard);
+    m_btnUploadFolder->setCursor(Qt::PointingHandCursor);
+    m_editTutorialUrl = new QLineEdit(topCard);
+    m_editTutorialUrl->setMinimumWidth(120);
+    m_btnAddTutorialUrl = new QPushButton(topCard);
+    m_btnAddTutorialUrl->setCursor(Qt::PointingHandCursor);
+    m_btnClearTutorials = new QPushButton(topCard);
+    m_btnClearTutorials->setCursor(Qt::PointingHandCursor);
+    m_btnClearTutorials->setEnabled(false);
+
+    tutRow->addWidget(m_chkWebTutorial);
+    tutRow->addWidget(m_btnUploadDoc);
+    tutRow->addWidget(m_btnUploadVideo);
+    tutRow->addWidget(m_btnUploadFolder);
+    tutRow->addWidget(m_editTutorialUrl, 1);
+    tutRow->addWidget(m_btnAddTutorialUrl);
+    tutRow->addWidget(m_btnClearTutorials);
+    topLay->addLayout(tutRow);
+
+    m_lblTutorialSummary = new QLabel(topCard);
+    m_lblTutorialSummary->setWordWrap(true);
+    m_lblTutorialSummary->setObjectName(QStringLiteral("AppleMutedLabel"));
+    topLay->addWidget(m_lblTutorialSummary);
+
     m_progressWrap = new QWidget(topCard);
     m_progressWrap->setObjectName(QStringLiteral("AppleProgressStrip"));
     auto *pLay = new QVBoxLayout(m_progressWrap);
@@ -164,6 +199,13 @@ void AiCaseStudioWidget::setupUi() {
     connect(m_btnCancel, &QPushButton::clicked, this, &AiCaseStudioWidget::onCancelClicked);
     connect(m_btnApply, &QPushButton::clicked, this, &AiCaseStudioWidget::onApplyClicked);
     connect(m_btnExport, &QPushButton::clicked, this, &AiCaseStudioWidget::onExportClicked);
+    connect(m_btnUploadDoc, &QPushButton::clicked, this, &AiCaseStudioWidget::onUploadDocClicked);
+    connect(m_btnUploadVideo, &QPushButton::clicked, this, &AiCaseStudioWidget::onUploadVideoClicked);
+    connect(m_btnUploadFolder, &QPushButton::clicked, this, &AiCaseStudioWidget::onUploadFolderClicked);
+    connect(m_btnAddTutorialUrl, &QPushButton::clicked, this, &AiCaseStudioWidget::onAddTutorialUrlClicked);
+    connect(m_editTutorialUrl, &QLineEdit::returnPressed, this, &AiCaseStudioWidget::onAddTutorialUrlClicked);
+    connect(m_btnClearTutorials, &QPushButton::clicked, this, &AiCaseStudioWidget::onClearTutorialsClicked);
+    connect(m_chkWebTutorial, &QCheckBox::toggled, this, [this](bool) { refreshTutorialSummary(); });
     connect(m_btnSendFollowUp, &QPushButton::clicked, this, &AiCaseStudioWidget::onSendFollowUpClicked);
     connect(m_editFollowUp, &QLineEdit::returnPressed, this, &AiCaseStudioWidget::onSendFollowUpClicked);
 }
@@ -174,6 +216,26 @@ void AiCaseStudioWidget::retranslateUi() {
     m_btnCancel->setText(trBi("取消生成", "Cancel"));
     m_btnApply->setText(trBi("应用到当前测试计划", "Apply to Test Plan"));
     m_btnExport->setText(trBi("导出文档与用例库", "Export Doc & Cases"));
+    m_chkWebTutorial->setText(trBi("联网搜教程", "Web Search"));
+    m_chkWebTutorial->setToolTip(
+        trBi("混合模式：自动联网检索官方文档/入门教程（配置博查/Tavily/SearXNG Key 更佳，零 Key 自动降级公开文档，离线无感跳过）",
+             "Hybrid mode: auto-search online official docs & tutorials (uses Bocha/Tavily/SearXNG if configured, or zero-key public docs; degrades cleanly offline)"));
+    m_btnUploadDoc->setText(trBi("上传文档", "Upload Doc"));
+    m_btnUploadDoc->setToolTip(trBi("上传入门说明书/手册（支持 MD/TXT/HTML/PDF/DOCX/ODT/截图/字幕）",
+                                    "Upload getting-started docs/screenshots (MD/TXT/HTML/PDF/DOCX/ODT/PNG/JPG/SRT/VTT)"));
+    m_btnUploadVideo->setText(trBi("上传视频", "Upload Video"));
+    m_btnUploadVideo->setToolTip(trBi("上传操作演示视频文件（支持 MP4/MKV/WEBM/MOV/AVI，自动提取字幕与关键帧画面分析）",
+                                      "Upload walkthrough video files (MP4/MKV/WEBM/MOV/AVI; auto-extracts subtitles & keyframes via ffmpeg + VLM/OCR)"));
+    m_btnUploadFolder->setText(trBi("视频/文档目录", "Upload Folder"));
+    m_btnUploadFolder->setToolTip(trBi("选择整个入门视频/文档文件夹（自动按章节数字顺序递归扫描全部视频、配套字幕与讲义文档）",
+                                       "Select a tutorial video/document folder (recursively scans videos, sidecar subtitles & docs in natural numeric order)"));
+    m_editTutorialUrl->setPlaceholderText(trBi("粘贴入门教程链接 URL...", "Paste tutorial URL..."));
+    m_btnAddTutorialUrl->setText(trBi("+ 链接", "+ URL"));
+    m_btnClearTutorials->setText(trBi("清空资料", "Clear"));
+    // Prevent narrow-width truncation across zh/en buttons
+    for (QPushButton *b : {m_btnUploadDoc, m_btnUploadVideo, m_btnUploadFolder, m_btnAddTutorialUrl, m_btnClearTutorials}) {
+        b->setMinimumWidth(b->fontMetrics().horizontalAdvance(b->text()) + 22);
+    }
     m_leftTabs->setTabText(0, trBi("产品使用文档与功能模块", "Product Usage Doc & Modules"));
     m_leftTabs->setTabText(1, trBi("内置 AI 对话记录", "AI Dialogue Transcript"));
     m_editFollowUp->setPlaceholderText(
@@ -204,11 +266,178 @@ void AiCaseStudioWidget::setTargetContext(const AppManifest &manifest,
 void AiCaseStudioWidget::setAiSettings(bool aiEnabled, const AiConfig &cfg) {
     m_aiEnabled = aiEnabled;
     m_aiConfig = cfg;
+    if (m_chkWebTutorial) {
+        m_chkWebTutorial->setChecked(cfg.enableWebTutorialSearch && cfg.webSearchProvider != QLatin1String("off"));
+    }
     refreshViews();
 }
 
 void AiCaseStudioWidget::setAiTransportFactoryForTesting(RunOptions::AiTransportFactory factory) {
     m_testTransportFactory = std::move(factory);
+}
+
+void AiCaseStudioWidget::setWebFetchTransportFactoryForTesting(RunOptions::WebFetchTransportFactory factory) {
+    m_testWebFetchTransportFactory = std::move(factory);
+}
+
+void AiCaseStudioWidget::addTutorialFiles(const QStringList &paths) {
+    QStringList expandedDocs, expandedVids, warns;
+    TutorialIngestor::expandInputPaths(paths, {}, &expandedDocs, &expandedVids, &warns);
+    for (const QString &d : expandedDocs) {
+        if (!m_tutorialFiles.contains(d)) m_tutorialFiles.append(d);
+    }
+    for (const QString &v : expandedVids) {
+        if (!m_tutorialVideos.contains(v)) m_tutorialVideos.append(v);
+    }
+    refreshTutorialSummary();
+}
+
+void AiCaseStudioWidget::addTutorialVideos(const QStringList &paths) {
+    QStringList expandedDocs, expandedVids, warns;
+    TutorialIngestor::expandInputPaths({}, paths, &expandedDocs, &expandedVids, &warns);
+    for (const QString &d : expandedDocs) {
+        if (!m_tutorialFiles.contains(d)) m_tutorialFiles.append(d);
+    }
+    for (const QString &v : expandedVids) {
+        if (!m_tutorialVideos.contains(v)) m_tutorialVideos.append(v);
+    }
+    refreshTutorialSummary();
+}
+
+void AiCaseStudioWidget::addTutorialFolder(const QString &dirPath) {
+    const QString t = dirPath.trimmed();
+    if (t.isEmpty()) return;
+    QStringList expandedDocs, expandedVids, warns;
+    TutorialIngestor::expandInputPaths({}, {t}, &expandedDocs, &expandedVids, &warns);
+    int addedDocs = 0, addedVids = 0;
+    for (const QString &d : expandedDocs) {
+        if (!m_tutorialFiles.contains(d)) { m_tutorialFiles.append(d); ++addedDocs; }
+    }
+    for (const QString &v : expandedVids) {
+        if (!m_tutorialVideos.contains(v)) { m_tutorialVideos.append(v); ++addedVids; }
+    }
+    refreshTutorialSummary();
+    if (addedDocs == 0 && addedVids == 0 && !warns.isEmpty()) {
+        emit statusMessageRequested(warns.first());
+    } else {
+        emit statusMessageRequested(
+            trBi("已从文件夹导入 %1 个视频、%2 份文档（已按章节自然排序并配对字幕）。",
+                 "Imported %1 video(s) and %2 doc(s) from folder (natural numeric order, subtitles paired).")
+                .arg(addedVids).arg(addedDocs));
+    }
+}
+
+void AiCaseStudioWidget::addTutorialUrl(const QString &url) {
+    const QString t = url.trimmed();
+    if (t.isEmpty()) return;
+    QString err;
+    if (!TutorialIngestor::isSafeHttpUrl(t, false, &err)) {
+        emit statusMessageRequested(trBi("教程链接无效：%1", "Invalid tutorial URL: %1").arg(err));
+        return;
+    }
+    if (!m_tutorialUrls.contains(t)) {
+        m_tutorialUrls.append(t);
+    }
+    refreshTutorialSummary();
+}
+
+void AiCaseStudioWidget::clearTutorialSources() {
+    m_tutorialFiles.clear();
+    m_tutorialVideos.clear();
+    m_tutorialUrls.clear();
+    refreshTutorialSummary();
+}
+
+void AiCaseStudioWidget::setWebTutorialSearchEnabled(bool enabled) {
+    if (m_chkWebTutorial) m_chkWebTutorial->setChecked(enabled);
+    refreshTutorialSummary();
+}
+
+bool AiCaseStudioWidget::webTutorialSearchEnabled() const {
+    return m_chkWebTutorial ? m_chkWebTutorial->isChecked() : true;
+}
+
+void AiCaseStudioWidget::refreshTutorialSummary() {
+    if (!m_lblTutorialSummary) return;
+    const bool hasAttachments = !m_tutorialFiles.isEmpty() || !m_tutorialVideos.isEmpty() || !m_tutorialUrls.isEmpty();
+    if (m_btnClearTutorials) m_btnClearTutorials->setEnabled(!m_busy && hasAttachments);
+
+    QStringList parts;
+    if (!m_tutorialFiles.isEmpty()) {
+        QStringList names;
+        for (const QString &p : m_tutorialFiles.mid(0, 3)) names.append(QFileInfo(p).fileName());
+        parts.append(trBi("文档 %1 份 (%2%3)", "Docs: %1 (%2%3)")
+                         .arg(m_tutorialFiles.size())
+                         .arg(names.join(QStringLiteral(", ")),
+                              m_tutorialFiles.size() > 3 ? QStringLiteral(", ...") : QString()));
+    }
+    if (!m_tutorialVideos.isEmpty()) {
+        QStringList names;
+        for (const QString &p : m_tutorialVideos.mid(0, 2)) names.append(QFileInfo(p).fileName());
+        parts.append(trBi("视频 %1 个 (%2%3)", "Videos: %1 (%2%3)")
+                         .arg(m_tutorialVideos.size())
+                         .arg(names.join(QStringLiteral(", ")),
+                              m_tutorialVideos.size() > 2 ? QStringLiteral(", ...") : QString()));
+    }
+    if (!m_tutorialUrls.isEmpty()) {
+        parts.append(trBi("教程链接 %1 个", "URLs: %1").arg(m_tutorialUrls.size()));
+    }
+    const QString webTag = webTutorialSearchEnabled()
+        ? trBi("联网检索：开启（混合模式）", "Web Search: ON (Hybrid)")
+        : trBi("联网检索：关闭（仅本地/内置）", "Web Search: OFF");
+    parts.append(webTag);
+    m_lblTutorialSummary->setText(trBi("入门教程资料：", "Tutorial Sources: ") + parts.join(QStringLiteral(" · ")));
+}
+
+void AiCaseStudioWidget::onUploadDocClicked() {
+    const QStringList files = QFileDialog::getOpenFileNames(
+        this,
+        trBi("选择入门文档或教程截图", "Select Getting-Started Docs or Screenshots"),
+        QString(),
+        trBi("教程文档与截图 (*.md *.markdown *.txt *.html *.htm *.pdf *.docx *.odt *.png *.jpg *.jpeg *.webp *.srt *.vtt);;所有文件 (*)",
+             "Tutorial Docs & Images (*.md *.markdown *.txt *.html *.htm *.pdf *.docx *.odt *.png *.jpg *.jpeg *.webp *.srt *.vtt);;All Files (*)"));
+    if (files.isEmpty()) return;
+    addTutorialFiles(files);
+    emit statusMessageRequested(trBi("已添加 %1 份入门文档。", "Added %1 tutorial doc(s).").arg(files.size()));
+}
+
+void AiCaseStudioWidget::onUploadVideoClicked() {
+    const QStringList files = QFileDialog::getOpenFileNames(
+        this,
+        trBi("选择入门演示视频（支持自动解析同名字幕与关键帧）", "Select Getting-Started Tutorial Videos"),
+        QString(),
+        trBi("视频文件 (*.mp4 *.mkv *.webm *.mov *.avi *.flv *.m4v);;所有文件 (*)",
+             "Video Files (*.mp4 *.mkv *.webm *.mov *.avi *.flv *.m4v);;All Files (*)"));
+    if (files.isEmpty()) return;
+    addTutorialVideos(files);
+    emit statusMessageRequested(trBi("已添加 %1 个入门视频教程。", "Added %1 tutorial video(s).").arg(files.size()));
+}
+
+void AiCaseStudioWidget::onUploadFolderClicked() {
+    const QString dir = QFileDialog::getExistingDirectory(
+        this,
+        trBi("选择入门视频/教程文件夹（自动递归扫描全部视频、配套字幕与讲义文档）",
+             "Select Tutorial Video / Document Folder (recursive scan)"));
+    if (dir.isEmpty()) return;
+    addTutorialFolder(dir);
+}
+
+void AiCaseStudioWidget::onAddTutorialUrlClicked() {
+    const QString url = m_editTutorialUrl ? m_editTutorialUrl->text().trimmed() : QString();
+    if (url.isEmpty()) return;
+    QString err;
+    if (!TutorialIngestor::isSafeHttpUrl(url, false, &err)) {
+        QMessageBox::warning(this, trBi("链接格式无效", "Invalid Tutorial URL"), err);
+        return;
+    }
+    addTutorialUrl(url);
+    m_editTutorialUrl->clear();
+    emit statusMessageRequested(trBi("已添加教程链接：%1", "Added tutorial URL: %1").arg(url));
+}
+
+void AiCaseStudioWidget::onClearTutorialsClicked() {
+    clearTutorialSources();
+    emit statusMessageRequested(trBi("已清空已挂载的入门文档、视频与链接。", "Cleared uploaded tutorial docs, videos & URLs."));
 }
 
 void AiCaseStudioWidget::setPostLoginCatalogStats(int controlsDiscovered,
@@ -235,10 +464,19 @@ void AiCaseStudioWidget::setBusy(bool busy) {
     m_btnApply->setEnabled(!busy && hasAuthoredCasesForCurrentTarget());
     m_btnExport->setEnabled(!busy && hasAuthoredCasesForCurrentTarget());
     m_btnSendFollowUp->setEnabled(!busy && hasAuthoredCasesForCurrentTarget() && m_aiEnabled);
+    if (m_btnUploadDoc) m_btnUploadDoc->setEnabled(!busy);
+    if (m_btnUploadVideo) m_btnUploadVideo->setEnabled(!busy);
+    if (m_btnUploadFolder) m_btnUploadFolder->setEnabled(!busy);
+    if (m_btnAddTutorialUrl) m_btnAddTutorialUrl->setEnabled(!busy);
+    if (m_chkWebTutorial) m_chkWebTutorial->setEnabled(!busy);
+    if (m_btnClearTutorials) {
+        m_btnClearTutorials->setEnabled(!busy && (!m_tutorialFiles.isEmpty() || !m_tutorialVideos.isEmpty() || !m_tutorialUrls.isEmpty()));
+    }
     m_progressWrap->setVisible(busy);
 }
 
 void AiCaseStudioWidget::refreshViews() {
+    refreshTutorialSummary();
     if (!m_hasTarget) {
         m_lblRecognitionBadge->setText(trBi("尚未静态分析安装包：请先在顶部导入并静态分析 .deb 或程序入口。",
                                             "No target analyzed yet: import and analyze a .deb or entry first."));
@@ -372,8 +610,16 @@ void AiCaseStudioWidget::onGenerateClicked() {
     AiConfig cfgCopy = m_aiConfig;
     cfgCopy.enabled = m_aiEnabled;
     const auto transportFactory = m_testTransportFactory;
+    const auto webFetchFactory = m_testWebFetchTransportFactory;
+    const QStringList tutDocsCopy = m_tutorialFiles;
+    const QStringList tutVideosCopy = m_tutorialVideos;
+    const QStringList tutUrlsCopy = m_tutorialUrls;
+    const bool webSearchCopy = webTutorialSearchEnabled()
+        && (!transportFactory || webFetchFactory != nullptr);
 
-    m_genWatcher.setFuture(QtConcurrent::run([this, manifestCopy, entryCopy, planCopy, profDirCopy, cfgCopy, transportFactory]() -> AiAuthoringResult {
+    m_genWatcher.setFuture(QtConcurrent::run([this, manifestCopy, entryCopy, planCopy, profDirCopy, cfgCopy,
+                                              transportFactory, webFetchFactory, tutDocsCopy, tutVideosCopy,
+                                              tutUrlsCopy, webSearchCopy]() -> AiAuthoringResult {
         QString regErr;
         const ActionRegistry reg = ActionRegistry::loadForProfilesDir(profDirCopy, &regErr);
         std::unique_ptr<AiGateway> gw;
@@ -381,13 +627,49 @@ void AiCaseStudioWidget::onGenerateClicked() {
             std::shared_ptr<IAiTransport> tr = transportFactory ? transportFactory() : nullptr;
             gw = std::make_unique<AiGateway>(cfgCopy, std::move(tr));
         }
+
         AiAuthoringOptions aOpts;
         aOpts.targetMinCasesKnown = std::max(100, cfgCopy.minPlannedCasesForKnownApp);
         aOpts.intensity = planCopy.intensity;
+
+        if (!tutDocsCopy.isEmpty() || !tutVideosCopy.isEmpty() || !tutUrlsCopy.isEmpty() || webSearchCopy) {
+            TutorialIngestOptions tOpts;
+            tOpts.appName = entryCopy.displayName.isEmpty() ? manifestCopy.debPackage : entryCopy.displayName;
+            tOpts.appVersion = manifestCopy.debVersion;
+            tOpts.packageName = manifestCopy.debPackage;
+            tOpts.domainHint = planCopy.appProfile;
+            tOpts.localDocFiles = tutDocsCopy;
+            tOpts.localVideoFiles = tutVideosCopy;
+            tOpts.userUrls = tutUrlsCopy;
+            tOpts.enableWebSearch = webSearchCopy;
+            tOpts.webSearchProvider = cfgCopy.webSearchProvider;
+            tOpts.webSearchEndpoint = cfgCopy.webSearchEndpoint;
+            tOpts.webSearchApiKey = cfgCopy.resolveWebSearchApiKey();
+            tOpts.maxWebPages = cfgCopy.maxWebTutorialPages;
+            tOpts.maxVideoKeyframes = cfgCopy.maxVideoKeyframes;
+            std::shared_ptr<IWebFetchTransport> wtx = webFetchFactory ? webFetchFactory() : nullptr;
+            aOpts.tutorialBundle = TutorialIngestor::ingest(
+                tOpts, gw.get(), std::move(wtx),
+                [this](const TutorialIngestProgress &tp) {
+                    QMetaObject::invokeMethod(this, [this, tp]() {
+                        if (m_closing || !m_busy) return;
+                        m_progressBar->setValue(std::clamp(tp.percent / 5, 2, 20));
+                        m_lblProgress->setText(tp.detail);
+                    }, Qt::QueuedConnection);
+                },
+                &m_cancelFlag);
+            if (aOpts.tutorialBundle.cancelled) {
+                AiAuthoringResult cr;
+                cr.cancelled = true;
+                cr.error = QStringLiteral("CANCELLED");
+                return cr;
+            }
+        }
+
         auto cb = [this](const AiAuthoringProgress &ap) {
             QMetaObject::invokeMethod(this, [this, ap]() {
                 if (m_closing || !m_busy) return;
-                if (ap.percent >= 0) m_progressBar->setValue(std::clamp(ap.percent, 0, 100));
+                if (ap.percent >= 0) m_progressBar->setValue(std::clamp(20 + (ap.percent * 80) / 100, 20, 100));
                 m_lblProgress->setText(QStringLiteral("%1 (%2%)").arg(ap.detail).arg(std::clamp(ap.percent, 0, 100)));
             }, Qt::QueuedConnection);
         };

@@ -61,7 +61,9 @@ struct ProfileThresholds {
     int memoryWarmupMs = 5000;
     int memoryMinSamples = 10;
     int stableWindowMs = 0;      // F3: continuous stable main window requirement (e.g. 3000ms for Office)
-    int maxAutoRelaunch = 1;     // F2: controlled session recovery relaunch budget (default 1, Office 2)
+    int maxAutoRelaunch = 1;     // F2: controlled session recovery relaunch budget (default 1, Office 2-3)
+    int minMainWidth = 0;        // Optional profile minimum business window width (e.g. 420 for Office to reject 329x96 recovery dialogs)
+    int minMainHeight = 0;       // Optional profile minimum business window height (e.g. 260 for Office)
 
     QJsonObject toJson() const;
 };
