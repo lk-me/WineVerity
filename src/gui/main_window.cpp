@@ -90,6 +90,7 @@ MainWindow::MainWindow(const QString &profilesDir, QWidget *parent)
     if (!skipAutoRestoreForTests) {
         (void)restorePersistedLastResult();
     }
+    syncRetestControlsFromConfig();
     updateClearResultsButtonState();
 }
 
@@ -160,7 +161,9 @@ void MainWindow::setTakeoverCallbackForTesting(RunOptions::TakeoverCallback cb) 
 
 void MainWindow::setAiConfig(const AiConfig &cfg) {
     m_aiConfig = cfg;
+    syncRetestControlsFromConfig();
     updateAiConfigButtonSummary();
+    updateCompactConfigSummary();
     if (m_aiStudioWidget) {
         m_aiStudioWidget->setAiSettings(m_chkAiEnabled && m_chkAiEnabled->isChecked(), m_aiConfig);
     }
@@ -416,6 +419,27 @@ void MainWindow::setupUi() {
     row2->addWidget(m_btnAiConfig);
     row2->addStretch(1);
     cfgVBox->addLayout(row2);
+
+    // Row 2b: Prominent dynamic retest quantity control (+100 quick increment + explicit Full 3500 Retest selector)
+    auto *retestRow = new QHBoxLayout();
+    retestRow->setSpacing(8);
+    m_lblRetestCount = new QLabel(m_cfgFullCard);
+    m_spinRetestCount = new QSpinBox(m_cfgFullCard);
+    m_spinRetestCount->setRange(0, 5000);
+    m_spinRetestCount->setSingleStep(50);
+    m_spinRetestCount->setMinimumWidth(98);
+    m_spinRetestCount->setMaximumWidth(120);
+    m_btnAddRetestCount = new QPushButton(m_cfgFullCard);
+    m_btnAddRetestCount->setCursor(Qt::PointingHandCursor);
+    m_chkFull3500Retest = new QCheckBox(m_cfgFullCard);
+    m_lblRetestHint = new QLabel(m_cfgFullCard);
+    m_lblRetestHint->setObjectName(QStringLiteral("AppleMutedLabel"));
+    retestRow->addWidget(m_lblRetestCount);
+    retestRow->addWidget(m_spinRetestCount);
+    retestRow->addWidget(m_btnAddRetestCount);
+    retestRow->addWidget(m_chkFull3500Retest);
+    retestRow->addWidget(m_lblRetestHint, 1);
+    cfgVBox->addLayout(retestRow);
 
     // Row 3: Primary actions + View Report (U10: no duplicate export menu) + Sandbox cleanup + Collapse
     auto *actionRow = new QHBoxLayout();
@@ -710,6 +734,9 @@ void MainWindow::setupUi() {
     connect(m_btnOpenAiStudio, &QPushButton::clicked, this, [this]() { selectWorkspacePage(5, true); });
     connect(m_btnViewReport, &QPushButton::clicked, this, [this]() { selectWorkspacePage(2, true); });
     connect(m_btnClearResults, &QPushButton::clicked, this, &MainWindow::onClearResultsClicked);
+    connect(m_btnAddRetestCount, &QPushButton::clicked, this, &MainWindow::onAddRetestCountClicked);
+    connect(m_spinRetestCount, QOverload<int>::of(&QSpinBox::valueChanged), this, &MainWindow::onRetestCountChanged);
+    connect(m_chkFull3500Retest, &QCheckBox::toggled, this, &MainWindow::onFull3500RetestToggled);
     connect(m_regSpecWidget, &RegressionSpecWidget::replayFixedStressRequested,
             this, &MainWindow::onReplayFixedStressRequested);
     connect(m_aiStudioWidget, &AiCaseStudioWidget::casesAppliedToPlan,
@@ -761,8 +788,11 @@ void MainWindow::updateCompactConfigSummary() {
     const QString aiTxt = (m_chkAiEnabled && m_chkAiEnabled->isChecked())
                               ? QStringLiteral("AI:%1").arg(m_aiConfig.model.isEmpty() ? QStringLiteral("ON") : m_aiConfig.model)
                               : trBi("离线", "Offline");
-    m_lblCompactSummary->setText(QStringLiteral("%1  ·  %2  ·  %3  ·  %4")
-                                     .arg(targetName, prof, intTxt, aiTxt));
+    const QString retestTxt = (m_aiConfig.maxExecDynamicCases >= 3500)
+                                  ? trBi("全量3500回测", "Full 3500")
+                                  : trBi("回测:%1条", "Retest:%1").arg(std::max(0, m_aiConfig.maxExecDynamicCases));
+    m_lblCompactSummary->setText(QStringLiteral("%1  ·  %2  ·  %3  ·  %4  ·  %5")
+                                     .arg(targetName, prof, intTxt, aiTxt, retestTxt));
 }
 
 void MainWindow::selectWorkspacePage(int index, bool animate) {
@@ -851,6 +881,24 @@ void MainWindow::retranslateUi() {
                                     "Enable DeepSeek / OpenAI-compatible / Ollama gateway (IP-1..IP-6)"));
     updateAiConfigButtonSummary();
     m_chkAutoDeleteSandbox->setText(trBi("测试后删除沙箱", "Auto-delete sandbox"));
+
+    if (m_lblRetestCount) m_lblRetestCount->setText(trBi("动态回测数量:", "Retest Count:"));
+    if (m_spinRetestCount) {
+        m_spinRetestCount->setSuffix(trBi(" 条", " cases"));
+        m_spinRetestCount->setToolTip(trBi("HIGH 高强度模式下，登录后深度爬行生成的动态用例单次实机执行上限（0=仅编录不执行，3500=全量回测）",
+                                           "Live execution cap for post-login discovered dynamic UI cases in HIGH mode (0=catalog only, 3500=full retest)"));
+    }
+    if (m_btnAddRetestCount) {
+        m_btnAddRetestCount->setText(trBi("增加回测 (+100)", "Add Retest (+100)"));
+        m_btnAddRetestCount->setToolTip(trBi("每次点击将动态实机回测数量增加 100 条（上限 5000 条）",
+                                             "Increase live dynamic retest count by +100 (up to 5000)"));
+    }
+    if (m_chkFull3500Retest) {
+        m_chkFull3500Retest->setText(trBi("全量 3500 回测", "Full 3500 Retest"));
+        m_chkFull3500Retest->setToolTip(trBi("勾选后需确认，将自动把动态实机回测与编排上限设为 3500 条",
+                                             "When checked (with confirmation), sets dynamic live retest & authoring cap to 3500 cases"));
+    }
+    syncRetestControlsFromConfig();
 
     m_btnStart->setText(trBi("开始测试", "Start Test"));
     m_btnCancel->setText(trBi("取消测试", "Cancel"));
@@ -1082,6 +1130,9 @@ void MainWindow::setAnalyzingState(bool analyzing) {
     const bool busy = m_running || m_analyzing;
     m_btnAnalyze->setEnabled(!busy);
     m_btnBrowse->setEnabled(!busy);
+    if (m_spinRetestCount) m_spinRetestCount->setEnabled(!busy);
+    if (m_btnAddRetestCount) m_btnAddRetestCount->setEnabled(!busy);
+    if (m_chkFull3500Retest) m_chkFull3500Retest->setEnabled(!busy);
     if (!analyzing && !m_running) {
         updateProgressDisplay(false, 0, QString(), false);
     }
@@ -1350,6 +1401,7 @@ void MainWindow::updateStartButtonState() {
 
 void MainWindow::onIntensityOrAiChanged() {
     rebuildPlanPreview();
+    syncRetestControlsFromConfig();
 }
 
 void MainWindow::rebuildPlanPreview() {
@@ -1526,6 +1578,9 @@ void MainWindow::setRunningState(bool running) {
     const bool busy = m_running || m_analyzing;
     m_btnAnalyze->setEnabled(!busy);
     m_btnBrowse->setEnabled(!busy);
+    if (m_spinRetestCount) m_spinRetestCount->setEnabled(!busy);
+    if (m_btnAddRetestCount) m_btnAddRetestCount->setEnabled(!busy);
+    if (m_chkFull3500Retest) m_chkFull3500Retest->setEnabled(!busy);
     m_btnCancel->setEnabled(running);
     if (m_btnCompactCancel) m_btnCompactCancel->setEnabled(running);
     if (running) {
@@ -1932,6 +1987,135 @@ void MainWindow::onClearResultsClicked() {
         return;
     }
     clearCurrentResults();
+}
+
+void MainWindow::persistAiConfigIfAllowed() {
+    if (!m_aiConfigFileOverride.isEmpty()) {
+        (void)AiConfig::saveToFile(m_aiConfigFileOverride, m_aiConfig);
+        return;
+    }
+    if (qEnvironmentVariableIsSet("WINEVERITY_IGNORE_SAVED_AI_CONFIG")
+        || QCoreApplication::applicationName().startsWith(QLatin1String("test_"))) {
+        return;
+    }
+    (void)AiConfig::saveToFile(AiConfig::defaultConfigPath(), m_aiConfig);
+}
+
+void MainWindow::syncRetestControlsFromConfig() {
+    const int cur = std::clamp(m_aiConfig.maxExecDynamicCases, 0, 5000);
+    if (cur < 3500) {
+        m_nonFullRetestCountBackup = std::max(0, cur);
+    }
+    if (m_spinRetestCount) {
+        const QSignalBlocker blocker(m_spinRetestCount);
+        m_spinRetestCount->setValue(cur);
+    }
+    if (m_chkFull3500Retest) {
+        const QSignalBlocker blocker(m_chkFull3500Retest);
+        m_chkFull3500Retest->setChecked(cur >= 3500);
+    }
+    if (m_lblRetestHint) {
+        const auto intensity = m_comboIntensity
+            ? static_cast<Intensity>(m_comboIntensity->currentData().toInt())
+            : Intensity::Low;
+        if (cur >= 3500) {
+            m_lblRetestHint->setText(
+                intensity == Intensity::High
+                    ? trBi("已开启全量 3500 回测（HIGH 生效）", "Full 3500 enabled (active in HIGH)")
+                    : trBi("已设 3500（切至 HIGH 生效）", "Set to 3500 (switch to HIGH)"));
+        } else {
+            m_lblRetestHint->setText(
+                intensity == Intensity::High
+                    ? trBi("当前实机抽样 %1 条（其余编录待回放）", "Live sample: %1 (rest cataloged)").arg(cur)
+                    : trBi("HIGH 模式生效（当前抽样 %1 条）", "Active in HIGH (%1 sample)").arg(cur));
+        }
+    }
+    updateCompactConfigSummary();
+}
+
+void MainWindow::onAddRetestCountClicked() {
+    if (m_running || m_analyzing || m_closing) return;
+    const int next = std::min(5000, std::max(0, m_aiConfig.maxExecDynamicCases) + 100);
+    m_aiConfig.maxExecDynamicCases = next;
+    m_aiConfig.deepUiCrawl = true;
+    if (next > m_aiConfig.maxAuthoredUiCases) {
+        m_aiConfig.maxAuthoredUiCases = next;
+    }
+    persistAiConfigIfAllowed();
+    syncRetestControlsFromConfig();
+    m_lastStatusMessage = trBi("已增加动态实机回测数量至 %1 条。", "Increased live dynamic retest count to %1.").arg(next);
+    statusBar()->showMessage(m_lastStatusMessage, 4000);
+}
+
+void MainWindow::onRetestCountChanged(int value) {
+    if (m_running || m_analyzing || m_closing) return;
+    const int clamped = std::clamp(value, 0, 5000);
+    m_aiConfig.maxExecDynamicCases = clamped;
+    if (clamped > 0) {
+        m_aiConfig.deepUiCrawl = true;
+    }
+    if (clamped > m_aiConfig.maxAuthoredUiCases) {
+        m_aiConfig.maxAuthoredUiCases = clamped;
+    }
+    persistAiConfigIfAllowed();
+    syncRetestControlsFromConfig();
+}
+
+void MainWindow::onFull3500RetestToggled(bool checked) {
+    if (m_running || m_analyzing || m_closing) return;
+    if (checked) {
+        bool confirmed = false;
+        if (m_confirmFull3500Callback) {
+            confirmed = m_confirmFull3500Callback();
+        } else {
+            QMessageBox box(this);
+            box.setIcon(QMessageBox::Question);
+            box.setWindowTitle(trBi("确认开启全量 3500 回测", "Confirm Full 3500 Retest"));
+            box.setText(trBi("确定要将动态实机回测数量切换为 3500 条全量回测吗？\n\n"
+                             "• 开启后将在 HIGH 高强度模式下自动执行全部编排用例（上限 3500 条），运行耗时可能达到 20–40 分钟以上；\n"
+                             "• 若只需日常快速验证，可保持抽样执行（例如 30–100 条），其余用例仍会自动编录保存供后续回放。",
+                             "Switch dynamic live retest count to Full 3500 cases?\n\n"
+                             "• In HIGH mode, this executes all authored UI cases up to 3500 (may take 20–40+ minutes);\n"
+                             "• For fast routine runs, keep sampling (e.g. 30–100 cases); remaining cases are still cataloged for replay."));
+            QPushButton *btnYes = box.addButton(trBi("开启 3500 全量回测", "Enable Full 3500"), QMessageBox::AcceptRole);
+            QPushButton *btnNo = box.addButton(trBi("保持当前抽样", "Keep Current Sample"), QMessageBox::RejectRole);
+            box.setDefaultButton(btnNo);
+            box.setEscapeButton(btnNo);
+            box.exec();
+            confirmed = (box.clickedButton() == btnYes);
+        }
+        if (!confirmed) {
+            const QSignalBlocker blocker(m_chkFull3500Retest);
+            m_chkFull3500Retest->setChecked(false);
+            m_lastStatusMessage = trBi("已取消全量 3500 回测，保持当前 %1 条抽样设置。",
+                                       "Cancelled full 3500 retest; keeping %1 sample cases.")
+                                      .arg(m_aiConfig.maxExecDynamicCases);
+            statusBar()->showMessage(m_lastStatusMessage, 4000);
+            return;
+        }
+        if (m_aiConfig.maxExecDynamicCases < 3500) {
+            m_nonFullRetestCountBackup = std::max(0, m_aiConfig.maxExecDynamicCases);
+        }
+        m_aiConfig.maxExecDynamicCases = 3500;
+        m_aiConfig.maxAuthoredUiCases = std::max(3500, m_aiConfig.maxAuthoredUiCases);
+        m_aiConfig.deepUiCrawl = true;
+        persistAiConfigIfAllowed();
+        syncRetestControlsFromConfig();
+        m_lastStatusMessage = trBi("已开启全量 3500 回测（动态实机执行上限已设为 3500 条）。",
+                                   "Full 3500 retest enabled (dynamic live execution cap set to 3500).");
+        statusBar()->showMessage(m_lastStatusMessage, 5000);
+    } else {
+        const int restored = (m_nonFullRetestCountBackup > 0 && m_nonFullRetestCountBackup < 3500)
+                                 ? m_nonFullRetestCountBackup
+                                 : 30;
+        m_aiConfig.maxExecDynamicCases = restored;
+        persistAiConfigIfAllowed();
+        syncRetestControlsFromConfig();
+        m_lastStatusMessage = trBi("已关闭全量 3500 回测，恢复为单次实机抽样 %1 条。",
+                                   "Disabled full 3500 retest; restored live sample cap to %1.")
+                                  .arg(restored);
+        statusBar()->showMessage(m_lastStatusMessage, 4000);
+    }
 }
 
 void MainWindow::onOpenReportDirClicked() {
@@ -2721,6 +2905,7 @@ void MainWindow::onConfigureAiClicked() {
         m_readyTimeoutOverrideMs = spReadyTimeout->value();
         m_stableWindowOverrideMs = spStableWin->value();
         m_useInstalledAppRoot = chkUseInstalledOpt->isChecked();
+        syncRetestControlsFromConfig();
         updateAiConfigButtonSummary();
         if (m_aiStudioWidget) {
             m_aiStudioWidget->setAiSettings(m_chkAiEnabled && m_chkAiEnabled->isChecked(), m_aiConfig);

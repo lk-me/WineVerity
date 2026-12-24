@@ -46,6 +46,7 @@ private slots:
     void testM3_SideBySideDiffAndWindowsReplayPanel();
     void testHybridTutorialDocVideoControlsAndStudio();
     void testPersistentResultsPreservedUntilClearOrNextRun();
+    void testRetestCountControlsAndFull3500Toggle();
 };
 
 void TestGuiWorkbench::testBilingualHotSwitching() {
@@ -1439,6 +1440,74 @@ void TestGuiWorkbench::testPersistentResultsPreservedUntilClearOrNextRun() {
     QVERIFY(!win3.restorePersistedLastResult());
     QVERIFY(!win3.hasActiveOutcome());
     QCOMPARE(win3.caseTreeModel()->totalCaseCount(), 0);
+
+    qunsetenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG");
+}
+
+void TestGuiWorkbench::testRetestCountControlsAndFull3500Toggle() {
+    qputenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG", "1");
+    const QString profilesDir = QStringLiteral(WV_SOURCE_DIR) + QStringLiteral("/profiles");
+    QTemporaryDir td;
+    QVERIFY(td.isValid());
+    const QString aiCfgPath = td.filePath(QStringLiteral("ai_config.json"));
+
+    wv::MainWindow win(profilesDir);
+    win.setAiConfigFilePathForTesting(aiCfgPath);
+    QVERIFY(win.retestCountSpinBox() != nullptr);
+    QVERIFY(win.addRetestCountButton() != nullptr);
+    QVERIFY(win.full3500RetestCheckBox() != nullptr);
+
+    // 1. Default live sample count is 30, Full 3500 unchecked
+    QCOMPARE(win.retestCountSpinBox()->value(), 30);
+    QCOMPARE(win.aiConfig().maxExecDynamicCases, 30);
+    QVERIFY(!win.full3500RetestCheckBox()->isChecked());
+
+    // 2. Clicking "增加回测 (+100)" increments count by +100 and persists to ai_config.json
+    win.addRetestCountButton()->click();
+    QCOMPARE(win.retestCountSpinBox()->value(), 130);
+    QCOMPARE(win.aiConfig().maxExecDynamicCases, 130);
+    QVERIFY(!win.full3500RetestCheckBox()->isChecked());
+    {
+        wv::AiConfig reloaded;
+        QVERIFY(wv::AiConfig::loadFromFile(aiCfgPath, &reloaded));
+        QCOMPARE(reloaded.maxExecDynamicCases, 130);
+    }
+
+    // 3. Toggling "全量 3500 回测" ON then cancelling confirmation keeps previous 130
+    int prompts = 0;
+    win.setConfirmFull3500CallbackForTesting([&]() {
+        ++prompts;
+        return false;
+    });
+    win.full3500RetestCheckBox()->setChecked(true);
+    QCOMPARE(prompts, 1);
+    QVERIFY(!win.full3500RetestCheckBox()->isChecked());
+    QCOMPARE(win.retestCountSpinBox()->value(), 130);
+    QCOMPARE(win.aiConfig().maxExecDynamicCases, 130);
+
+    // 4. Confirming "全量 3500 回测" switches live retest & authoring caps to 3500 and saves
+    win.setConfirmFull3500CallbackForTesting([&]() {
+        ++prompts;
+        return true;
+    });
+    win.full3500RetestCheckBox()->setChecked(true);
+    QCOMPARE(prompts, 2);
+    QVERIFY(win.full3500RetestCheckBox()->isChecked());
+    QCOMPARE(win.retestCountSpinBox()->value(), 3500);
+    QCOMPARE(win.aiConfig().maxExecDynamicCases, 3500);
+    QVERIFY(win.aiConfig().maxAuthoredUiCases >= 3500);
+    QVERIFY(win.aiConfig().deepUiCrawl);
+    {
+        wv::AiConfig reloaded;
+        QVERIFY(wv::AiConfig::loadFromFile(aiCfgPath, &reloaded));
+        QCOMPARE(reloaded.maxExecDynamicCases, 3500);
+    }
+
+    // 5. Unchecking "全量 3500 回测" restores previous non-full sample count (130)
+    win.full3500RetestCheckBox()->setChecked(false);
+    QVERIFY(!win.full3500RetestCheckBox()->isChecked());
+    QCOMPARE(win.retestCountSpinBox()->value(), 130);
+    QCOMPARE(win.aiConfig().maxExecDynamicCases, 130);
 
     qunsetenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG");
 }

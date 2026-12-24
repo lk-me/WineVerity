@@ -21,6 +21,7 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QSpinBox>
 #include <QStackedWidget>
 #include <QTabWidget>
 #include <QTextBrowser>
@@ -52,8 +53,12 @@ public:
     const RunDocument &runDocument() const { return m_runDoc; }
     bool hasActiveOutcome() const { return m_hasOutcome; }
     QPushButton *clearResultsButton() const { return m_btnClearResults; }
+    QSpinBox *retestCountSpinBox() const { return m_spinRetestCount; }
+    QPushButton *addRetestCountButton() const { return m_btnAddRetestCount; }
+    QCheckBox *full3500RetestCheckBox() const { return m_chkFull3500Retest; }
     void setUiStateFileForTesting(const QString &iniPath) { m_uiStateFileOverride = iniPath; }
     void setConfirmClearCallbackForTesting(std::function<bool()> cb) { m_confirmClearCallback = std::move(cb); }
+    void setConfirmFull3500CallbackForTesting(std::function<bool()> cb) { m_confirmFull3500Callback = std::move(cb); }
     bool isConfigExpanded() const { return m_cfgFullCard && !m_cfgFullCard->isHidden(); }
     void setConfigExpanded(bool expanded);
     QString caseDetailText() const { return m_caseDetailView ? m_caseDetailView->toPlainText() : QString(); }
@@ -121,6 +126,9 @@ private slots:
     void onConvertMarkdownToPdfClicked();
     void onOpenReportDirClicked();
     void onClearResultsClicked();
+    void onAddRetestCountClicked();
+    void onRetestCountChanged(int value);
+    void onFull3500RetestToggled(bool checked);
     void onRecentRunSelected(int index);
     void onTreeSelectionChanged();
     void onShowHostEnvClicked();
@@ -158,6 +166,8 @@ private:
     void updateSummaryBanner();
     void updateStartButtonState();
     void updateClearResultsButtonState();
+    void syncRetestControlsFromConfig();
+    void persistAiConfigIfAllowed();
     void persistLastDisplayedResult(const QString &reportDir, bool explicitlyCleared);
     void updateAiConfigButtonSummary();
     void setRunningState(bool running);
@@ -201,6 +211,8 @@ private:
     QString m_reportBaseDirOverride;
     QString m_uiStateFileOverride;
     std::function<bool()> m_confirmClearCallback;
+    std::function<bool()> m_confirmFull3500Callback;
+    int m_nonFullRetestCountBackup = 30;
 
     // Top Apple glass chrome bar & appearance/language controls
     AppleGlassHeader *m_glassHeader = nullptr;
@@ -248,6 +260,13 @@ private:
     QCheckBox *m_chkAiEnabled = nullptr;
     QPushButton *m_btnAiConfig = nullptr;
     QCheckBox *m_chkAutoDeleteSandbox = nullptr;
+
+    // Prominent live retest / full-3500 control bar directly on the main test workbench
+    QLabel *m_lblRetestCount = nullptr;
+    QSpinBox *m_spinRetestCount = nullptr;
+    QPushButton *m_btnAddRetestCount = nullptr;
+    QCheckBox *m_chkFull3500Retest = nullptr;
+    QLabel *m_lblRetestHint = nullptr;
 
     QPushButton *m_btnStart = nullptr;
     QPushButton *m_btnCancel = nullptr;
