@@ -420,7 +420,7 @@ void MainWindow::setupUi() {
     row2->addStretch(1);
     cfgVBox->addLayout(row2);
 
-    // Row 2b: Prominent dynamic retest quantity control (+100 quick increment + explicit Full 3500 Retest selector)
+    // Row 2b: Prominent dynamic retest quantity control + Full 3500 Retest toggle + inline purpose/when-to-use note
     auto *retestRow = new QHBoxLayout();
     retestRow->setSpacing(8);
     m_lblRetestCount = new QLabel(m_cfgFullCard);
@@ -429,14 +429,13 @@ void MainWindow::setupUi() {
     m_spinRetestCount->setSingleStep(50);
     m_spinRetestCount->setMinimumWidth(98);
     m_spinRetestCount->setMaximumWidth(120);
-    m_btnAddRetestCount = new QPushButton(m_cfgFullCard);
-    m_btnAddRetestCount->setCursor(Qt::PointingHandCursor);
     m_chkFull3500Retest = new QCheckBox(m_cfgFullCard);
     m_lblRetestHint = new QLabel(m_cfgFullCard);
     m_lblRetestHint->setObjectName(QStringLiteral("AppleMutedLabel"));
+    m_lblRetestHint->setFont(AppleTheme::preferredFont(9));
+    m_lblRetestHint->setWordWrap(true);
     retestRow->addWidget(m_lblRetestCount);
     retestRow->addWidget(m_spinRetestCount);
-    retestRow->addWidget(m_btnAddRetestCount);
     retestRow->addWidget(m_chkFull3500Retest);
     retestRow->addWidget(m_lblRetestHint, 1);
     cfgVBox->addLayout(retestRow);
@@ -734,7 +733,6 @@ void MainWindow::setupUi() {
     connect(m_btnOpenAiStudio, &QPushButton::clicked, this, [this]() { selectWorkspacePage(5, true); });
     connect(m_btnViewReport, &QPushButton::clicked, this, [this]() { selectWorkspacePage(2, true); });
     connect(m_btnClearResults, &QPushButton::clicked, this, &MainWindow::onClearResultsClicked);
-    connect(m_btnAddRetestCount, &QPushButton::clicked, this, &MainWindow::onAddRetestCountClicked);
     connect(m_spinRetestCount, QOverload<int>::of(&QSpinBox::valueChanged), this, &MainWindow::onRetestCountChanged);
     connect(m_chkFull3500Retest, &QCheckBox::toggled, this, &MainWindow::onFull3500RetestToggled);
     connect(m_regSpecWidget, &RegressionSpecWidget::replayFixedStressRequested,
@@ -887,11 +885,6 @@ void MainWindow::retranslateUi() {
         m_spinRetestCount->setSuffix(trBi(" 条", " cases"));
         m_spinRetestCount->setToolTip(trBi("HIGH 高强度模式下，登录后深度爬行生成的动态用例单次实机执行上限（0=仅编录不执行，3500=全量回测）",
                                            "Live execution cap for post-login discovered dynamic UI cases in HIGH mode (0=catalog only, 3500=full retest)"));
-    }
-    if (m_btnAddRetestCount) {
-        m_btnAddRetestCount->setText(trBi("增加回测 (+100)", "Add Retest (+100)"));
-        m_btnAddRetestCount->setToolTip(trBi("每次点击将动态实机回测数量增加 100 条（上限 5000 条）",
-                                             "Increase live dynamic retest count by +100 (up to 5000)"));
     }
     if (m_chkFull3500Retest) {
         m_chkFull3500Retest->setText(trBi("全量 3500 回测", "Full 3500 Retest"));
@@ -1131,7 +1124,6 @@ void MainWindow::setAnalyzingState(bool analyzing) {
     m_btnAnalyze->setEnabled(!busy);
     m_btnBrowse->setEnabled(!busy);
     if (m_spinRetestCount) m_spinRetestCount->setEnabled(!busy);
-    if (m_btnAddRetestCount) m_btnAddRetestCount->setEnabled(!busy);
     if (m_chkFull3500Retest) m_chkFull3500Retest->setEnabled(!busy);
     if (!analyzing && !m_running) {
         updateProgressDisplay(false, 0, QString(), false);
@@ -1579,7 +1571,6 @@ void MainWindow::setRunningState(bool running) {
     m_btnAnalyze->setEnabled(!busy);
     m_btnBrowse->setEnabled(!busy);
     if (m_spinRetestCount) m_spinRetestCount->setEnabled(!busy);
-    if (m_btnAddRetestCount) m_btnAddRetestCount->setEnabled(!busy);
     if (m_chkFull3500Retest) m_chkFull3500Retest->setEnabled(!busy);
     m_btnCancel->setEnabled(running);
     if (m_btnCompactCancel) m_btnCompactCancel->setEnabled(running);
@@ -2021,30 +2012,18 @@ void MainWindow::syncRetestControlsFromConfig() {
         if (cur >= 3500) {
             m_lblRetestHint->setText(
                 intensity == Intensity::High
-                    ? trBi("已开启全量 3500 回测（HIGH 生效）", "Full 3500 enabled (active in HIGH)")
-                    : trBi("已设 3500（切至 HIGH 生效）", "Set to 3500 (switch to HIGH)"));
+                    ? trBi("说明：用于发版前全界面深度覆盖与压力验证（HIGH 模式实机回测最多 3500 条，耗时约 20–40 分钟；日常快速验证可取消勾选恢复抽样）",
+                           "Purpose: Pre-release exhaustive UI coverage & stress check in HIGH mode (up to 3500 cases, ~20–40 min; uncheck for fast daily checks)")
+                    : trBi("说明：用于发版前全界面深度回测（最多 3500 条），仅在 HIGH 高强度模式下生效；日常快速验收保持默认抽样即可",
+                           "Purpose: Pre-release exhaustive retest (up to 3500 cases), active in HIGH mode; keep sampling for fast daily checks"));
         } else {
             m_lblRetestHint->setText(
-                intensity == Intensity::High
-                    ? trBi("当前实机抽样 %1 条（其余编录待回放）", "Live sample: %1 (rest cataloged)").arg(cur)
-                    : trBi("HIGH 模式生效（当前抽样 %1 条）", "Active in HIGH (%1 sample)").arg(cur));
+                trBi("说明：设置 HIGH 模式下实机回测的动态界面用例数；日常快速验收用默认抽样（当前 %1 条），发版前做全界面深度覆盖时勾选「全量 3500 回测」",
+                     "Purpose: Sets live dynamic UI cases run in HIGH mode; keep sampling (%1) for fast daily checks, check Full 3500 for pre-release deep coverage")
+                    .arg(cur));
         }
     }
     updateCompactConfigSummary();
-}
-
-void MainWindow::onAddRetestCountClicked() {
-    if (m_running || m_analyzing || m_closing) return;
-    const int next = std::min(5000, std::max(0, m_aiConfig.maxExecDynamicCases) + 100);
-    m_aiConfig.maxExecDynamicCases = next;
-    m_aiConfig.deepUiCrawl = true;
-    if (next > m_aiConfig.maxAuthoredUiCases) {
-        m_aiConfig.maxAuthoredUiCases = next;
-    }
-    persistAiConfigIfAllowed();
-    syncRetestControlsFromConfig();
-    m_lastStatusMessage = trBi("已增加动态实机回测数量至 %1 条。", "Increased live dynamic retest count to %1.").arg(next);
-    statusBar()->showMessage(m_lastStatusMessage, 4000);
 }
 
 void MainWindow::onRetestCountChanged(int value) {

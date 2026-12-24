@@ -54,8 +54,8 @@ public:
     bool hasActiveOutcome() const { return m_hasOutcome; }
     QPushButton *clearResultsButton() const { return m_btnClearResults; }
     QSpinBox *retestCountSpinBox() const { return m_spinRetestCount; }
-    QPushButton *addRetestCountButton() const { return m_btnAddRetestCount; }
     QCheckBox *full3500RetestCheckBox() const { return m_chkFull3500Retest; }
+    QLabel *retestHintLabel() const { return m_lblRetestHint; }
     void setUiStateFileForTesting(const QString &iniPath) { m_uiStateFileOverride = iniPath; }
     void setConfirmClearCallbackForTesting(std::function<bool()> cb) { m_confirmClearCallback = std::move(cb); }
     void setConfirmFull3500CallbackForTesting(std::function<bool()> cb) { m_confirmFull3500Callback = std::move(cb); }
@@ -126,7 +126,6 @@ private slots:
     void onConvertMarkdownToPdfClicked();
     void onOpenReportDirClicked();
     void onClearResultsClicked();
-    void onAddRetestCountClicked();
     void onRetestCountChanged(int value);
     void onFull3500RetestToggled(bool checked);
     void onRecentRunSelected(int index);
@@ -264,7 +263,6 @@ private:
     // Prominent live retest / full-3500 control bar directly on the main test workbench
     QLabel *m_lblRetestCount = nullptr;
     QSpinBox *m_spinRetestCount = nullptr;
-    QPushButton *m_btnAddRetestCount = nullptr;
     QCheckBox *m_chkFull3500Retest = nullptr;
     QLabel *m_lblRetestHint = nullptr;
 

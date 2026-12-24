@@ -1454,16 +1454,19 @@ void TestGuiWorkbench::testRetestCountControlsAndFull3500Toggle() {
     wv::MainWindow win(profilesDir);
     win.setAiConfigFilePathForTesting(aiCfgPath);
     QVERIFY(win.retestCountSpinBox() != nullptr);
-    QVERIFY(win.addRetestCountButton() != nullptr);
     QVERIFY(win.full3500RetestCheckBox() != nullptr);
+    QVERIFY(win.retestHintLabel() != nullptr);
+    QVERIFY2(win.retestHintLabel()->text().contains(QStringLiteral("日常快速验收"))
+                 && win.retestHintLabel()->text().contains(QStringLiteral("发版前")),
+             qPrintable(win.retestHintLabel()->text()));
 
     // 1. Default live sample count is 30, Full 3500 unchecked
     QCOMPARE(win.retestCountSpinBox()->value(), 30);
     QCOMPARE(win.aiConfig().maxExecDynamicCases, 30);
     QVERIFY(!win.full3500RetestCheckBox()->isChecked());
 
-    // 2. Clicking "增加回测 (+100)" increments count by +100 and persists to ai_config.json
-    win.addRetestCountButton()->click();
+    // 2. Editing the spinbox directly updates live retest count and persists to ai_config.json
+    win.retestCountSpinBox()->setValue(130);
     QCOMPARE(win.retestCountSpinBox()->value(), 130);
     QCOMPARE(win.aiConfig().maxExecDynamicCases, 130);
     QVERIFY(!win.full3500RetestCheckBox()->isChecked());

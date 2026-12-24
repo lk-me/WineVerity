@@ -553,6 +553,6 @@
   - `src/core/ai/app_case_author.{h,cpp}` & `src/core/engine/workspace_bootstrap.cpp`：依据实机可见标签自动识别界面语言（`zh-CN`/`en-US`）并向两轮 AI Prompt 注入界面语言强约束；
   - `src/core/engine/run_finalizer.cpp` & `src/core/ai/ai_gateway.cpp`：`diagnoseFailures` 发送精简故障摘要并设置 32 KB 硬上限，杜绝 3,500+ 用例报告触发超百万 token HTTP 400。
 - **GUI 测试结果持久保存显示与显式清空按钮**：
-  - `src/gui/main_window.{h,cpp}`：新增 `清空结果 / Clear Results` 按钮（点击时弹窗要求用户二次确认，默认焦点在「取消」防误触）与 `results/lastReportDir` + `results/explicitlyCleared` 持久化状态；用户未主动确认清空且未启动下一个程序测试时，切换强度/AI、静态分析下一个安装包乃至重启 WineVerity 均保持显示上次测试结果；点击「开始测试」运行下一个程序或主动确认「清空结果」时才清空替换；同时在主测试界面配置卡新增显眼「动态回测数量」微调框、`增加回测 (+100)` 快捷按钮及 `全量 3500 回测` 开关（勾选时弹窗确认、自动同步 `ai_config.json` 与收起态摘要条）。
+  - `src/gui/main_window.{h,cpp}`：新增 `清空结果 / Clear Results` 按钮（点击时弹窗要求用户二次确认，默认焦点在「取消」防误触）与 `results/lastReportDir` + `results/explicitlyCleared` 持久化状态；用户未主动确认清空且未启动下一个程序测试时，切换强度/AI、静态分析下一个安装包乃至重启 WineVerity 均保持显示上次测试结果；点击「开始测试」运行下一个程序或主动确认「清空结果」时才清空替换；同时在主测试界面配置卡新增显眼「动态回测数量」微调框、`全量 3500 回测` 勾选开关（含二次确认弹窗、自动恢复原抽样数与 `ai_config.json` 同步）及旁侧小字说明（清晰解释用途及日常抽样 vs 发版前全量回测的使用时机）。
 - **验证结果**：
   - 新增 `tests/unit/test_dark_ocr_vision_and_pruning.cpp`（7 组专项回归）与 `test_gui_workbench::testPersistentResultsPreservedUntilClearOrNextRun`，全量 **28/28 CTest PASS**、`build/cli-noxcb` 通过、Debian 10 `.deb` 打包门禁通过（`max GLIBC 2.17 <= 2.28`）。
