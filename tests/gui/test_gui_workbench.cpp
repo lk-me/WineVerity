@@ -872,6 +872,8 @@ void TestGuiWorkbench::testReview7Batch3_LayoutAndQssRegressionMatrix() {
     // Verify embedded RCC icon resources actually decode into non-null pixmaps (static lib Q_INIT_RESOURCE check)
     QVERIFY2(!QPixmap(QStringLiteral(":/icons/chevron-down-light.png")).isNull(), "U3: chevron-down-light.png failed to load from RCC!");
     QVERIFY2(!QPixmap(QStringLiteral(":/icons/chevron-down-dark.png")).isNull(), "U3: chevron-down-dark.png failed to load from RCC!");
+    QVERIFY2(!QPixmap(QStringLiteral(":/icons/chevron-up-light.png")).isNull(), "chevron-up-light.png failed to load from RCC!");
+    QVERIFY2(!QPixmap(QStringLiteral(":/icons/chevron-up-dark.png")).isNull(), "chevron-up-dark.png failed to load from RCC!");
     QVERIFY2(!QPixmap(QStringLiteral(":/icons/check-white.png")).isNull(), "U4: check-white.png failed to load from RCC!");
 
     // U1: Minimum window size must fit comfortably on 1280x800 and 1366x768 (<= 960x640)
@@ -943,10 +945,16 @@ void TestGuiWorkbench::testReview7Batch3_LayoutAndQssRegressionMatrix() {
                                             .arg(lang == wv::UiLanguage::ZhCN ? QStringLiteral("zh") : QStringLiteral("en"))));
                 }
 
-                // Check all 6 workspace pages for visible button text truncation
+                // Check all 6 workspace pages for visible button text truncation AND viewport bounds
+                // (guarantees no button — including Start Test & AI Config — is ever clipped or pushed off-screen!)
                 for (int page = 0; page <= 5; ++page) {
                     win.selectWorkspacePage(page, false);
                     QApplication::processEvents();
+                    QPushButton *expectedStartBtn = (page == 0) ? win.startButton() : win.compactStartButton();
+                    QVERIFY2(expectedStartBtn != nullptr && expectedStartBtn->isVisible(),
+                             qPrintable(QStringLiteral("Page %1: Start Test button missing/invisible at %2x%3 (%4)!")
+                                            .arg(page).arg(sz.width()).arg(sz.height())
+                                            .arg(lang == wv::UiLanguage::ZhCN ? QStringLiteral("zh") : QStringLiteral("en"))));
                     const QList<QPushButton *> buttons = win.findChildren<QPushButton *>();
                     for (QPushButton *btn : buttons) {
                         if (!btn->isVisible() || btn->text().isEmpty()) continue;
@@ -957,6 +965,32 @@ void TestGuiWorkbench::testReview7Batch3_LayoutAndQssRegressionMatrix() {
                                                 .arg(page).arg(btn->text()).arg(sz.width()).arg(sz.height())
                                                 .arg(lang == wv::UiLanguage::ZhCN ? QStringLiteral("zh") : QStringLiteral("en"))
                                                 .arg(textW).arg(availW)));
+                        const QPoint topLeft = btn->mapTo(&win, QPoint(0, 0));
+                        const QPoint bottomRight = btn->mapTo(&win, QPoint(btn->width(), btn->height()));
+                        QVERIFY2(topLeft.x() >= 0 && bottomRight.x() <= win.width()
+                                     && topLeft.y() >= 0 && bottomRight.y() <= win.height(),
+                                 qPrintable(QStringLiteral("Page %1 button '%2' clipped/off-screen at %3x%4 (%5): rect=(%6,%7)-(%8,%9) win=%3x%4")
+                                                .arg(page).arg(btn->text()).arg(sz.width()).arg(sz.height())
+                                                .arg(lang == wv::UiLanguage::ZhCN ? QStringLiteral("zh") : QStringLiteral("en"))
+                                                .arg(topLeft.x()).arg(topLeft.y())
+                                                .arg(bottomRight.x()).arg(bottomRight.y())));
+                    }
+                    // Also guarantee Row 2 display/intensity comboboxes show their full text without clipping
+                    if (page == 0) {
+                        for (QComboBox *cb : win.findChildren<QComboBox *>()) {
+                            if (!cb->isVisible()) continue;
+                            const QString txt = cb->currentText();
+                            if (txt.contains(QLatin1String("Xvfb")) || txt.contains(QLatin1String("LOW"))
+                                || txt.contains(QLatin1String("HIGH"))) {
+                                const int textW = cb->fontMetrics().horizontalAdvance(txt);
+                                const int availW = cb->width() - 34; // left/right padding + drop-down arrow
+                                QVERIFY2(textW <= availW,
+                                         qPrintable(QStringLiteral("Page 0 combo '%1' text clipped at %2x%3 (%4): textW=%5 > availW=%6")
+                                                        .arg(txt).arg(sz.width()).arg(sz.height())
+                                                        .arg(lang == wv::UiLanguage::ZhCN ? QStringLiteral("zh") : QStringLiteral("en"))
+                                                        .arg(textW).arg(availW)));
+                            }
+                        }
                     }
                 }
 
@@ -969,6 +1003,65 @@ void TestGuiWorkbench::testReview7Batch3_LayoutAndQssRegressionMatrix() {
                                               .arg(lang == wv::UiLanguage::ZhCN ? QStringLiteral("zh") : QStringLiteral("en"));
                     QVERIFY(win.grab().save(shotDir + QLatin1Char('/') + fname));
                 }
+            }
+        }
+    }
+
+    // Regression: Long 64-char historical RunID loaded on compact bar (Pages 1..5) MUST NEVER push Start Test off-screen!
+    {
+        QTemporaryDir longRunTmp;
+        QVERIFY(longRunTmp.isValid());
+        const QString longDir = longRunTmp.filePath(QStringLiteral("adobe-photoshop-cs6_6_amd64_20261224T051439769Z_39936aa9"));
+        QVERIFY(QDir().mkpath(longDir));
+        wv::RunResult longRes;
+        longRes.schemaVersion = QStringLiteral("0.3");
+        longRes.runId = QStringLiteral("adobe-photoshop-cs6_6_amd64_20261224T051439769Z_39936aa9");
+        longRes.appName = QStringLiteral("Adobe Photoshop CS6");
+        longRes.entryId = QStringLiteral("adobe-photoshop-cs6");
+        longRes.plan.appProfile = QStringLiteral("PROFILE_MEDIA_GRAPHICS");
+        longRes.runStatus = wv::RunStatus::Completed;
+        longRes.cleanupStatus = wv::CleanupStatus::Ok;
+        longRes.summary = wv::ResultAggregator::aggregate(longRes);
+        QString pubErr;
+        QVERIFY2(wv::ReportWriter::publish(longDir, longRes, &pubErr), qPrintable(pubErr));
+        QString openErr;
+        QVERIFY2(win.openReportDirectory(longDir, &openErr), qPrintable(openErr));
+
+        wv::I18n::instance().setLanguage(wv::UiLanguage::ZhCN);
+        for (wv::AppleAppearance app : {wv::AppleAppearance::Light, wv::AppleAppearance::Dark}) {
+            wv::AppleTheme::instance().setAppearance(app);
+            win.resize(1280, 800);
+            win.show();
+            // Check Page 1 (HUD compact bar) & Page 2 (Report compact bar) & Page 5 (AI Studio compact bar)
+            for (int page : {1, 2, 5}) {
+                win.selectWorkspacePage(page, false);
+                QApplication::processEvents();
+                QVERIFY(win.compactStartButton() && win.compactStartButton()->isVisible());
+                const QPoint br = win.compactStartButton()->mapTo(&win, QPoint(win.compactStartButton()->width(), win.compactStartButton()->height()));
+                QVERIFY2(br.x() <= win.width() && br.y() <= win.height(),
+                         qPrintable(QStringLiteral("Compact Start button pushed off-screen on page %1 with long RunID: br=(%2,%3) win=%4x%5")
+                                        .arg(page).arg(br.x()).arg(br.y()).arg(win.width()).arg(win.height())));
+                for (QPushButton *btn : win.findChildren<QPushButton *>()) {
+                    if (!btn->isVisible() || btn->text().isEmpty()) continue;
+                    const QPoint bbr = btn->mapTo(&win, QPoint(btn->width(), btn->height()));
+                    QVERIFY2(bbr.x() <= win.width() && bbr.y() <= win.height(),
+                             qPrintable(QStringLiteral("Long RunID page %1 button '%2' off-screen: br=(%3,%4) win=%5x%6")
+                                            .arg(page).arg(btn->text()).arg(bbr.x()).arg(bbr.y()).arg(win.width()).arg(win.height())));
+                }
+            }
+            if (!shotDir.isEmpty()) {
+                win.selectWorkspacePage(2, false);
+                QApplication::processEvents();
+                QVERIFY(win.grab().save(shotDir + QStringLiteral("/gui_1280x800_%1_zh_compact_longrun.png")
+                                                      .arg(app == wv::AppleAppearance::Dark ? QStringLiteral("dark") : QStringLiteral("light"))));
+                win.selectWorkspacePage(0, false);
+                win.setAiModeEnabled(true);
+                win.setSelectedIntensity(wv::Intensity::High);
+                QApplication::processEvents();
+                QVERIFY(win.grab().save(shotDir + QStringLiteral("/gui_1280x800_%1_zh_ai_high.png")
+                                                      .arg(app == wv::AppleAppearance::Dark ? QStringLiteral("dark") : QStringLiteral("light"))));
+                win.setAiModeEnabled(false);
+                win.setSelectedIntensity(wv::Intensity::Low);
             }
         }
     }
@@ -1456,14 +1549,52 @@ void TestGuiWorkbench::testRetestCountControlsAndFull3500Toggle() {
     QVERIFY(win.retestCountSpinBox() != nullptr);
     QVERIFY(win.full3500RetestCheckBox() != nullptr);
     QVERIFY(win.retestHintLabel() != nullptr);
-    QVERIFY2(win.retestHintLabel()->text().contains(QStringLiteral("日常快速验收"))
+
+    // 0. Prerequisite guard: AI OFF + LOW -> BOTH dynamic retest controls MUST be DISABLED!
+    QVERIFY(!win.retestCountSpinBox()->isEnabled());
+    QVERIFY(!win.full3500RetestCheckBox()->isEnabled());
+    QVERIFY2(win.retestHintLabel()->text().contains(QStringLiteral("启用 AI 网关"))
+                 && win.retestHintLabel()->text().contains(QStringLiteral("日常快速验收"))
                  && win.retestHintLabel()->text().contains(QStringLiteral("发版前")),
              qPrintable(win.retestHintLabel()->text()));
-
-    // 1. Default live sample count is 30, Full 3500 unchecked
+    int prompts = 0;
+    win.setConfirmFull3500CallbackForTesting([&]() {
+        ++prompts;
+        return true;
+    });
+    // Programmatic changes while AI is OFF must be blocked without altering config or popping confirm dialog
+    win.retestCountSpinBox()->setValue(250);
+    win.full3500RetestCheckBox()->setChecked(true);
+    QCOMPARE(prompts, 0);
     QCOMPARE(win.retestCountSpinBox()->value(), 30);
     QCOMPARE(win.aiConfig().maxExecDynamicCases, 30);
     QVERIFY(!win.full3500RetestCheckBox()->isChecked());
+
+    // 0b. AI ON + LOW -> STILL DISABLED until intensity is switched to HIGH!
+    win.setAiModeEnabled(true);
+    win.setSelectedIntensity(wv::Intensity::Low);
+    QVERIFY(!win.retestCountSpinBox()->isEnabled());
+    QVERIFY(!win.full3500RetestCheckBox()->isEnabled());
+    QVERIFY2(win.retestHintLabel()->text().contains(QStringLiteral("高强度 (HIGH)")),
+             qPrintable(win.retestHintLabel()->text()));
+
+    // 0c. AI OFF + HIGH -> STILL DISABLED!
+    win.setAiModeEnabled(false);
+    win.setSelectedIntensity(wv::Intensity::High);
+    QVERIFY(!win.retestCountSpinBox()->isEnabled());
+    QVERIFY(!win.full3500RetestCheckBox()->isEnabled());
+
+    // 1. AI ON + HIGH -> BOTH dynamic retest controls are ENABLED!
+    win.setAiModeEnabled(true);
+    win.setSelectedIntensity(wv::Intensity::High);
+    QVERIFY(win.retestCountSpinBox()->isEnabled());
+    QVERIFY(win.full3500RetestCheckBox()->isEnabled());
+    QCOMPARE(win.retestCountSpinBox()->value(), 30);
+    QCOMPARE(win.aiConfig().maxExecDynamicCases, 30);
+    QVERIFY(!win.full3500RetestCheckBox()->isChecked());
+    QVERIFY2(win.retestHintLabel()->text().contains(QStringLiteral("日常快速验收"))
+                 && win.retestHintLabel()->text().contains(QStringLiteral("发版前")),
+             qPrintable(win.retestHintLabel()->text()));
 
     // 2. Editing the spinbox directly updates live retest count and persists to ai_config.json
     win.retestCountSpinBox()->setValue(130);
@@ -1477,7 +1608,6 @@ void TestGuiWorkbench::testRetestCountControlsAndFull3500Toggle() {
     }
 
     // 3. Toggling "全量 3500 回测" ON then cancelling confirmation keeps previous 130
-    int prompts = 0;
     win.setConfirmFull3500CallbackForTesting([&]() {
         ++prompts;
         return false;
@@ -1506,7 +1636,17 @@ void TestGuiWorkbench::testRetestCountControlsAndFull3500Toggle() {
         QCOMPARE(reloaded.maxExecDynamicCases, 3500);
     }
 
-    // 5. Unchecking "全量 3500 回测" restores previous non-full sample count (130)
+    // 5. Turning AI OFF disables both controls and clears visual 3500 check cleanly; turning AI back ON restores it!
+    win.setAiModeEnabled(false);
+    QVERIFY(!win.retestCountSpinBox()->isEnabled());
+    QVERIFY(!win.full3500RetestCheckBox()->isEnabled());
+    QVERIFY(!win.full3500RetestCheckBox()->isChecked());
+    win.setAiModeEnabled(true);
+    QVERIFY(win.retestCountSpinBox()->isEnabled());
+    QVERIFY(win.full3500RetestCheckBox()->isEnabled());
+    QVERIFY(win.full3500RetestCheckBox()->isChecked());
+
+    // 6. Unchecking "全量 3500 回测" restores previous non-full sample count (130)
     win.full3500RetestCheckBox()->setChecked(false);
     QVERIFY(!win.full3500RetestCheckBox()->isChecked());
     QCOMPARE(win.retestCountSpinBox()->value(), 130);

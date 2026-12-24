@@ -338,13 +338,20 @@ void MainWindow::setupUi() {
     compactRow->setSpacing(8);
     m_lblCompactSummary = new QLabel(m_cfgCompactBar);
     m_lblCompactSummary->setWordWrap(false);
+    // CRITICAL: Use QSizePolicy::Ignored horizontally so long runIds / paths NEVER push
+    // Start Test / Cancel / Expand Config buttons off the right edge of the window!
+    m_lblCompactSummary->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_lblCompactSummary->setMinimumWidth(100);
     m_btnCompactStart = new QPushButton(m_cfgCompactBar);
     m_btnCompactStart->setObjectName(QStringLiteral("ApplePrimaryButton"));
+    m_btnCompactStart->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     m_btnCompactStart->setCursor(Qt::PointingHandCursor);
     m_btnCompactCancel = new QPushButton(m_cfgCompactBar);
     m_btnCompactCancel->setObjectName(QStringLiteral("AppleDangerButton"));
+    m_btnCompactCancel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     m_btnCompactCancel->setEnabled(false);
     m_btnToggleCfg = new QPushButton(m_cfgCompactBar);
+    m_btnToggleCfg->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     m_btnToggleCfg->setCursor(Qt::PointingHandCursor);
     compactRow->addWidget(m_lblCompactSummary, 1);
     compactRow->addWidget(m_btnCompactStart);
@@ -393,19 +400,17 @@ void MainWindow::setupUi() {
     row1->addWidget(m_comboLogin, 1);
     cfgVBox->addLayout(row1);
 
-    // Row 2: Display + Intensity + AI Gateway + AI Config button (U5: spacious, never truncated!)
+    // Row 2: Display + Intensity + AI Gateway + AI Config button (U5: spacious, never clipped at 1280x800!)
     auto *row2 = new QHBoxLayout();
     row2->setSpacing(8);
     m_lblDisplay = new QLabel(m_cfgFullCard);
     m_comboDisplay = new QComboBox(m_cfgFullCard);
-    m_comboDisplay->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    m_comboDisplay->setMinimumContentsLength(10);
-    m_comboDisplay->setMaximumWidth(195);
+    m_comboDisplay->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    m_comboDisplay->setMaximumWidth(186);
     m_lblIntensity = new QLabel(m_cfgFullCard);
     m_comboIntensity = new QComboBox(m_cfgFullCard);
-    m_comboIntensity->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    m_comboIntensity->setMinimumContentsLength(18);
-    m_comboIntensity->setMaximumWidth(250);
+    m_comboIntensity->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    m_comboIntensity->setMaximumWidth(218);
     m_chkAiEnabled = new QCheckBox(m_cfgFullCard);
     m_btnAiConfig = new QPushButton(m_cfgFullCard);
     m_btnAiConfig->setCursor(Qt::PointingHandCursor);
@@ -764,15 +769,19 @@ void MainWindow::setConfigExpanded(bool expanded) {
 void MainWindow::updateCompactConfigSummary() {
     if (!m_lblCompactSummary) return;
     QString targetName;
+    QString fullTargetName;
     if (m_runDoc.hasDocument && m_runDoc.isHistorical) {
-        targetName = trBi("[历史报告] %1 (%2)", "[Historical] %1 (%2)")
-                         .arg(m_runDoc.outcome.result.appName.isEmpty()
-                                  ? m_runDoc.outcome.result.entryId
-                                  : m_runDoc.outcome.result.appName,
-                              m_runDoc.outcome.result.runId);
+        const QString appTitle = m_runDoc.outcome.result.appName.isEmpty()
+                                     ? m_runDoc.outcome.result.entryId
+                                     : m_runDoc.outcome.result.appName;
+        const QString fullId = m_runDoc.outcome.result.runId;
+        const QString shortId = fullId.size() > 10 ? fullId.right(8) : fullId;
+        targetName = trBi("[历史] %1 (#%2)", "[Hist] %1 (#%2)").arg(appTitle, shortId);
+        fullTargetName = trBi("[历史报告] %1 (%2)", "[Historical] %1 (%2)").arg(appTitle, fullId);
     } else {
         const QString inp = m_editInput ? m_editInput->text().trimmed() : QString();
         targetName = inp.isEmpty() ? trBi("未选择被测包", "No package selected") : QFileInfo(inp).fileName();
+        fullTargetName = targetName;
     }
     const QString prof = m_previewPlan.appProfile.isEmpty()
                              ? (m_runDoc.hasDocument && !m_runDoc.outcome.result.plan.appProfile.isEmpty()
@@ -783,14 +792,24 @@ void MainWindow::updateCompactConfigSummary() {
                                ? static_cast<Intensity>(m_comboIntensity->currentData().toInt())
                                : Intensity::Low;
     const QString intTxt = (intensity == Intensity::High) ? QStringLiteral("HIGH") : QStringLiteral("LOW");
-    const QString aiTxt = (m_chkAiEnabled && m_chkAiEnabled->isChecked())
+    const bool aiOn = m_chkAiEnabled && m_chkAiEnabled->isChecked();
+    const QString aiTxt = aiOn
                               ? QStringLiteral("AI:%1").arg(m_aiConfig.model.isEmpty() ? QStringLiteral("ON") : m_aiConfig.model)
                               : trBi("离线", "Offline");
-    const QString retestTxt = (m_aiConfig.maxExecDynamicCases >= 3500)
-                                  ? trBi("全量3500回测", "Full 3500")
-                                  : trBi("回测:%1条", "Retest:%1").arg(std::max(0, m_aiConfig.maxExecDynamicCases));
-    m_lblCompactSummary->setText(QStringLiteral("%1  ·  %2  ·  %3  ·  %4  ·  %5")
-                                     .arg(targetName, prof, intTxt, aiTxt, retestTxt));
+    QString retestTxt;
+    if (aiOn && intensity == Intensity::High) {
+        retestTxt = (m_aiConfig.maxExecDynamicCases >= 3500)
+                        ? trBi("全量3500回测", "Full 3500")
+                        : trBi("回测:%1条", "Retest:%1").arg(std::max(0, m_aiConfig.maxExecDynamicCases));
+    } else {
+        retestTxt = trBi("动态回测:需AI+HIGH", "Retest:AI+HIGH");
+    }
+    const QString compactTxt = QStringLiteral("%1 · %2 · %3 · %4 · %5")
+                                   .arg(targetName, prof, intTxt, aiTxt, retestTxt);
+    const QString fullTxt = QStringLiteral("%1 · %2 · %3 · %4 · %5")
+                                .arg(fullTargetName, prof, intTxt, aiTxt, retestTxt);
+    m_lblCompactSummary->setText(compactTxt);
+    m_lblCompactSummary->setToolTip(fullTxt);
 }
 
 void MainWindow::selectWorkspacePage(int index, bool animate) {
@@ -883,19 +902,18 @@ void MainWindow::retranslateUi() {
     if (m_lblRetestCount) m_lblRetestCount->setText(trBi("动态回测数量:", "Retest Count:"));
     if (m_spinRetestCount) {
         m_spinRetestCount->setSuffix(trBi(" 条", " cases"));
-        m_spinRetestCount->setToolTip(trBi("HIGH 高强度模式下，登录后深度爬行生成的动态用例单次实机执行上限（0=仅编录不执行，3500=全量回测）",
-                                           "Live execution cap for post-login discovered dynamic UI cases in HIGH mode (0=catalog only, 3500=full retest)"));
+        m_spinRetestCount->setToolTip(trBi("需先开启「启用 AI 网关」并切至「高强度 (HIGH)」才可用；设置登录后深度爬行生成的动态用例单次实机执行上限（0=仅编录不执行，3500=全量回测）",
+                                           "Requires Enable AI + HIGH intensity; sets live execution cap for post-login discovered dynamic UI cases (0=catalog only, 3500=full retest)"));
     }
     if (m_chkFull3500Retest) {
         m_chkFull3500Retest->setText(trBi("全量 3500 回测", "Full 3500 Retest"));
-        m_chkFull3500Retest->setToolTip(trBi("勾选后需确认，将自动把动态实机回测与编排上限设为 3500 条",
-                                             "When checked (with confirmation), sets dynamic live retest & authoring cap to 3500 cases"));
+        m_chkFull3500Retest->setToolTip(trBi("需先开启「启用 AI 网关」并切至「高强度 (HIGH)」才可用；勾选后需确认，将把动态实机回测与编排上限设为 3500 条",
+                                             "Requires Enable AI + HIGH intensity; when checked (with confirmation), sets dynamic live retest & authoring cap to 3500 cases"));
     }
-    syncRetestControlsFromConfig();
 
     m_btnStart->setText(trBi("开始测试", "Start Test"));
     m_btnCancel->setText(trBi("取消测试", "Cancel"));
-    if (m_btnCompactStart) m_btnCompactStart->setText(trBi("开始测试", "Start"));
+    if (m_btnCompactStart) m_btnCompactStart->setText(trBi("开始测试", "Start Test"));
     if (m_btnCompactCancel) m_btnCompactCancel->setText(trBi("取消", "Cancel"));
     if (m_btnToggleCfg) m_btnToggleCfg->setText(trBi("展开配置", "Expand Config"));
     if (m_btnCollapseCfg) m_btnCollapseCfg->setText(trBi("收起配置", "Collapse"));
@@ -954,12 +972,12 @@ void MainWindow::retranslateUi() {
 
     repopulateCombo(m_comboDisplay, {
         {trBi("后台隐藏 (Xvfb)", "Headless (Xvfb)"), QStringLiteral("xvfb")},
-        {trBi("前台可视化 (Xephyr + HUD)", "Visual (Xephyr + HUD)"), QStringLiteral("xephyr")},
+        {trBi("可视化 (Xephyr)", "Visual (Xephyr)"), QStringLiteral("xephyr")},
     });
 
     repopulateCombo(m_comboIntensity, {
-        {trBi("低强度 (LOW · 固定框架)", "LOW (Fixed Profiles)"), static_cast<int>(Intensity::Low)},
-        {trBi("高强度 (HIGH · 必选 AI)", "HIGH (Requires AI)"), static_cast<int>(Intensity::High)},
+        {trBi("低强度 (LOW)", "LOW (Fixed)"), static_cast<int>(Intensity::Low)},
+        {trBi("高强度 (HIGH · 需AI)", "HIGH (AI)"), static_cast<int>(Intensity::High)},
     });
 
     m_lblFilterSev->setText(trBi("严重程度:", "Severity:"));
@@ -1001,6 +1019,7 @@ void MainWindow::retranslateUi() {
 
     if (m_hasOutcome) {
         if (m_treeModel) m_treeModel->refreshTranslations();
+        syncRetestControlsFromConfig();
         updateStartButtonState();
     } else {
         onIntensityOrAiChanged();
@@ -1123,8 +1142,7 @@ void MainWindow::setAnalyzingState(bool analyzing) {
     const bool busy = m_running || m_analyzing;
     m_btnAnalyze->setEnabled(!busy);
     m_btnBrowse->setEnabled(!busy);
-    if (m_spinRetestCount) m_spinRetestCount->setEnabled(!busy);
-    if (m_chkFull3500Retest) m_chkFull3500Retest->setEnabled(!busy);
+    syncRetestControlsFromConfig();
     if (!analyzing && !m_running) {
         updateProgressDisplay(false, 0, QString(), false);
     }
@@ -1387,8 +1405,15 @@ void MainWindow::updateStartButtonState() {
         m_lblConstraintHint->setVisible(!m_lblConstraintHint->text().trimmed().isEmpty());
     }
     const bool canStart = !m_running && !m_analyzing && !m_closing && ok;
+    const QString tip = canStart
+                            ? trBi("点击开始自动化测试", "Click to start automated verification")
+                            : (reason.isEmpty() ? trBi("当前无法开始测试", "Cannot start test right now") : reason);
     m_btnStart->setEnabled(canStart);
-    if (m_btnCompactStart) m_btnCompactStart->setEnabled(canStart);
+    m_btnStart->setToolTip(tip);
+    if (m_btnCompactStart) {
+        m_btnCompactStart->setEnabled(canStart);
+        m_btnCompactStart->setToolTip(tip);
+    }
 }
 
 void MainWindow::onIntensityOrAiChanged() {
@@ -1570,8 +1595,7 @@ void MainWindow::setRunningState(bool running) {
     const bool busy = m_running || m_analyzing;
     m_btnAnalyze->setEnabled(!busy);
     m_btnBrowse->setEnabled(!busy);
-    if (m_spinRetestCount) m_spinRetestCount->setEnabled(!busy);
-    if (m_chkFull3500Retest) m_chkFull3500Retest->setEnabled(!busy);
+    syncRetestControlsFromConfig();
     m_btnCancel->setEnabled(running);
     if (m_btnCompactCancel) m_btnCompactCancel->setEnabled(running);
     if (running) {
@@ -1622,7 +1646,7 @@ void MainWindow::onStartTestClicked() {
     opts.aiConfig.enabled = opts.aiEnabled;
     opts.aiModel = m_aiConfig.model;
     opts.enableAiDocAuthoring = opts.aiEnabled && m_aiConfig.enableDocDrivenAuthoring;
-    opts.deepUiCrawl = (opts.intensity == Intensity::High) && m_aiConfig.deepUiCrawl;
+    opts.deepUiCrawl = opts.aiEnabled && (opts.intensity == Intensity::High) && m_aiConfig.deepUiCrawl;
     if (m_aiStudioWidget) {
         opts.tutorialFiles = m_aiStudioWidget->tutorialFiles();
         opts.tutorialVideos = m_aiStudioWidget->tutorialVideos();
@@ -1997,25 +2021,37 @@ void MainWindow::syncRetestControlsFromConfig() {
     if (cur < 3500) {
         m_nonFullRetestCountBackup = std::max(0, cur);
     }
+    const bool aiOn = m_chkAiEnabled && m_chkAiEnabled->isChecked();
+    const auto intensity = m_comboIntensity
+        ? static_cast<Intensity>(m_comboIntensity->currentData().toInt())
+        : Intensity::Low;
+    const bool isHigh = (intensity == Intensity::High);
+    const bool busy = m_running || m_analyzing || m_closing;
+    const bool canUseRetest = !busy && aiOn && isHigh;
+
     if (m_spinRetestCount) {
         const QSignalBlocker blocker(m_spinRetestCount);
         m_spinRetestCount->setValue(cur);
+        m_spinRetestCount->setEnabled(canUseRetest);
     }
     if (m_chkFull3500Retest) {
         const QSignalBlocker blocker(m_chkFull3500Retest);
-        m_chkFull3500Retest->setChecked(cur >= 3500);
+        m_chkFull3500Retest->setChecked(aiOn && isHigh && cur >= 3500);
+        m_chkFull3500Retest->setEnabled(canUseRetest);
     }
     if (m_lblRetestHint) {
-        const auto intensity = m_comboIntensity
-            ? static_cast<Intensity>(m_comboIntensity->currentData().toInt())
-            : Intensity::Low;
-        if (cur >= 3500) {
+        if (!aiOn) {
             m_lblRetestHint->setText(
-                intensity == Intensity::High
-                    ? trBi("说明：用于发版前全界面深度覆盖与压力验证（HIGH 模式实机回测最多 3500 条，耗时约 20–40 分钟；日常快速验证可取消勾选恢复抽样）",
-                           "Purpose: Pre-release exhaustive UI coverage & stress check in HIGH mode (up to 3500 cases, ~20–40 min; uncheck for fast daily checks)")
-                    : trBi("说明：用于发版前全界面深度回测（最多 3500 条），仅在 HIGH 高强度模式下生效；日常快速验收保持默认抽样即可",
-                           "Purpose: Pre-release exhaustive retest (up to 3500 cases), active in HIGH mode; keep sampling for fast daily checks"));
+                trBi("需先开启「启用 AI 网关」并切至「高强度 (HIGH)」才可用；用于控制 AI 实机回测用例数（日常快速验收保持抽样，发版前全界面深度覆盖时勾选全量 3500）",
+                     "Requires Enable AI + HIGH intensity; controls live dynamic UI retest count (keep sampling for daily checks, use Full 3500 before release)"));
+        } else if (!isHigh) {
+            m_lblRetestHint->setText(
+                trBi("需将测试强度切至「高强度 (HIGH)」才可用；用于控制 AI 实机回测用例数（日常快速验收保持抽样，发版前全界面深度覆盖时勾选全量 3500）",
+                     "Switch intensity to HIGH to configure; controls live dynamic UI retest count (keep sampling for daily checks, use Full 3500 before release)"));
+        } else if (cur >= 3500) {
+            m_lblRetestHint->setText(
+                trBi("说明：用于发版前全界面深度覆盖与压力验证（HIGH 模式实机回测最多 3500 条，耗时约 20–40 分钟；日常快速验证可取消勾选恢复抽样）",
+                     "Purpose: Pre-release exhaustive UI coverage & stress check in HIGH mode (up to 3500 cases, ~20–40 min; uncheck for fast daily checks)"));
         } else {
             m_lblRetestHint->setText(
                 trBi("说明：设置 HIGH 模式下实机回测的动态界面用例数；日常快速验收用默认抽样（当前 %1 条），发版前做全界面深度覆盖时勾选「全量 3500 回测」",
@@ -2027,7 +2063,13 @@ void MainWindow::syncRetestControlsFromConfig() {
 }
 
 void MainWindow::onRetestCountChanged(int value) {
-    if (m_running || m_analyzing || m_closing) return;
+    const bool aiOn = m_chkAiEnabled && m_chkAiEnabled->isChecked();
+    const bool isHigh = m_comboIntensity
+        && static_cast<Intensity>(m_comboIntensity->currentData().toInt()) == Intensity::High;
+    if (m_running || m_analyzing || m_closing || !aiOn || !isHigh) {
+        syncRetestControlsFromConfig();
+        return;
+    }
     const int clamped = std::clamp(value, 0, 5000);
     m_aiConfig.maxExecDynamicCases = clamped;
     if (clamped > 0) {
@@ -2041,7 +2083,13 @@ void MainWindow::onRetestCountChanged(int value) {
 }
 
 void MainWindow::onFull3500RetestToggled(bool checked) {
-    if (m_running || m_analyzing || m_closing) return;
+    const bool aiOn = m_chkAiEnabled && m_chkAiEnabled->isChecked();
+    const bool isHigh = m_comboIntensity
+        && static_cast<Intensity>(m_comboIntensity->currentData().toInt()) == Intensity::High;
+    if (m_running || m_analyzing || m_closing || !aiOn || !isHigh) {
+        syncRetestControlsFromConfig();
+        return;
+    }
     if (checked) {
         bool confirmed = false;
         if (m_confirmFull3500Callback) {

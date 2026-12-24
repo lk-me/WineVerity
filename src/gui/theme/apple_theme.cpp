@@ -116,9 +116,11 @@ QString AppleTheme::buildStyleSheet(AppleAppearance mode) {
     const QString scrollThumb    = dark ? QStringLiteral("rgba(255, 255, 255, 0.24)") : QStringLiteral("rgba(0, 0, 0, 0.20)");
     const QString scrollHover    = dark ? QStringLiteral("rgba(255, 255, 255, 0.40)") : QStringLiteral("rgba(0, 0, 0, 0.34)");
     const QString disabledBg     = dark ? QStringLiteral("#333336") : QStringLiteral("#E5E5EA");
-    const QString disabledTxt    = dark ? QStringLiteral("#6E6E73") : QStringLiteral("#A1A1A6");
+    const QString disabledTxt    = dark ? QStringLiteral("#98989D") : QStringLiteral("#8E8E93");
     const QString chevronUrl     = dark ? QStringLiteral(":/icons/chevron-down-dark.png")
                                         : QStringLiteral(":/icons/chevron-down-light.png");
+    const QString chevronUpUrl   = dark ? QStringLiteral(":/icons/chevron-up-dark.png")
+                                        : QStringLiteral(":/icons/chevron-up-light.png");
 
     return QStringLiteral(R"(
         QMainWindow, QDialog {
@@ -222,6 +224,42 @@ QString AppleTheme::buildStyleSheet(AppleAppearance mode) {
             background-color: %5;
             border: 2px solid %14;
         }
+        QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {
+            background-color: %26;
+            color: %27;
+            border: 1px solid %10;
+        }
+        QSpinBox {
+            padding-right: 22px;
+        }
+        QSpinBox::up-button, QSpinBox::down-button {
+            subcontrol-origin: border;
+            width: 20px;
+            border-left: 1px solid %10;
+            background: transparent;
+        }
+        QSpinBox::up-button {
+            subcontrol-position: top right;
+            border-top-right-radius: 7px;
+            border-bottom: 1px solid %10;
+        }
+        QSpinBox::down-button {
+            subcontrol-position: bottom right;
+            border-bottom-right-radius: 7px;
+        }
+        QSpinBox::up-button:hover, QSpinBox::down-button:hover {
+            background-color: %7;
+        }
+        QSpinBox::up-arrow {
+            image: url(%30);
+            width: 10px;
+            height: 10px;
+        }
+        QSpinBox::down-arrow {
+            image: url(%29);
+            width: 10px;
+            height: 10px;
+        }
         QComboBox::drop-down {
             subcontrol-origin: padding;
             subcontrol-position: top right;
@@ -293,6 +331,7 @@ QString AppleTheme::buildStyleSheet(AppleAppearance mode) {
         QPushButton#ApplePrimaryButton:disabled {
             background-color: %26;
             color: %27;
+            border: 1px solid %11;
         }
 
         QPushButton#AppleDangerButton {
@@ -349,6 +388,9 @@ QString AppleTheme::buildStyleSheet(AppleAppearance mode) {
             spacing: 7px;
             color: %12;
         }
+        QCheckBox:disabled {
+            color: %27;
+        }
         QCheckBox::indicator {
             width: 16px;
             height: 16px;
@@ -356,12 +398,21 @@ QString AppleTheme::buildStyleSheet(AppleAppearance mode) {
             border: 1px solid %11;
             background-color: %4;
         }
+        QCheckBox::indicator:disabled {
+            background-color: %26;
+            border: 1px solid %10;
+        }
         QCheckBox::indicator:hover {
             border-color: %14;
         }
         QCheckBox::indicator:checked {
             background-color: %14;
             border: 1px solid %14;
+            image: url(:/icons/check-white.png);
+        }
+        QCheckBox::indicator:checked:disabled {
+            background-color: %27;
+            border: 1px solid %27;
             image: url(:/icons/check-white.png);
         }
 
@@ -493,7 +544,7 @@ QString AppleTheme::buildStyleSheet(AppleAppearance mode) {
              accent, accentHover, accentPressed, accentSoftBg, accentSoftTxt)
         .arg(danger, dangerHover, summaryBg, summaryBorder, summaryText,
              scrollThumb, scrollHover, disabledBg, disabledTxt)
-        .arg(bgHeaderCell, chevronUrl);
+        .arg(bgHeaderCell, chevronUrl, chevronUpUrl);
 }
 
 } // namespace wv

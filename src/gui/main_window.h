@@ -94,6 +94,7 @@ public:
     QString startButtonText() const { return m_btnStart ? m_btnStart->text() : QString(); }
     QString analyzeButtonText() const { return m_btnAnalyze ? m_btnAnalyze->text() : QString(); }
     QPushButton *startButton() const { return m_btnStart; }
+    QPushButton *compactStartButton() const { return m_btnCompactStart; }
     QLineEdit *inputLineEdit() const { return m_editInput; }
     int entryComboCount() const { return m_comboEntry ? m_comboEntry->count() : 0; }
     bool isRunningTask() const { return m_running; }
