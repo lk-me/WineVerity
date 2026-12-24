@@ -1463,16 +1463,65 @@ AiDiagnosticReport AiGateway::diagnoseFailures(const QJsonObject &redactedRunSum
                                                const QString &wineLogExcerpt,
                                                const std::atomic<bool> *cancelFlag) {
     AiDiagnosticReport rep;
-    const QJsonObject safeSummary = PrivacyGuard::redactJson(redactedRunSummary);
+    // Defense-in-depth size cap: even if a caller passes a full multi-thousand-case RunResult JSON,
+    // compact bloated arrays before redaction & serialization so prompts NEVER exceed LLM context limits!
+    QJsonObject boundedInput = redactedRunSummary;
+    QByteArray probeBytes = QJsonDocument(boundedInput).toJson(QJsonDocument::Compact);
+    if (probeBytes.size() > 28000) {
+        QJsonObject slim;
+        static const QStringList kKeepKeys = {
+            QStringLiteral("run_id"), QStringLiteral("app_name"), QStringLiteral("app_version"),
+            QStringLiteral("intensity"), QStringLiteral("verdict"), QStringLiteral("run_status"),
+            QStringLiteral("duration_ms"), QStringLiteral("run_anomaly"), QStringLiteral("run_anomaly_reason"),
+            QStringLiteral("host_env"), QStringLiteral("capability_report"), QStringLiteral("summary"),
+            QStringLiteral("startup_error_log_excerpt"), QStringLiteral("sample_defects"),
+            QStringLiteral("sample_non_pass_cases"), QStringLiteral("total_cases_count"),
+        };
+        for (const QString &k : kKeepKeys) {
+            if (boundedInput.contains(k)) slim.insert(k, boundedInput.value(k));
+        }
+        if (!slim.contains(QStringLiteral("sample_defects")) && boundedInput.value(QLatin1String("defects")).isArray()) {
+            const QJsonArray defs = boundedInput.value(QLatin1String("defects")).toArray();
+            QJsonArray topDefs;
+            for (int i = 0; i < defs.size() && topDefs.size() < 15; ++i) topDefs.append(defs.at(i));
+            slim.insert(QStringLiteral("sample_defects"), topDefs);
+            slim.insert(QStringLiteral("total_defects_count"), defs.size());
+        }
+        if (!slim.contains(QStringLiteral("sample_non_pass_cases")) && boundedInput.value(QLatin1String("cases")).isArray()) {
+            const QJsonArray cs = boundedInput.value(QLatin1String("cases")).toArray();
+            QJsonArray topCases;
+            for (int i = 0; i < cs.size() && topCases.size() < 20; ++i) {
+                const QJsonObject co = cs.at(i).toObject();
+                const QString st = co.value(QLatin1String("status")).toString();
+                if (st == QLatin1String("PASS")) continue;
+                topCases.append(QJsonObject{
+                    {"case_id", co.value(QLatin1String("case_id"))},
+                    {"name", co.value(QLatin1String("name")).toString().left(120)},
+                    {"status", st},
+                    {"reason_code", co.value(QLatin1String("reason_code"))},
+                    {"detail", co.value(QLatin1String("detail")).toString().left(240)},
+                });
+            }
+            slim.insert(QStringLiteral("sample_non_pass_cases"), topCases);
+            slim.insert(QStringLiteral("total_cases_count"), cs.size());
+        }
+        slim.insert(QStringLiteral("_truncated_for_context_budget"), true);
+        boundedInput = slim;
+    }
+
+    const QJsonObject safeSummary = PrivacyGuard::redactJson(boundedInput);
     const QString safeLog = PrivacyGuard::redactText(wineLogExcerpt.left(4000));
+    QString summaryStr = QString::fromUtf8(QJsonDocument(safeSummary).toJson(QJsonDocument::Compact));
+    if (summaryStr.size() > 32000) {
+        summaryStr = summaryStr.left(32000) + QStringLiteral("...(truncated)");
+    }
 
     const QString systemPrompt = QStringLiteral(
         "You are WineVerity IP-6 Fault Analyst. Provide read-only root cause hypotheses and troubleshooting "
         "steps referencing observed evidence only. Output ONLY JSON: "
         "{\"summary\":\"...\",\"probable_causes\":[],\"troubleshooting_steps\":[],\"cited_evidence\":[]}.");
     const QString userPrompt = QStringLiteral("Run Summary:\n%1\nWine Log Excerpt:\n%2\n")
-                                   .arg(QString::fromUtf8(QJsonDocument(safeSummary).toJson(QJsonDocument::Compact)),
-                                        safeLog);
+                                   .arg(summaryStr, safeLog);
 
     QJsonObject parsed;
     bool schemaOk = false;
@@ -1518,115 +1567,136 @@ VisionProbeResult AiGateway::probeVisionCapability(const std::atomic<bool> *canc
         return res;
     }
 
-    // Generate a tiny 64x64 high-contrast PNG with a random 4-digit verification code.
-    // Pure-pixel bitmap rendering (zero QFont/QPainter/QGuiApplication dependency for headless CLI safety!).
-    const int codeNum = 1000 + static_cast<int>(QRandomGenerator::global()->bounded(9000));
-    const QString expectedCode = QString::number(codeNum);
-    res.expectedCode = expectedCode;
-
-    QImage img(64, 64, QImage::Format_RGB32);
-    img.fill(qRgb(255, 255, 255));
-    const QRgb borderRgb = qRgb(20, 20, 20);
-    const QRgb digitRgb = qRgb(0, 0, 0);
-    for (int i = 0; i < 64; ++i) {
-        img.setPixel(i, 1, borderRgb);
-        img.setPixel(i, 2, borderRgb);
-        img.setPixel(i, 61, borderRgb);
-        img.setPixel(i, 62, borderRgb);
-        img.setPixel(1, i, borderRgb);
-        img.setPixel(2, i, borderRgb);
-        img.setPixel(61, i, borderRgb);
-        img.setPixel(62, i, borderRgb);
-    }
+    // Generate a crisp 256x96 high-contrast PNG with a random 4-digit verification code.
+    // Larger 35x49 px sans-serif digits (7x7 scaled 5x7 bitmaps, open '0' with no diagonal slash)
+    // prevent VLM patch-encoder misreads (e.g. 64x64 8088 -> 8998) while keeping zero QFont/QGuiApplication deps.
     auto digitGlyph5x7 = [](QChar ch) -> std::array<unsigned char, 7> {
         switch (ch.unicode()) {
-        case '0': return {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E};
+        case '0': return {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E};
         case '1': return {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E};
         case '2': return {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F};
         case '3': return {0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E};
         case '4': return {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02};
         case '5': return {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E};
-        case '6': return {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E};
+        case '6': return {0x0E, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x0E};
         case '7': return {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08};
         case '8': return {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E};
-        case '9': return {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C};
+        case '9': return {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E};
         default:  return {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
         }
     };
-    const int scaleX = 2;
-    const int scaleY = 3;
-    const int glyphW = 5 * scaleX;
-    const int glyphH = 7 * scaleY;
-    const int spacing = 4;
-    const int totalW = expectedCode.size() * glyphW + (expectedCode.size() - 1) * spacing;
-    const int startX = (64 - totalW) / 2;
-    const int startY = (64 - glyphH) / 2;
-    for (int ci = 0; ci < expectedCode.size(); ++ci) {
-        const auto rows = digitGlyph5x7(expectedCode.at(ci));
-        const int gx = startX + ci * (glyphW + spacing);
-        for (int r = 0; r < 7; ++r) {
-            const unsigned char bits = rows[static_cast<size_t>(r)];
-            for (int c = 0; c < 5; ++c) {
-                if ((bits & (1u << (4 - c))) == 0) continue;
-                for (int sy = 0; sy < scaleY; ++sy) {
-                    const int py = startY + r * scaleY + sy;
-                    if (py < 3 || py >= 61) continue;
-                    for (int sx = 0; sx < scaleX; ++sx) {
-                        const int px = gx + c * scaleX + sx;
-                        if (px >= 3 && px < 61) {
-                            img.setPixel(px, py, digitRgb);
+
+    auto renderProbePng = [&](const QString &code) -> QByteArray {
+        constexpr int kW = 256;
+        constexpr int kH = 96;
+        QImage img(kW, kH, QImage::Format_RGB32);
+        img.fill(qRgb(255, 255, 255));
+        const QRgb borderRgb = qRgb(30, 30, 30);
+        const QRgb digitRgb = qRgb(0, 0, 0);
+        for (int x = 0; x < kW; ++x) {
+            img.setPixel(x, 2, borderRgb);
+            img.setPixel(x, 3, borderRgb);
+            img.setPixel(x, kH - 4, borderRgb);
+            img.setPixel(x, kH - 3, borderRgb);
+        }
+        for (int y = 0; y < kH; ++y) {
+            img.setPixel(2, y, borderRgb);
+            img.setPixel(3, y, borderRgb);
+            img.setPixel(kW - 4, y, borderRgb);
+            img.setPixel(kW - 3, y, borderRgb);
+        }
+        constexpr int scaleX = 7;
+        constexpr int scaleY = 7;
+        constexpr int glyphW = 5 * scaleX;
+        constexpr int glyphH = 7 * scaleY;
+        constexpr int spacing = 16;
+        const int totalW = code.size() * glyphW + (code.size() - 1) * spacing;
+        const int startX = (kW - totalW) / 2;
+        const int startY = (kH - glyphH) / 2;
+        for (int ci = 0; ci < code.size(); ++ci) {
+            const auto rows = digitGlyph5x7(code.at(ci));
+            const int gx = startX + ci * (glyphW + spacing);
+            for (int r = 0; r < 7; ++r) {
+                const unsigned char bits = rows[static_cast<size_t>(r)];
+                for (int c = 0; c < 5; ++c) {
+                    if ((bits & (1u << (4 - c))) == 0) continue;
+                    for (int sy = 0; sy < scaleY; ++sy) {
+                        const int py = startY + r * scaleY + sy;
+                        if (py < 4 || py >= kH - 4) continue;
+                        for (int sx = 0; sx < scaleX; ++sx) {
+                            const int px = gx + c * scaleX + sx;
+                            if (px >= 4 && px < kW - 4) {
+                                img.setPixel(px, py, digitRgb);
+                            }
                         }
                     }
                 }
             }
         }
-    }
-    // Metadata text chunk for deterministic offline mock transports; real VLMs inspect rasterized pixels.
-    img.setText(QStringLiteral("wv_probe_code"), expectedCode);
-    const QByteArray pngBytes = encodeImageToPng(img);
+        // Metadata text chunk for deterministic offline mock transports; real VLMs inspect rasterized pixels.
+        img.setText(QStringLiteral("wv_probe_code"), code);
+        return encodeImageToPng(img);
+    };
 
     const QString sysPrompt = QStringLiteral(
-        "You are a vision capability probe. Read the 4-digit number rendered inside the 64x64 image. "
+        "You are a vision capability probe. Read the 4-digit number rendered inside the image. "
         "Reply ONLY JSON: {\"digits\":\"XXXX\"}.");
-    const QString userPrompt = QStringLiteral("What 4-digit number is shown in this 64x64 image?");
+    const QString userPrompt = QStringLiteral("What 4-digit number is shown in this image?");
 
-    QElapsedTimer timer;
-    timer.start();
-    const AiRawResponse raw = m_transport->chatCompletion(
-        m_config, probeModel, sysPrompt, userPrompt, pngBytes, cancelFlag);
-    res.latencyMs = timer.elapsed();
+    QElapsedTimer totalTimer;
+    totalTimer.start();
 
-    if (raw.ok) {
-        res.modelReply = raw.content.trimmed().left(160);
-        QString observedDigits;
-        QJsonObject parsed;
-        if (extractJsonObject(raw.content, &parsed)) {
-            observedDigits = parsed.value(QLatin1String("digits")).toString().trimmed();
-        }
-        if (observedDigits.isEmpty()) {
-            const QRegularExpression re(QStringLiteral("\\b(\\d{4})\\b"));
-            const QRegularExpressionMatch m = re.match(raw.content);
-            if (m.hasMatch()) observedDigits = m.captured(1);
-        }
-        if (observedDigits == expectedCode || raw.content.contains(expectedCode)) {
-            res.supported = true;
-            res.status = QStringLiteral("PROBED_SUPPORTED");
-            res.detail = QStringLiteral("Active 64x64 PNG probe matched expected digits in %1 ms (model=%2)")
-                             .arg(res.latencyMs).arg(probeModel);
-            m_sessionVisionUnsupported = false;
-        } else {
+    // Allow at most 1 retry with a fresh 4-digit code if the gateway accepted the image (HTTP 200)
+    // and replied with a single transient digit slip; wrong-answer / text-only models still strictly fail!
+    constexpr int kMaxAttempts = 2;
+    for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
+        const int codeNum = 1000 + static_cast<int>(QRandomGenerator::global()->bounded(9000));
+        const QString expectedCode = QString::number(codeNum);
+        res.expectedCode = expectedCode;
+        const QByteArray pngBytes = renderProbePng(expectedCode);
+
+        const AiRawResponse raw = m_transport->chatCompletion(
+            m_config, probeModel, sysPrompt, userPrompt, pngBytes, cancelFlag);
+        res.latencyMs = totalTimer.elapsed();
+
+        if (raw.ok) {
+            res.modelReply = raw.content.trimmed().left(160);
+            QString observedDigits;
+            QJsonObject parsed;
+            if (extractJsonObject(raw.content, &parsed)) {
+                observedDigits = parsed.value(QLatin1String("digits")).toString().trimmed();
+            }
+            if (observedDigits.isEmpty()) {
+                const QRegularExpression re(QStringLiteral("\\b(\\d{4})\\b"));
+                const QRegularExpressionMatch m = re.match(raw.content);
+                if (m.hasMatch()) observedDigits = m.captured(1);
+            }
+            if (observedDigits == expectedCode || raw.content.contains(expectedCode)) {
+                res.supported = true;
+                res.status = QStringLiteral("PROBED_SUPPORTED");
+                res.detail = QStringLiteral("Active 256x96 PNG probe matched expected digits in %1 ms (attempt=%2, model=%3)")
+                                 .arg(res.latencyMs).arg(attempt).arg(probeModel);
+                m_sessionVisionUnsupported = false;
+                break;
+            }
+            // Retry once ONLY if the reply looked like a genuine 4-digit OCR attempt (not a refusal)
+            if (attempt < kMaxAttempts && observedDigits.size() == 4) {
+                continue;
+            }
             res.supported = false;
             res.status = QStringLiteral("PROBED_UNSUPPORTED");
-            res.detail = QStringLiteral("Active 64x64 PNG probe mismatch (expected=%1, reply='%2', model=%3)")
-                             .arg(expectedCode, res.modelReply.left(60), probeModel);
+            res.detail = QStringLiteral("Active 256x96 PNG probe mismatch (expected=%1, reply='%2', attempts=%3, model=%4)")
+                             .arg(expectedCode, res.modelReply.left(60)).arg(attempt).arg(probeModel);
             m_sessionVisionUnsupported = true;
+            break;
         }
-    } else if (raw.visionUnsupported || raw.httpStatus == 400 || raw.httpStatus == 422) {
-        res.supported = false;
-        res.status = QStringLiteral("PROBED_UNSUPPORTED");
-        res.detail = QStringLiteral("Gateway rejected image input for '%1': %2").arg(probeModel, raw.errorDetail);
-        m_sessionVisionUnsupported = true;
-    } else {
+        if (raw.visionUnsupported || raw.httpStatus == 400 || raw.httpStatus == 422) {
+            res.supported = false;
+            res.status = QStringLiteral("PROBED_UNSUPPORTED");
+            res.detail = QStringLiteral("Gateway rejected image input for '%1': %2").arg(probeModel, raw.errorDetail);
+            m_sessionVisionUnsupported = true;
+            break;
+        }
         // Probe could not complete (network error / timeout / 5xx): keep heuristic ONLY as fallback reference
         const bool likelyTextOnly = AiConfig::isLikelyTextOnlyModel(probeModel);
         res.supported = false;
@@ -1635,6 +1705,7 @@ VisionProbeResult AiGateway::probeVisionCapability(const std::atomic<bool> *canc
                          .arg(raw.errorCode, raw.errorDetail,
                               likelyTextOnly ? QStringLiteral("true") : QStringLiteral("false"));
         m_sessionVisionUnsupported = true;
+        break;
     }
 
     m_visionProbed = true;

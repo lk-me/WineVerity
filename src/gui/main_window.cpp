@@ -31,6 +31,7 @@
 #include <QScreen>
 #include <QScrollArea>
 #include <QSettings>
+#include <memory>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
@@ -83,6 +84,13 @@ MainWindow::MainWindow(const QString &profilesDir, QWidget *parent)
     retranslateUi();
     refreshRecentRunsList();
     updateEmptyPlaceholders();
+    // Preserve & re-display the most recent test result across restarts unless explicitly cleared by the user.
+    const bool skipAutoRestoreForTests = qEnvironmentVariableIsSet("WINEVERITY_IGNORE_SAVED_AI_CONFIG")
+        || QCoreApplication::applicationName().startsWith(QLatin1String("test_"));
+    if (!skipAutoRestoreForTests) {
+        (void)restorePersistedLastResult();
+    }
+    updateClearResultsButtonState();
 }
 
 MainWindow::~MainWindow() {
@@ -422,6 +430,9 @@ void MainWindow::setupUi() {
     m_btnOpenAiStudio->setCursor(Qt::PointingHandCursor);
     m_btnViewReport = new QPushButton(m_cfgFullCard);
     m_btnViewReport->setCursor(Qt::PointingHandCursor);
+    m_btnClearResults = new QPushButton(m_cfgFullCard);
+    m_btnClearResults->setCursor(Qt::PointingHandCursor);
+    m_btnClearResults->setEnabled(false);
     m_btnCollapseCfg = new QPushButton(m_cfgFullCard);
     m_btnCollapseCfg->setCursor(Qt::PointingHandCursor);
     m_lblConstraintHint = new QLabel(m_cfgFullCard);
@@ -432,6 +443,7 @@ void MainWindow::setupUi() {
     actionRow->addWidget(m_btnCancel);
     actionRow->addWidget(m_btnOpenAiStudio);
     actionRow->addWidget(m_btnViewReport);
+    actionRow->addWidget(m_btnClearResults);
     actionRow->addWidget(m_chkAutoDeleteSandbox);
     actionRow->addStretch(1);
     actionRow->addWidget(m_btnCollapseCfg);
@@ -697,6 +709,7 @@ void MainWindow::setupUi() {
     });
     connect(m_btnOpenAiStudio, &QPushButton::clicked, this, [this]() { selectWorkspacePage(5, true); });
     connect(m_btnViewReport, &QPushButton::clicked, this, [this]() { selectWorkspacePage(2, true); });
+    connect(m_btnClearResults, &QPushButton::clicked, this, &MainWindow::onClearResultsClicked);
     connect(m_regSpecWidget, &RegressionSpecWidget::replayFixedStressRequested,
             this, &MainWindow::onReplayFixedStressRequested);
     connect(m_aiStudioWidget, &AiCaseStudioWidget::casesAppliedToPlan,
@@ -850,6 +863,11 @@ void MainWindow::retranslateUi() {
     }
     if (m_btnViewReport) {
         m_btnViewReport->setText(trBi("查看报告", "View Report"));
+    }
+    if (m_btnClearResults) {
+        m_btnClearResults->setText(trBi("清空结果", "Clear Results"));
+        m_btnClearResults->setToolTip(trBi("清空当前显示的测试结果与报告预览（不会删除已保存的磁盘报告文件）",
+                                           "Clear currently displayed test results (saved report files on disk are kept)"));
     }
     if (m_lblCaseDetailTitle) {
         m_lblCaseDetailTitle->setText(trBi("用例执行详情与证据（点击上方树表行查看）",
@@ -1068,6 +1086,7 @@ void MainWindow::setAnalyzingState(bool analyzing) {
         updateProgressDisplay(false, 0, QString(), false);
     }
     updateStartButtonState();
+    updateClearResultsButtonState();
 }
 
 void MainWindow::startAnalyzeAsync(const QString &path) {
@@ -1144,11 +1163,6 @@ void MainWindow::onAnalyzeFinished() {
 }
 
 void MainWindow::applyAnalyzeOutcome(const AnalyzeOutcome &outcome, bool showErrorDialog) {
-    auto setReportExportEnabled = [&](bool en) {
-        if (m_btnReportExportMd) m_btnReportExportMd->setEnabled(en);
-        if (m_btnReportExportHtml) m_btnReportExportHtml->setEnabled(en);
-        if (m_btnReportExportPdf) m_btnReportExportPdf->setEnabled(en);
-    };
     auto resetInvalidAnalysis = [&]() {
         m_analyzedInputPath.clear();
         m_analyzedFileSize = -1;
@@ -1157,18 +1171,19 @@ void MainWindow::applyAnalyzeOutcome(const AnalyzeOutcome &outcome, bool showErr
         m_previewPlan = TestPlan{};
         m_planValid = false;
         m_planErrorHint.clear();
-        m_hasOutcome = false;
-        m_runDoc.clear();
-        setReportExportEnabled(false);
-        updateEmptyPlaceholders();
         {
             const QSignalBlocker blocker(m_comboEntry);
             m_comboEntry->clear();
         }
-        m_treeModel->clear();
+        // Preserve previously displayed test results unless user explicitly cleared them or started a new run!
+        if (!m_hasOutcome) {
+            m_treeModel->clear();
+            updateEmptyPlaceholders();
+        }
         updateCompactConfigSummary();
         updateSummaryBanner();
         updateStartButtonState();
+        updateClearResultsButtonState();
     };
 
     if (outcome.cancelled) {
@@ -1194,11 +1209,10 @@ void MainWindow::applyAnalyzeOutcome(const AnalyzeOutcome &outcome, bool showErr
     m_analyzedInputPath = outcome.inputPath;
     m_analyzedFileSize = outcome.fileSize;
     m_analyzedMtimeMs = outcome.mtimeMs;
-    ++m_activeRunGen;
-    m_hasOutcome = false;
-    m_runDoc.clear();
-    setReportExportEnabled(false);
-    updateEmptyPlaceholders();
+    if (!m_hasOutcome) {
+        ++m_activeRunGen;
+        updateEmptyPlaceholders();
+    }
 
     {
         const QSignalBlocker blocker(m_comboEntry);
@@ -1217,9 +1231,15 @@ void MainWindow::applyAnalyzeOutcome(const AnalyzeOutcome &outcome, bool showErr
         m_lblConstraintHint->setVisible(true);
     }
     updateCompactConfigSummary();
-    m_lastStatusMessage = trBi("已完成静态分析：发现 %1 个候选入口", "Static analysis complete: found %1 candidate entry(s)")
-                              .arg(m_manifest.entries.size());
-    statusBar()->showMessage(m_lastStatusMessage, 5000);
+    updateClearResultsButtonState();
+    m_lastStatusMessage = m_hasOutcome
+        ? trBi("已完成静态分析（%1 个入口，待测用例 %2 条）；当前仍保留上次测试结果，点击“开始测试”将运行新程序或点击“清空结果”清除。",
+               "Static analysis complete (%1 entry(s), %2 planned cases); previous test results remain displayed until you start the next test or click Clear Results.")
+              .arg(m_manifest.entries.size())
+              .arg(m_previewPlan.cases.size())
+        : trBi("已完成静态分析：发现 %1 个候选入口", "Static analysis complete: found %1 candidate entry(s)")
+              .arg(m_manifest.entries.size());
+    statusBar()->showMessage(m_lastStatusMessage, 7000);
 }
 
 bool MainWindow::analyzeInputPath(const QString &path, QString *errorOut) {
@@ -1338,7 +1358,7 @@ void MainWindow::rebuildPlanPreview() {
 
     if (m_manifest.entries.isEmpty()) {
         m_previewPlan = TestPlan{};
-        m_treeModel->clear();
+        if (!m_hasOutcome) m_treeModel->clear();
         updateSummaryBanner();
         updateStartButtonState();
         return;
@@ -1346,7 +1366,7 @@ void MainWindow::rebuildPlanPreview() {
     const int idx = m_comboEntry->currentIndex();
     if (idx < 0 || idx >= m_manifest.entries.size()) {
         m_previewPlan = TestPlan{};
-        m_treeModel->clear();
+        if (!m_hasOutcome) m_treeModel->clear();
         updateSummaryBanner();
         updateStartButtonState();
         return;
@@ -1354,7 +1374,7 @@ void MainWindow::rebuildPlanPreview() {
     const auto &entry = m_manifest.entries[idx];
     if (!entry.valid) {
         m_previewPlan = TestPlan{};
-        m_treeModel->clear();
+        if (!m_hasOutcome) m_treeModel->clear();
         m_planErrorHint = QStringLiteral("%1: %2").arg(entry.reasonCode, entry.invalidReason);
         updateSummaryBanner();
         updateStartButtonState();
@@ -1372,11 +1392,14 @@ void MainWindow::rebuildPlanPreview() {
         && !plan.cases.isEmpty()) {
         m_previewPlan = plan;
         m_planValid = true;
-        m_treeModel->loadPlan(plan);
-        m_treeView->expandAll();
+        // Keep previous test results visible until the user explicitly clears results or starts the next test!
+        if (!m_hasOutcome) {
+            m_treeModel->loadPlan(plan);
+            m_treeView->expandAll();
+        }
     } else {
         m_previewPlan = TestPlan{};
-        m_treeModel->clear();
+        if (!m_hasOutcome) m_treeModel->clear();
         if (!bMsg.isEmpty()) {
             m_planErrorHint = bMsg;
         } else if (!errs.isEmpty()) {
@@ -1404,8 +1427,10 @@ void MainWindow::onAiStudioCasesApplied(const AiAuthoringResult &result) {
         m_previewPlan.cases.append(tc);
         ++merged;
     }
-    m_treeModel->loadPlan(m_previewPlan);
-    m_treeView->expandAll();
+    if (!m_hasOutcome) {
+        m_treeModel->loadPlan(m_previewPlan);
+        m_treeView->expandAll();
+    }
     updateSummaryBanner();
     if (merged > 0) {
         m_lastStatusMessage = trBi("已合并 %1 条 AI 文档用例，当前待测用例共 %2 条。",
@@ -1518,6 +1543,7 @@ void MainWindow::setRunningState(bool running) {
         }
     }
     updateStartButtonState();
+    updateClearResultsButtonState();
     updateSummaryBanner();
 }
 
@@ -1686,7 +1712,19 @@ void MainWindow::launchRunWithOptions(RunOptions opts) {
     const TestRunner::DisplayFactory customFactory = m_testDisplayFactory;
     m_hudWidget->clearAll();
     m_reportView->clear();
+    if (m_reportHtmlView) m_reportHtmlView->clear();
+    if (m_caseDetailView) m_caseDetailView->clear();
+    m_runDoc.clear();
     m_hasOutcome = false;
+    if (m_btnReportExportMd) m_btnReportExportMd->setEnabled(false);
+    if (m_btnReportExportHtml) m_btnReportExportHtml->setEnabled(false);
+    if (m_btnReportExportPdf) m_btnReportExportPdf->setEnabled(false);
+    if (!m_previewPlan.cases.isEmpty()) {
+        m_treeModel->loadPlan(m_previewPlan);
+        m_treeView->expandAll();
+    } else {
+        m_treeModel->clear();
+    }
     setRunningState(true);
 
     // Thread-safe queued UI updates from background TestRunner, filtered by runGen
@@ -1756,6 +1794,10 @@ void MainWindow::applyRunOutcome(const RunOutcome &outcome) {
     setRunningState(false);
     renderActiveRunDocument();
     refreshRecentRunsList();
+    if (m_lastOutcome.published && !m_lastOutcome.reportDir.isEmpty()) {
+        persistLastDisplayedResult(m_lastOutcome.reportDir, false);
+    }
+    updateClearResultsButtonState();
 }
 
 bool MainWindow::openReportDirectory(const QString &reportDir, QString *errorOut) {
@@ -1772,6 +1814,8 @@ bool MainWindow::openReportDirectory(const QString &reportDir, QString *errorOut
     m_lastOutcome = m_runDoc.outcome;
     m_hasOutcome = true;
     renderActiveRunDocument();
+    persistLastDisplayedResult(m_runDoc.sourceDir, false);
+    updateClearResultsButtonState();
     m_lastStatusMessage = m_runDoc.outcome.result.isLegacyReport
         ? trBi("已按 Schema 0.3 只读重算加载历史 0.2 报告：%1",
                "Loaded legacy 0.2 report (read-only recalculated under Schema 0.3): %1")
@@ -1779,6 +1823,115 @@ bool MainWindow::openReportDirectory(const QString &reportDir, QString *errorOut
         : trBi("已加载历史报告：%1", "Loaded historical report: %1").arg(m_runDoc.sourceDir);
     statusBar()->showMessage(m_lastStatusMessage, 10000);
     return true;
+}
+
+void MainWindow::updateClearResultsButtonState() {
+    if (!m_btnClearResults) return;
+    const bool busy = m_running || m_analyzing || m_closing;
+    m_btnClearResults->setEnabled(m_hasOutcome && !busy);
+}
+
+void MainWindow::persistLastDisplayedResult(const QString &reportDir, bool explicitlyCleared) {
+    const bool useCustomIni = !m_uiStateFileOverride.isEmpty();
+    if (!useCustomIni
+        && (qEnvironmentVariableIsSet("WINEVERITY_IGNORE_SAVED_AI_CONFIG")
+            || QCoreApplication::applicationName().startsWith(QLatin1String("test_")))) {
+        return;
+    }
+    std::unique_ptr<QSettings> settings = useCustomIni
+        ? std::make_unique<QSettings>(m_uiStateFileOverride, QSettings::IniFormat)
+        : std::make_unique<QSettings>(QStringLiteral("WineVerity"), QStringLiteral("Workbench"));
+    settings->setValue(QStringLiteral("results/explicitlyCleared"), explicitlyCleared);
+    settings->setValue(QStringLiteral("results/lastReportDir"), explicitlyCleared ? QString() : reportDir);
+    settings->sync();
+}
+
+bool MainWindow::restorePersistedLastResult() {
+    const bool useCustomIni = !m_uiStateFileOverride.isEmpty();
+    if (!useCustomIni
+        && (qEnvironmentVariableIsSet("WINEVERITY_IGNORE_SAVED_AI_CONFIG")
+            || QCoreApplication::applicationName().startsWith(QLatin1String("test_")))) {
+        return false;
+    }
+    std::unique_ptr<QSettings> settings = useCustomIni
+        ? std::make_unique<QSettings>(m_uiStateFileOverride, QSettings::IniFormat)
+        : std::make_unique<QSettings>(QStringLiteral("WineVerity"), QStringLiteral("Workbench"));
+    if (settings->value(QStringLiteral("results/explicitlyCleared"), false).toBool()) {
+        return false;
+    }
+    const QString targetDir = settings->value(QStringLiteral("results/lastReportDir")).toString().trimmed();
+    if (!targetDir.isEmpty() && QFileInfo(targetDir + QStringLiteral("/result.json")).isFile()) {
+        return openReportDirectory(targetDir);
+    }
+    // First upgrade or CLI-generated run: automatically display the latest published report in reports dir!
+    const QString baseDir = m_reportBaseDirOverride.isEmpty()
+                                ? RunDocument::defaultReportsDir()
+                                : m_reportBaseDirOverride;
+    const QList<RecentRunEntry> recent = RunDocument::listRecentReports(baseDir, 1);
+    if (!recent.isEmpty() && !recent.first().reportDir.isEmpty()) {
+        return openReportDirectory(recent.first().reportDir);
+    }
+    return false;
+}
+
+void MainWindow::clearCurrentResults() {
+    if (m_running || m_analyzing || m_closing) return;
+    ++m_activeRunGen;
+    m_runDoc.clear();
+    m_lastOutcome = RunOutcome{};
+    m_hasOutcome = false;
+    if (m_hudWidget) m_hudWidget->clearAll();
+    if (m_reportView) m_reportView->clear();
+    if (m_reportHtmlView) m_reportHtmlView->clear();
+    if (m_caseDetailView) m_caseDetailView->clear();
+    if (m_btnReportExportMd) m_btnReportExportMd->setEnabled(false);
+    if (m_btnReportExportHtml) m_btnReportExportHtml->setEnabled(false);
+    if (m_btnReportExportPdf) m_btnReportExportPdf->setEnabled(false);
+    persistLastDisplayedResult(QString(), true);
+
+    if (m_planValid && !m_previewPlan.cases.isEmpty()) {
+        m_treeModel->loadPlan(m_previewPlan);
+        m_treeView->expandAll();
+    } else {
+        m_treeModel->clear();
+    }
+    updateEmptyPlaceholders();
+    updateCompactConfigSummary();
+    updateSummaryBanner();
+    syncRegressionSpecContext();
+    updateClearResultsButtonState();
+    m_lastStatusMessage = trBi("已清空当前显示的测试结果（历史报告文件仍保留在磁盘中）。",
+                               "Cleared displayed test results (saved report files on disk remain intact).");
+    statusBar()->showMessage(m_lastStatusMessage, 6000);
+}
+
+void MainWindow::onClearResultsClicked() {
+    if (!m_hasOutcome || m_running || m_analyzing || m_closing) return;
+    bool confirmed = false;
+    if (m_confirmClearCallback) {
+        confirmed = m_confirmClearCallback();
+    } else {
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Question);
+        box.setWindowTitle(trBi("确认清空当前测试结果", "Confirm Clear Test Results"));
+        box.setText(trBi("确定要清空当前界面显示的测试结果吗？\n\n"
+                         "仅会清除当前界面展示与重启自动恢复状态；已生成的历史报告文件仍保留在磁盘中，随时可通过“打开报告...”或“最近运行”重新查看。",
+                         "Are you sure you want to clear the currently displayed test results?\n\n"
+                         "Only the current view and auto-restore state will be cleared; saved report files on disk remain intact and can be reopened anytime."));
+        QPushButton *btnConfirm = box.addButton(trBi("确认清空", "Clear Results"), QMessageBox::AcceptRole);
+        QPushButton *btnCancel = box.addButton(trBi("取消", "Cancel"), QMessageBox::RejectRole);
+        box.setDefaultButton(btnCancel);
+        box.setEscapeButton(btnCancel);
+        box.exec();
+        confirmed = (box.clickedButton() == btnConfirm);
+    }
+    if (!confirmed) {
+        m_lastStatusMessage = trBi("已取消清空操作，继续保留当前测试结果。",
+                                   "Clear cancelled; current test results remain displayed.");
+        statusBar()->showMessage(m_lastStatusMessage, 4000);
+        return;
+    }
+    clearCurrentResults();
 }
 
 void MainWindow::onOpenReportDirClicked() {

@@ -204,3 +204,11 @@ target_compile_definitions(test_tutorial_ingestor PRIVATE
     WV_BUILD_DIR="${CMAKE_BINARY_DIR}"
 )
 add_test(NAME test_tutorial_ingestor COMMAND test_tutorial_ingestor)
+
+add_executable(test_dark_ocr_vision_and_pruning test_dark_ocr_vision_and_pruning.cpp)
+target_link_libraries(test_dark_ocr_vision_and_pruning PRIVATE wineverity-core wineverity-drivers Qt5::Test)
+target_compile_definitions(test_dark_ocr_vision_and_pruning PRIVATE
+    WV_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    WV_BUILD_DIR="${CMAKE_BINARY_DIR}"
+)
+add_test(NAME test_dark_ocr_vision_and_pruning COMMAND test_dark_ocr_vision_and_pruning)

@@ -46,8 +46,14 @@ public:
     void setAiModeEnabled(bool enabled);
     void applyRunOutcome(const RunOutcome &outcome);
     bool openReportDirectory(const QString &reportDir, QString *errorOut = nullptr);
+    void clearCurrentResults();
+    bool restorePersistedLastResult();
     void refreshRecentRunsList();
     const RunDocument &runDocument() const { return m_runDoc; }
+    bool hasActiveOutcome() const { return m_hasOutcome; }
+    QPushButton *clearResultsButton() const { return m_btnClearResults; }
+    void setUiStateFileForTesting(const QString &iniPath) { m_uiStateFileOverride = iniPath; }
+    void setConfirmClearCallbackForTesting(std::function<bool()> cb) { m_confirmClearCallback = std::move(cb); }
     bool isConfigExpanded() const { return m_cfgFullCard && !m_cfgFullCard->isHidden(); }
     void setConfigExpanded(bool expanded);
     QString caseDetailText() const { return m_caseDetailView ? m_caseDetailView->toPlainText() : QString(); }
@@ -114,6 +120,7 @@ private slots:
     void onExportPdfClicked();
     void onConvertMarkdownToPdfClicked();
     void onOpenReportDirClicked();
+    void onClearResultsClicked();
     void onRecentRunSelected(int index);
     void onTreeSelectionChanged();
     void onShowHostEnvClicked();
@@ -150,6 +157,8 @@ private:
     void updateEmptyPlaceholders();
     void updateSummaryBanner();
     void updateStartButtonState();
+    void updateClearResultsButtonState();
+    void persistLastDisplayedResult(const QString &reportDir, bool explicitlyCleared);
     void updateAiConfigButtonSummary();
     void setRunningState(bool running);
     void setAnalyzingState(bool analyzing);
@@ -190,6 +199,8 @@ private:
     AiConfig m_aiConfig;
     QString m_aiConfigFileOverride;
     QString m_reportBaseDirOverride;
+    QString m_uiStateFileOverride;
+    std::function<bool()> m_confirmClearCallback;
 
     // Top Apple glass chrome bar & appearance/language controls
     AppleGlassHeader *m_glassHeader = nullptr;
@@ -242,6 +253,7 @@ private:
     QPushButton *m_btnCancel = nullptr;
     QPushButton *m_btnOpenAiStudio = nullptr;
     QPushButton *m_btnViewReport = nullptr;
+    QPushButton *m_btnClearResults = nullptr;
     QLabel *m_lblConstraintHint = nullptr;
 
     // Live non-blocking progress strip (shared by async static analysis & test execution)

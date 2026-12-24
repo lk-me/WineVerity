@@ -1,0 +1,628 @@
+#include <QtTest/QtTest>
+
+#include "ai/ai_gateway.h"
+#include "ai/app_case_author.h"
+#include "display/display_driver.h"
+#include "engine/case_executor.h"
+#include "engine/deep_ui_crawler.h"
+#include "engine/failure_attributor.h"
+#include "engine/gui_lifecycle.h"
+#include "engine/run_recorder.h"
+#include "engine/run_session.h"
+#include "engine/state_keeper.h"
+#include "engine/step_executor.h"
+#include "plan/action_registry.h"
+#include "plan/plan_compiler.h"
+#include "probe/control_probe.h"
+#include "probe/locator_chain.h"
+
+#include <QDir>
+#include <QFile>
+#include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QTemporaryDir>
+
+#include <memory>
+
+namespace {
+
+class VisionRetryMockTransport final : public wv::IAiTransport {
+public:
+    int mode = 0; // 0 = fail first with 1-digit slip then pass, 1 = always wrong, 2 = http 400 unsupported
+    int visionCalls = 0;
+    QByteArray lastPng;
+
+    bool checkHealth(const wv::AiConfig &, QString *detailOut, const std::atomic<bool> *) override {
+        if (detailOut) *detailOut = QStringLiteral("ok");
+        return true;
+    }
+
+    wv::AiRawResponse chatCompletion(const wv::AiConfig &,
+                                     const QString &,
+                                     const QString &,
+                                     const QString &,
+                                     const QByteArray &imagePng,
+                                     const std::atomic<bool> *) override {
+        wv::AiRawResponse r;
+        if (!imagePng.isEmpty()) {
+            ++visionCalls;
+            lastPng = imagePng;
+            if (mode == 2) {
+                r.ok = false;
+                r.httpStatus = 400;
+                r.visionUnsupported = true;
+                r.errorCode = QStringLiteral("AI_VISION_UNSUPPORTED");
+                r.errorDetail = QStringLiteral("image_url not supported");
+                return r;
+            }
+            const QImage img = QImage::fromData(imagePng, "PNG");
+            const QString code = img.text(QStringLiteral("wv_probe_code"));
+            r.ok = true;
+            r.httpStatus = 200;
+            if (mode == 0 && visionCalls == 1) {
+                // Simulate single-digit OCR slip (e.g. 8088 -> 8998)
+                QString slipped = code;
+                slipped[1] = (slipped[1] == QLatin1Char('9')) ? QLatin1Char('8') : QLatin1Char('9');
+                r.content = QStringLiteral("{\"digits\":\"%1\"}").arg(slipped);
+            } else if (mode == 0) {
+                r.content = QStringLiteral("{\"digits\":\"%1\"}").arg(code);
+            } else {
+                r.content = QStringLiteral("{\"digits\":\"0000\"}");
+            }
+            return r;
+        }
+        r.ok = true;
+        r.httpStatus = 200;
+        r.content = QStringLiteral("{\"summary\":\"ok\",\"probable_causes\":[],\"troubleshooting_steps\":[],\"cited_evidence\":[]}");
+        return r;
+    }
+};
+
+class PromptCaptureTransport final : public wv::IAiTransport {
+public:
+    QStringList userPrompts;
+    QStringList sysPrompts;
+
+    bool checkHealth(const wv::AiConfig &, QString *detailOut, const std::atomic<bool> *) override {
+        if (detailOut) *detailOut = QStringLiteral("ok");
+        return true;
+    }
+
+    wv::AiRawResponse chatCompletion(const wv::AiConfig &,
+                                     const QString &,
+                                     const QString &sysPrompt,
+                                     const QString &userPrompt,
+                                     const QByteArray &,
+                                     const std::atomic<bool> *) override {
+        sysPrompts.append(sysPrompt);
+        userPrompts.append(userPrompt);
+        wv::AiRawResponse r;
+        r.ok = true;
+        r.httpStatus = 200;
+        if (sysPrompt.contains(QLatin1String("IP-6 Fault Analyst"))) {
+            r.content = QStringLiteral(
+                "{\"summary\":\"bounded ok\",\"probable_causes\":[\"ocr\"],\"troubleshooting_steps\":[\"retry\"],\"cited_evidence\":[\"BASE-06\"]}");
+        } else if (sysPrompt.contains(QLatin1String("Senior QA Architect"))) {
+            r.content = QStringLiteral(
+                "{\"product_doc_markdown\":\"Photoshop 中文文档\",\"modules\":["
+                "{\"module_id\":\"MOD1\",\"module_name\":\"菜单交互\",\"category_id\":\"CAT_INTERACTION\","
+                "\"summary\":\"菜单测试\",\"sub_features\":[\"文件菜单\"],\"menu_paths\":[\"文件 > 新建\"],\"shortcuts\":[\"Ctrl+N\"]}"
+                "]}");
+        } else {
+            r.content = QStringLiteral(
+                "{\"cases\":[{\"case_id\":\"TC-PS-01\",\"name\":\"点击文件菜单\",\"category_id\":\"CAT_INTERACTION\","
+                "\"severity\":\"P1\",\"steps\":[{\"action\":\"click\",\"target_name\":\"文件\",\"target_path\":\"文件\",\"require_observable_effect\":true},"
+                "{\"action\":\"hotkey\",\"keys\":[\"Escape\"]},{\"action\":\"assert_business_process_alive\"}]}]}");
+        }
+        return r;
+    }
+};
+
+class CrawlResizePruneDisplay final : public wv::IDisplayDriver {
+public:
+    QRect geom{0, 0, 1280, 800};
+    quint64 winId = 0x7777;
+    QList<QSize> resizeHistory;
+    int clickCount = 0;
+
+    QString driverName() const override { return QStringLiteral("mock_crawl_resize"); }
+    QStringList capabilities() const override {
+        return {QStringLiteral("display_capture"), QStringLiteral("window_match"),
+                QStringLiteral("window_control"), QStringLiteral("window_ping"),
+                QStringLiteral("pointer"), QStringLiteral("keyboard")};
+    }
+    bool start(int, int, QString *) override { return true; }
+    void stop() override {}
+    bool isRunning() const override { return true; }
+    QString displayName() const override { return QStringLiteral(":99"); }
+    QString xauthFile() const override { return {}; }
+    QList<wv::WindowInfo> listWindows() override {
+        wv::WindowInfo w;
+        w.windowId = winId;
+        w.pid = 4242;
+        w.title = QStringLiteral("Adobe Photoshop CS6");
+        w.wmClass = QStringLiteral("photoshop.exe");
+        w.geometry = geom;
+        w.supportsPing = true;
+        return {w};
+    }
+    quint64 activeWindow() override { return winId; }
+    bool activateWindow(quint64) override { return true; }
+    bool closeWindow(quint64) override { return true; }
+    bool resizeWindow(quint64, int w, int h) override {
+        geom = QRect(0, 0, w, h);
+        resizeHistory.append(QSize(w, h));
+        return true;
+    }
+    bool pingWindow(quint64, int, int *elapsedMsOut = nullptr) override {
+        if (elapsedMsOut) *elapsedMsOut = 1;
+        return true;
+    }
+    QImage captureScreen() override { return captureWindow(winId); }
+    QImage captureWindow(quint64) override {
+        QImage img(std::max(100, geom.width()), std::max(100, geom.height()), QImage::Format_RGB32);
+        img.fill(qRgb(58, 58, 58));
+        // Vary a pixel patch per click so observable visual diff triggers on real clicks
+        for (int y = 10; y < 80; ++y) {
+            for (int x = 10; x < 120; ++x) {
+                img.setPixel(x, y, qRgb((40 + clickCount * 37 + x) % 255, (90 + y) % 255, 180));
+            }
+        }
+        return img;
+    }
+    bool sendClick(int, int, int = 1) override {
+        ++clickCount;
+        return true;
+    }
+    bool sendKeySym(quint32) override { return true; }
+    bool sendKeyDown(quint32) override { return true; }
+    bool sendKeyUp(quint32) override { return true; }
+    void releaseAllKeys() override {}
+};
+
+class CrawlResizePruneProbe final : public wv::IControlProbe {
+public:
+    bool hideMissingTargetAfterInitialProbe = true;
+    CrawlResizePruneDisplay *disp = nullptr;
+    int probeCalls = 0;
+
+    QString probeName() const override { return QStringLiteral("mock_probe"); }
+    bool isAvailable() const override { return true; }
+    wv::ControlTreeSnapshot probe(const wv::RunSession &, int) override {
+        ++probeCalls;
+        wv::ControlTreeSnapshot snap;
+        snap.valid = true;
+        snap.probeName = QStringLiteral("win32_hwnd");
+        wv::WindowControlTree wt;
+        wt.hwndHex = QStringLiteral("0x7777");
+        wt.title = QStringLiteral("Adobe Photoshop CS6");
+        wt.rect = disp ? disp->geom : QRect(0, 0, 1280, 800);
+
+        auto addBtn = [&](const QString &id, const QString &name, const QRect &r) {
+            wv::ControlNode n;
+            n.controlId = id;
+            n.hwndHex = wt.hwndHex;
+            n.sourceLayer = QStringLiteral("hwnd");
+            n.role = QStringLiteral("push_button");
+            n.name = name;
+            n.rect = r;
+            n.visible = true;
+            n.enabled = true;
+            n.depth = 1;
+            wt.controls.append(n);
+        };
+
+        // Initial discovery sees BOTH "幽灵菜单" and "正常按钮".
+        // During live sampling:
+        // - "幽灵菜单" always vanishes (triggers 3-miss UPSTREAM_TARGET_UNLOCATABLE pruning);
+        // - "正常按钮" stays visible at 1280x800, but disappears if window is shrunk (<1200w),
+        //   forcing TC-UI-RSZ-* to block midway AFTER shrinking to 1024x700 so restore must kick in!
+        if (probeCalls == 1 || !hideMissingTargetAfterInitialProbe) {
+            addBtn(QStringLiteral("c1"), QStringLiteral("幽灵菜单"), QRect(20, 10, 70, 24));
+        }
+        if (!disp || disp->geom.width() >= 1200) {
+            addBtn(QStringLiteral("c2"), QStringLiteral("正常按钮"), QRect(120, 10, 70, 24));
+        }
+        snap.windows.append(wt);
+        return snap;
+    }
+};
+
+} // namespace
+
+class TestDarkOcrVisionAndPruning : public QObject {
+    Q_OBJECT
+
+private slots:
+    void test1_VisionProbe256x96AndSingleRetryOnDigitSlip() {
+        wv::AiConfig cfg = wv::AiConfig::fromProviderPreset(QStringLiteral("deepseek"));
+        cfg.enabled = true;
+        cfg.apiKey = QStringLiteral("sk-test-123456");
+
+        // A. Single transient 1-digit slip on attempt 1 -> retries once and succeeds!
+        {
+            auto tr = std::make_shared<VisionRetryMockTransport>();
+            tr->mode = 0;
+            wv::AiGateway gw(cfg, tr);
+            const wv::VisionProbeResult vr = gw.probeVisionCapability();
+            QVERIFY2(vr.supported, qPrintable(vr.detail));
+            QCOMPARE(vr.status, QStringLiteral("PROBED_SUPPORTED"));
+            QCOMPARE(tr->visionCalls, 2);
+
+            const QImage img = QImage::fromData(tr->lastPng, "PNG");
+            QCOMPARE(img.width(), 256);
+            QCOMPARE(img.height(), 96);
+            // Verify high-contrast dark digit ink exists inside the interior
+            int darkPixels = 0;
+            for (int y = 10; y < 86; ++y) {
+                for (int x = 10; x < 246; ++x) {
+                    if (qGray(img.pixel(x, y)) < 32) ++darkPixels;
+                }
+            }
+            QVERIFY2(darkPixels >= 1500, "256x96 probe digits must be large and high-contrast");
+        }
+
+        // B. Wrong answers on BOTH attempts -> strictly PROBED_UNSUPPORTED!
+        {
+            auto tr = std::make_shared<VisionRetryMockTransport>();
+            tr->mode = 1;
+            wv::AiGateway gw(cfg, tr);
+            const wv::VisionProbeResult vr = gw.probeVisionCapability();
+            QVERIFY(!vr.supported);
+            QCOMPARE(vr.status, QStringLiteral("PROBED_UNSUPPORTED"));
+            QCOMPARE(tr->visionCalls, 2);
+        }
+
+        // C. HTTP 400 image unsupported -> immediately PROBED_UNSUPPORTED (1 call, no wasted retry)
+        {
+            auto tr = std::make_shared<VisionRetryMockTransport>();
+            tr->mode = 2;
+            wv::AiGateway gw(cfg, tr);
+            const wv::VisionProbeResult vr = gw.probeVisionCapability();
+            QVERIFY(!vr.supported);
+            QCOMPARE(vr.status, QStringLiteral("PROBED_UNSUPPORTED"));
+            QCOMPARE(tr->visionCalls, 1);
+        }
+    }
+
+    void test2_DarkThemeOcrPreprocessAndMnemonicStripping() {
+        // Dark-theme Photoshop style crop (bg=54, text=205) -> inverted & contrast-stretched to white bg + dark ink
+        QImage dark(160, 48, QImage::Format_RGB32);
+        dark.fill(qRgb(54, 54, 54));
+        for (int y = 12; y < 34; ++y) {
+            for (int x = 20; x < 60; ++x) {
+                dark.setPixel(x, y, qRgb(205, 205, 205));
+            }
+        }
+        bool invDark = false;
+        const QImage prepDark = wv::ControlTreeSnapshot::preprocessImageForOcr(dark, &invDark);
+        QVERIFY(invDark);
+        QVERIFY2(qGray(prepDark.pixel(4, 4)) >= 220, "Dark theme background must invert to bright paper");
+        QVERIFY2(qGray(prepDark.pixel(30, 20)) <= 40, "Dark theme light text must invert to crisp dark ink");
+
+        // Light-theme Office crop (bg=245, text=25) -> untouched!
+        QImage light(160, 48, QImage::Format_RGB32);
+        light.fill(qRgb(245, 245, 245));
+        for (int y = 12; y < 34; ++y) {
+            for (int x = 20; x < 60; ++x) {
+                light.setPixel(x, y, qRgb(25, 25, 25));
+            }
+        }
+        bool invLight = true;
+        const QImage prepLight = wv::ControlTreeSnapshot::preprocessImageForOcr(light, &invLight);
+        QVERIFY(!invLight);
+        QCOMPARE(prepLight.pixel(4, 4), light.pixel(4, 4));
+
+        // Mnemonic stripping must cleanly handle complete, truncated, full-width, and space-separated Win32 accelerators
+        QCOMPARE(wv::ControlTreeSnapshot::stripMenuMnemonic(QStringLiteral("文件(F)")), QStringLiteral("文件"));
+        QCOMPARE(wv::ControlTreeSnapshot::stripMenuMnemonic(QStringLiteral("文件(F")), QStringLiteral("文件"));
+        QCOMPARE(wv::ControlTreeSnapshot::stripMenuMnemonic(QStringLiteral("编辑（E）")), QStringLiteral("编辑"));
+        QCOMPARE(wv::ControlTreeSnapshot::stripMenuMnemonic(QStringLiteral("选择 S")), QStringLiteral("选择"));
+        QCOMPARE(wv::ControlTreeSnapshot::stripMenuMnemonic(QStringLiteral("窗口 W")), QStringLiteral("窗口"));
+        QCOMPARE(wv::ControlTreeSnapshot::stripMenuMnemonic(QStringLiteral("帮助(HI)")), QStringLiteral("帮助"));
+        QCOMPARE(wv::ControlTreeSnapshot::stripMenuMnemonic(QStringLiteral("3D(D)")), QStringLiteral("3D"));
+        // Non-mnemonic labels MUST remain intact
+        QCOMPARE(wv::ControlTreeSnapshot::stripMenuMnemonic(QStringLiteral("标题 1")), QStringLiteral("标题 1"));
+        QCOMPARE(wv::ControlTreeSnapshot::stripMenuMnemonic(QStringLiteral("Save As")), QStringLiteral("Save As"));
+
+        // TSV parsing of Photoshop CS6 top bar (y=6): "Ps" must NOT merge into "文件(F)", and "(F)/(E)/(W)" must be stripped cleanly
+        const QByteArray psTopTsv =
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+            "5\t1\t1\t1\t1\t1\t10\t6\t22\t16\t90\tPs\n"
+            "5\t1\t1\t1\t1\t2\t40\t6\t42\t16\t92\t文件(F)\n"
+            "5\t1\t1\t1\t1\t3\t105\t6\t42\t16\t91\t编辑(E)\n"
+            "5\t1\t1\t1\t1\t4\t170\t6\t42\t16\t91\t窗口(W)\n";
+        const QList<wv::ControlNode> nodes = wv::ControlTreeSnapshot::parseTesseractTsv(
+            psTopTsv, QPoint(0, 0), QSize(1280, 235), QStringLiteral("0x100"), 1.0, 0);
+        QStringList names;
+        QMap<QString, QString> roles;
+        for (const auto &n : nodes) {
+            names.append(n.name);
+            roles.insert(n.name, n.role);
+        }
+        QVERIFY2(names.contains(QStringLiteral("文件")), qPrintable(names.join(QStringLiteral(", "))));
+        QVERIFY2(names.contains(QStringLiteral("编辑")), qPrintable(names.join(QStringLiteral(", "))));
+        QVERIFY2(names.contains(QStringLiteral("窗口")), qPrintable(names.join(QStringLiteral(", "))));
+        QCOMPARE(roles.value(QStringLiteral("文件")), QStringLiteral("tab_item"));
+        QCOMPARE(roles.value(QStringLiteral("编辑")), QStringLiteral("tab_item"));
+    }
+
+    void test3_BilingualOfflineOcrAliasAndR9Safety() {
+        wv::ControlTreeSnapshot tree;
+        tree.valid = true;
+        wv::WindowControlTree wt;
+        wt.hwndHex = QStringLiteral("0x200");
+        wt.rect = QRect(0, 0, 1280, 800);
+
+        auto mkOcr = [](const QString &nm, const QRect &r, bool dest = false) {
+            wv::ControlNode n;
+            n.name = nm;
+            n.sourceLayer = QStringLiteral("ocr");
+            n.role = QStringLiteral("tab_item");
+            n.visible = true;
+            n.enabled = true;
+            n.destructive = dest;
+            n.rect = r;
+            return n;
+        };
+        wt.controls = {
+            mkOcr(QStringLiteral("文件(F)"), QRect(40, 4, 48, 22)),
+            mkOcr(QStringLiteral("图层(L)"), QRect(220, 4, 48, 22)),
+            mkOcr(QStringLiteral("窗口"), QRect(520, 4, 48, 22)),
+        };
+        tree.windows.append(wt);
+
+        wv::LocatorContext ctx;
+        ctx.controlTree = &tree;
+        ctx.capabilities.offlineOcrAvailable = true;
+
+        // English menu request "File" resolves uniquely to Chinese OCR "文件(F)"!
+        wv::LocatorTarget t1;
+        t1.targetName = QStringLiteral("File");
+        const wv::LocatorMatch m1 = wv::LocatorChain::locateViaOfflineOcr(t1, ctx);
+        QVERIFY2(m1.ok, qPrintable(m1.detail));
+        QCOMPARE(m1.clickPoint, QRect(40, 4, 48, 22).center());
+
+        // Chinese menu request "图层" resolves uniquely to "图层(L)"!
+        wv::LocatorTarget t2;
+        t2.targetName = QStringLiteral("图层");
+        const wv::LocatorMatch m2 = wv::LocatorChain::locateViaOfflineOcr(t2, ctx);
+        QVERIFY2(m2.ok, qPrintable(m2.detail));
+        QCOMPARE(m2.clickPoint, QRect(220, 4, 48, 22).center());
+
+        // R9: Duplicate alias matches MUST STILL be rejected as ambiguous!
+        tree.windows[0].controls.append(mkOcr(QStringLiteral("文件"), QRect(400, 300, 48, 22)));
+        const wv::LocatorMatch mAmb = wv::LocatorChain::locateViaOfflineOcr(t1, ctx);
+        QVERIFY(!mAmb.ok && mAmb.ambiguous);
+        QCOMPARE(mAmb.reasonCode, QStringLiteral("CLICK_TARGET_AMBIGUOUS"));
+    }
+
+    void test4_SplashFrameFilterAndAdobeSavePromptDetection() {
+        QImage dummy(848, 716, QImage::Format_RGB32);
+        dummy.fill(qRgb(58, 58, 58)); // Normal workspace gray frame (non-black border)
+        QVERIFY(!wv::GuiLifecycle::isLoadingSplashFrame(dummy));
+        QVERIFY(wv::GuiLifecycle::isLoadingSplashFrame(dummy, QStringLiteral("Adobe Photoshop CS6 Extended\n正在读取首选项…")));
+        QVERIFY(wv::GuiLifecycle::isLoadingSplashFrame(dummy, QStringLiteral("Reading Preferences...")));
+        QVERIFY(!wv::GuiLifecycle::isLoadingSplashFrame(dummy, QStringLiteral("文件 编辑 图像 图层 视图 窗口")));
+
+        // Adobe Photoshop CS6 Chinese save-changes prompt uses "存储" instead of "保存"
+        wv::WindowInfo psDlg;
+        psDlg.windowId = 0x555;
+        psDlg.title = QStringLiteral("Adobe Photoshop CS6 Extended");
+        psDlg.wmClass = QStringLiteral("photoshop.exe");
+        QVERIFY(wv::StateKeeper::isSaveChangesDialogWindow(
+            psDlg, QStringLiteral("要在退出之前存储对 Adobe Photoshop 文档“6000”的更改吗？ 是(Y) 否(N) 取消")));
+        // Also matches OCR-noisy "存情" phrasing from real Photoshop CS6 exit dialog
+        QVERIFY(wv::StateKeeper::isSaveChangesDialogWindow(
+            psDlg, QStringLiteral("要在退出之前存情对 Adobe Photoshop 文档“未标题-5”的更改吗?")));
+        // Unexpected crash dialog MUST NOT match as save-changes prompt!
+        wv::WindowInfo crashDlg;
+        crashDlg.windowId = 0x556;
+        crashDlg.title = QStringLiteral("程序错误");
+        QVERIFY(!wv::StateKeeper::isSaveChangesDialogWindow(
+            crashDlg, QStringLiteral("程序 Photoshop.exe 遇到严重的问题，需要关闭")));
+
+        // Verify media_graphics.json declares ready_timeout_ms=90000 and stable_window_ms=3000
+        QFile mgFile(QStringLiteral(WV_SOURCE_DIR "/profiles/media_graphics.json"));
+        QVERIFY(mgFile.open(QIODevice::ReadOnly));
+        const QJsonObject th = QJsonDocument::fromJson(mgFile.readAll()).object().value(QLatin1String("thresholds")).toObject();
+        QCOMPARE(th.value(QLatin1String("ready_timeout_ms")).toInt(), 90000);
+        QCOMPARE(th.value(QLatin1String("stable_window_ms")).toInt(), 3000);
+    }
+
+    void test5_UiLanguageDetectionAndChinesePromptAlignment() {
+        wv::LiveUiContext zhCtx;
+        zhCtx.available = true;
+        zhCtx.windowTitle = QStringLiteral("Adobe Photoshop CS6");
+        zhCtx.visibleLabels = QStringList{QStringLiteral("文件"), QStringLiteral("编辑"), QStringLiteral("图像"), QStringLiteral("图层"), QStringLiteral("3D")};
+        QCOMPARE(wv::AppCaseAuthor::detectUiLanguage(zhCtx), QStringLiteral("zh-CN"));
+
+        wv::LiveUiContext enCtx;
+        enCtx.available = true;
+        enCtx.windowTitle = QStringLiteral("Adobe Photoshop CS6");
+        enCtx.visibleLabels = QStringList{QStringLiteral("File"), QStringLiteral("Edit"), QStringLiteral("Image"), QStringLiteral("Layer")};
+        QCOMPARE(wv::AppCaseAuthor::detectUiLanguage(enCtx), QStringLiteral("en-US"));
+
+        // Verify AppCaseAuthor injects explicit Chinese menu constraint into BOTH doc & module prompts
+        auto tr = std::make_shared<PromptCaptureTransport>();
+        wv::AiConfig cfg = wv::AiConfig::fromProviderPreset(QStringLiteral("deepseek"));
+        cfg.enabled = true;
+        cfg.apiKey = QStringLiteral("sk-test");
+        wv::AiGateway gw(cfg, tr);
+
+        wv::AppManifest man;
+        man.debPackage = QStringLiteral("adobe-photoshop-cs6");
+        wv::CandidateEntry entry;
+        entry.displayName = QStringLiteral("Adobe Photoshop CS6");
+        wv::TestPlan basePlan;
+        basePlan.appProfile = QStringLiteral("PROFILE_MEDIA_GRAPHICS");
+        basePlan.intensity = wv::Intensity::High;
+
+        const wv::ActionRegistry reg = wv::ActionRegistry::loadForProfilesDir(QStringLiteral(WV_SOURCE_DIR "/profiles"));
+        wv::AiAuthoringOptions aOpts;
+        aOpts.liveUi = zhCtx;
+        aOpts.liveUi.offlineOcrAvailable = true;
+        aOpts.liveUi.visionModelAvailable = true;
+        aOpts.targetMinCasesUnknown = 10;
+        aOpts.casesPerModule = 2;
+        const wv::AiAuthoringResult ar = wv::AppCaseAuthor::authorCasesWithAiDialogue(
+            &gw, man, entry, basePlan, reg, aOpts);
+        QVERIFY(ar.ok);
+        QVERIFY(tr->userPrompts.size() >= 2);
+        QVERIFY2(tr->userPrompts.first().contains(QStringLiteral("界面语言强约束：简体中文")),
+                 "Doc retrieval prompt must enforce Chinese UI language");
+        QVERIFY2(tr->userPrompts.at(1).contains(QStringLiteral("界面语言强约束：简体中文")),
+                 "Module authoring prompt must enforce Chinese UI language");
+    }
+
+    void test6_DiagnosticsContextBudgetCapAndAttribution() {
+        auto tr = std::make_shared<PromptCaptureTransport>();
+        wv::AiConfig cfg = wv::AiConfig::fromProviderPreset(QStringLiteral("deepseek"));
+        cfg.enabled = true;
+        cfg.apiKey = QStringLiteral("sk-test");
+        wv::AiGateway gw(cfg, tr);
+
+        // Simulate a 4,000-case bloated RunResult JSON (> 1.5 MB)
+        QJsonArray hugeCases;
+        for (int i = 0; i < 4000; ++i) {
+            hugeCases.append(QJsonObject{
+                {"case_id", QStringLiteral("TC-UI-XMOD-%1").arg(i)},
+                {"name", QStringLiteral("超长跨模块动态组合用例验证名称_%1").arg(i)},
+                {"status", QStringLiteral("BLOCKED")},
+                {"reason_code", QStringLiteral("CLICK_TARGET_NOT_FOUND")},
+                {"detail", QString(320, QLatin1Char('x'))},
+            });
+        }
+        QJsonObject bloated{
+            {"run_id", QStringLiteral("ps-huge-run")},
+            {"app_name", QStringLiteral("Adobe Photoshop CS6")},
+            {"summary", QJsonObject{{"actual_execution_rate_text", QStringLiteral("81/3619 (2.2%)")}}},
+            {"cases", hugeCases},
+            {"plan", QJsonObject{{"cases", hugeCases}}},
+        };
+        const QByteArray rawBytes = QJsonDocument(bloated).toJson(QJsonDocument::Compact);
+        QVERIFY2(rawBytes.size() > 1500000, "Test fixture must exceed 1.5 MB to verify compaction");
+
+        const wv::AiDiagnosticReport rep = gw.diagnoseFailures(bloated, QStringLiteral("wine err"));
+        QVERIFY2(rep.ok, qPrintable(rep.summary));
+        QCOMPARE(tr->userPrompts.size(), 1);
+        QVERIFY2(tr->userPrompts.first().size() <= 38000,
+                 qPrintable(QStringLiteral("Diagnostic prompt too large: %1 chars").arg(tr->userPrompts.first().size())));
+
+        const wv::AttributionDecision attr = wv::FailureAttributor::classifyFailure(
+            QStringLiteral("UPSTREAM_TARGET_UNLOCATABLE"), QStringLiteral("pruned after 3 misses"));
+        QCOMPARE(wv::toString(attr.attribution), QStringLiteral("FRAMEWORK"));
+        QVERIFY(!attr.countAsAppDefect);
+    }
+
+    void test7_DeepUiCrawlerResizeRestoreAndRootTargetPruning() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        CrawlResizePruneDisplay *dispPtr = nullptr;
+        CrawlResizePruneProbe *probePtr = nullptr;
+        wv::RunOptions opts;
+        opts.profilesDir = QStringLiteral(WV_SOURCE_DIR "/profiles");
+        opts.disableProcessTelemetry = true;
+        opts.deepUiCrawl = true;
+        opts.controlProbeFactory = [&]() -> wv::IControlProbe * {
+            probePtr = new CrawlResizePruneProbe();
+            return probePtr;
+        };
+
+        wv::RunSession session(opts, [&](const QString &) -> wv::IDisplayDriver * {
+            dispPtr = new CrawlResizePruneDisplay();
+            return dispPtr;
+        });
+        QString dispErr;
+        QVERIFY2(session.createDisplayDriver(&dispErr), qPrintable(dispErr));
+        QVERIFY(dispPtr != nullptr);
+        QVERIFY(probePtr != nullptr);
+        probePtr->disp = dispPtr;
+        session.actionRegistry() = wv::ActionRegistry::loadForProfilesDir(opts.profilesDir);
+        QVERIFY(session.actionRegistry().isLoaded());
+
+        session.outcome().reportDir = tmp.path();
+        QDir().mkpath(tmp.path() + QStringLiteral("/replay_bundle"));
+        session.reportTreeReady = true;
+        session.mainWindowReady = true;
+        session.mainWindow.windowId = 0x7777;
+        session.mainWindow.title = QStringLiteral("Adobe Photoshop CS6");
+        session.mainWindow.geometry = QRect(0, 0, 1280, 800);
+        session.satisfiedPreconditions.insert(QStringLiteral("APP_BUSINESS_READY"));
+        session.runtimeCapabilities.controlTreeUsable = true;
+        session.runtimeCapabilities.offlineOcrAvailable = false;
+        session.runtimeCapabilities.visionModelAvailable = false;
+        session.refreshAvailableCapabilities();
+        session.availableCaps.insert(QStringLiteral("process_monitor"));
+
+        wv::RunRecorder recorder(session);
+        wv::CaseResult base02Pass;
+        base02Pass.caseId = QStringLiteral("BASE-02");
+        base02Pass.name = QStringLiteral("Launch & ready");
+        base02Pass.status = wv::CaseStatus::Pass;
+        base02Pass.dispatchStatus = wv::DispatchStatus::Dispatched;
+        base02Pass.verificationStatus = wv::VerificationStatus::Verified;
+        base02Pass.assertionsPassed = 1;
+        base02Pass.businessAssertionVerified = true;
+        recorder.recordCaseResult(base02Pass);
+        const wv::StepExecutor stepExec = wv::StepExecutor::createDefault();
+        const wv::CaseExecutor caseExec(stepExec);
+
+        wv::DeepCrawlOptions crawlOpts;
+        crawlOpts.maxCrawlDepth = 2;
+        crawlOpts.maxExpandClicks = 0; // Skip BFS click expansion; focus on multi-variant execution (INV/RND/UND/REP/KEY/DAT/RSZ)
+        crawlOpts.maxAuthoredCases = 50;
+        crawlOpts.maxExecuteCases = 50;
+        crawlOpts.includeMultiDimensionVariants = true;
+        crawlOpts.postClickSettleMs = 0;
+        crawlOpts.useAiComboAugment = false;
+
+        const wv::DeepCrawlResult crawl = wv::DeepUiCrawler::crawlAndAuthor(
+            session, recorder, caseExec, nullptr, crawlOpts);
+        QVERIFY(crawl.ok);
+
+        // 1. TC-UI-RSZ-* on "正常按钮" shrank window to 1024x700, then BLOCKED on step 2 click (because button
+        //    vanished at <1200w), so step 4 resize(1280,800) NEVER ran — the crawler MUST still have restored 1280x800!
+        QStringList dbg;
+        for (const auto &cr : session.result().cases) {
+            dbg.append(QStringLiteral("%1:%2:%3(%4)").arg(cr.caseId, wv::toString(cr.status), cr.reasonCode, cr.detail.left(60)));
+        }
+        QVERIFY2(dispPtr->resizeHistory.contains(QSize(1024, 700)),
+                 qPrintable(QStringLiteral("Expected TC-UI-RSZ to shrink to 1024x700; cases=%1").arg(dbg.join(QStringLiteral(" | ")))));
+        QCOMPARE(dispPtr->geom.size(), QSize(1280, 800));
+
+        // 2. "幽灵菜单" failed CLICK_TARGET_NOT_FOUND 3 times -> remaining same-root cases MUST be
+        //    honestly fast-blocked with UPSTREAM_TARGET_UNLOCATABLE (with rootCauseCase), ZERO fake PASS!
+        //    Meanwhile, "正常按钮" cases MUST still execute and PASS!
+        int missingNotFoundCount = 0;
+        int prunedFastBlockCount = 0;
+        int healthyPassCount = 0;
+        for (const wv::CaseResult &cr : session.result().cases) {
+            if (cr.name.contains(QStringLiteral("幽灵菜单"))) {
+                QVERIFY2(cr.status == wv::CaseStatus::Blocked,
+                         qPrintable(QStringLiteral("Missing target case must be BLOCKED, got %1").arg(wv::toString(cr.status))));
+                if (cr.reasonCode == QLatin1String("CLICK_TARGET_NOT_FOUND")) {
+                    ++missingNotFoundCount;
+                } else if (cr.reasonCode == QLatin1String("UPSTREAM_TARGET_UNLOCATABLE")) {
+                    ++prunedFastBlockCount;
+                    QVERIFY(!cr.rootCauseCase.isEmpty());
+                    QCOMPARE(wv::toString(cr.attribution), QStringLiteral("FRAMEWORK"));
+                    QCOMPARE(wv::toString(cr.dispatchStatus), QStringLiteral("NOT_RUN"));
+                }
+            } else if (cr.name.contains(QStringLiteral("正常按钮")) && cr.status == wv::CaseStatus::Pass) {
+                ++healthyPassCount;
+            }
+        }
+        QCOMPARE(missingNotFoundCount, 3);
+        QVERIFY2(prunedFastBlockCount >= 2,
+                 qPrintable(QStringLiteral("Expected >=2 fast-blocked redundant cases, got %1").arg(prunedFastBlockCount)));
+        QVERIFY2(healthyPassCount >= 3,
+                 qPrintable(QStringLiteral("Expected healthy sibling target to keep passing, got %1").arg(healthyPassCount)));
+    }
+};
+
+QTEST_MAIN(TestDarkOcrVisionAndPruning)
+#include "test_dark_ocr_vision_and_pruning.moc"

@@ -17,6 +17,7 @@
 #include <QVariant>
 
 #include <algorithm>
+#include <array>
 
 namespace wv {
 
@@ -341,8 +342,13 @@ bool looksLikeExpandableUiLabel(const QString &text) {
         QStringLiteral("效果"), QStringLiteral("分隔符"), QStringLiteral("背景"), QStringLiteral("函数"),
         QStringLiteral("财务"), QStringLiteral("逻辑"), QStringLiteral("获取数据"), QStringLiteral("验证"),
         QStringLiteral("模拟分析"), QStringLiteral("分级显示"), QStringLiteral("批注"), QStringLiteral("缩放"),
-        QStringLiteral("窗口"), QStringLiteral("宏"),
-        QStringLiteral("File"), QStringLiteral("Home"), QStringLiteral("Insert"), QStringLiteral("Layout"),
+        QStringLiteral("窗口"), QStringLiteral("宏"), QStringLiteral("编辑"), QStringLiteral("图像"),
+        QStringLiteral("图层"), QStringLiteral("文字"), QStringLiteral("滤镜"), QStringLiteral("3D"),
+        QStringLiteral("帮助"), QStringLiteral("工具"), QStringLiteral("查看"),
+        QStringLiteral("File"), QStringLiteral("Edit"), QStringLiteral("Image"), QStringLiteral("Layer"),
+        QStringLiteral("Type"), QStringLiteral("Select"), QStringLiteral("Filter"), QStringLiteral("Window"),
+        QStringLiteral("Help"), QStringLiteral("Tools"),
+        QStringLiteral("Home"), QStringLiteral("Insert"), QStringLiteral("Layout"),
         QStringLiteral("Formulas"), QStringLiteral("Data"), QStringLiteral("Review"), QStringLiteral("View"),
         QStringLiteral("Table"), QStringLiteral("Chart"), QStringLiteral("Format"), QStringLiteral("Styles"),
         QStringLiteral("Paste"), QStringLiteral("Font"), QStringLiteral("Sort"), QStringLiteral("Filter"),
@@ -373,10 +379,15 @@ bool isPureAsciiSingleOrDigits(const QString &s) {
 QString cleanOcrLabel(const QString &raw) {
     static const QString kEdgeNoise = QStringLiteral(
         " \t\r\n\"'`“”‘’.,;:!?|-_=+<>~»«•·\\/*^()[]{}");
-    QString s = raw.trimmed();
+    QString s = ControlTreeSnapshot::stripMenuMnemonic(raw);
     while (!s.isEmpty() && kEdgeNoise.contains(s.at(0))) {
         s.remove(0, 1);
     }
+    while (!s.isEmpty() && kEdgeNoise.contains(s.at(s.size() - 1))) {
+        s.chop(1);
+    }
+    // Strip again in case outer edge noise wrapped a Win32 mnemonic suffix (e.g. "文件(F).")
+    s = ControlTreeSnapshot::stripMenuMnemonic(s);
     while (!s.isEmpty() && kEdgeNoise.contains(s.at(s.size() - 1))) {
         s.chop(1);
     }
@@ -425,6 +436,106 @@ QString resolveTesseractLanguages(const QString &tessBin) {
 }
 
 } // namespace
+
+QImage ControlTreeSnapshot::preprocessImageForOcr(const QImage &src, bool *invertedOut) {
+    if (invertedOut) *invertedOut = false;
+    if (src.isNull() || src.width() <= 0 || src.height() <= 0) {
+        return src;
+    }
+    const QImage gray = src.convertToFormat(QImage::Format_Grayscale8);
+    if (gray.isNull()) return src;
+
+    const int w = gray.width();
+    const int h = gray.height();
+    const int stepY = std::max(1, h / 128);
+    const int stepX = std::max(1, w / 256);
+    qint64 lumaSum = 0;
+    qint64 sampleCount = 0;
+    for (int y = 0; y < h; y += stepY) {
+        const uchar *row = gray.constScanLine(y);
+        for (int x = 0; x < w; x += stepX) {
+            lumaSum += row[x];
+            ++sampleCount;
+        }
+    }
+    const double meanLuma = (sampleCount > 0) ? (static_cast<double>(lumaSum) / static_cast<double>(sampleCount)) : 255.0;
+    if (meanLuma >= 118.0) {
+        // Light UI theme: preserve crisp RGB image untouched (zero regression on Office/WPS)
+        return src;
+    }
+
+    // Dark UI theme (e.g. Photoshop CS6, VS Code, dark-mode apps): invert to dark-ink-on-light-paper
+    // and apply gentle percentile contrast stretch so Tesseract LSTM reads small CJK/Latin menus cleanly.
+    if (invertedOut) *invertedOut = true;
+    QImage out(w, h, QImage::Format_Grayscale8);
+    std::array<qint64, 256> hist{};
+    for (int y = 0; y < h; ++y) {
+        const uchar *inRow = gray.constScanLine(y);
+        uchar *outRow = out.scanLine(y);
+        for (int x = 0; x < w; ++x) {
+            const uchar inv = static_cast<uchar>(255u - inRow[x]);
+            outRow[x] = inv;
+            hist[inv] += 1;
+        }
+    }
+
+    const qint64 totalPix = static_cast<qint64>(w) * static_cast<qint64>(h);
+    const qint64 loTarget = totalPix / 50;        // 2nd percentile
+    const qint64 hiTarget = (totalPix * 49) / 50; // 98th percentile
+    int pLo = 0;
+    int pHi = 255;
+    qint64 accum = 0;
+    bool gotLo = false;
+    for (int v = 0; v < 256; ++v) {
+        accum += hist[static_cast<size_t>(v)];
+        if (!gotLo && accum >= loTarget) {
+            pLo = v;
+            gotLo = true;
+        }
+        if (accum >= hiTarget) {
+            pHi = v;
+            break;
+        }
+    }
+
+    const int span = pHi - pLo;
+    if (span >= 24 && span <= 215) {
+        std::array<uchar, 256> lut{};
+        for (int v = 0; v < 256; ++v) {
+            const int mapped = ((v - pLo) * 255) / span;
+            lut[static_cast<size_t>(v)] = static_cast<uchar>(std::clamp(mapped, 0, 255));
+        }
+        for (int y = 0; y < h; ++y) {
+            uchar *row = out.scanLine(y);
+            for (int x = 0; x < w; ++x) {
+                row[x] = lut[row[x]];
+            }
+        }
+    }
+    return out;
+}
+
+QString ControlTreeSnapshot::stripMenuMnemonic(const QString &raw) {
+    QString s = raw.trimmed();
+    if (s.isEmpty()) return s;
+    // Strip Win32/Wine menu accelerator suffixes such as "文件(F)", "文件(F", "编辑（E）", "File(F)", "3D(D)", "帮助(HI)"
+    static const QRegularExpression kParenMnemonicRx(
+        QStringLiteral(R"(\s*[(（]\s*[A-Za-z]{1,2}\s*[)）]?$)"));
+    const QString afterParen = s;
+    QString stripped = s;
+    stripped.remove(kParenMnemonicRx);
+    stripped = stripped.trimmed();
+    if (!stripped.isEmpty()) {
+        s = stripped;
+    } else {
+        s = afterParen;
+    }
+    // Strip OCR-dropped-parens single uppercase mnemonic following a CJK label (e.g. "选择 S" -> "选择", "窗口 W" -> "窗口")
+    static const QRegularExpression kCjkTrailingLetterRx(
+        QStringLiteral(R"(([\x{4e00}-\x{9fff}])\s+[A-Z]$)"));
+    s.replace(kCjkTrailingLetterRx, QStringLiteral("\\1"));
+    return s.trimmed();
+}
 
 QList<ControlNode> ControlTreeSnapshot::parseTesseractTsv(const QByteArray &tsvBytes,
                                                           const QPoint &windowOrigin,
@@ -503,7 +614,12 @@ QList<ControlNode> ControlTreeSnapshot::parseTesseractTsv(const QByteArray &tsvB
             const int maxGap = inRibbonTabBand
                 ? (bothCjk ? std::max(4, minH * 45 / 100) : std::max(6, minH * 55 / 100))
                 : (bothCjk ? std::max(8, minH * 85 / 100) : std::max(8, minH * 75 / 100));
-            if (sameVisualLine && gapX >= -4 && gapX <= maxGap && (prev.text.size() + wb.text.size()) <= 24) {
+            // Keep app icon badges (e.g. "Ps") separate from adjacent CJK menu labels ("文件") on the top bar
+            const bool mixedLogoAndCjkTab = inRibbonTabBand
+                && (containsCjk(prev.text) != containsCjk(wb.text))
+                && (gapX > 2);
+            if (!mixedLogoAndCjkTab && sameVisualLine && gapX >= -4 && gapX <= maxGap
+                && (prev.text.size() + wb.text.size()) <= 24) {
                 prev.rect = prev.rect.united(wb.rect);
                 if (bothCjk) prev.text += wb.text;
                 else prev.text += QLatin1Char(' ') + wb.text;
@@ -554,7 +670,8 @@ QList<ControlNode> ControlTreeSnapshot::parseTesseractTsv(const QByteArray &tsvB
         node.enabled = true;
         node.depth = 1;
 
-        if (unscaledTop >= 24 && unscaledTop <= 84) {
+        if ((unscaledTop >= 24 && unscaledTop <= 84)
+            || (unscaledTop >= 0 && unscaledTop < 24 && looksLikeExpandableUiLabel(name))) {
             node.role = QStringLiteral("tab_item");
             node.expandable = true;
             node.parentPath = QStringLiteral("顶部选项卡");
@@ -760,10 +877,11 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
                 const QString winHex = QStringLiteral("0x%1").arg(ocrWinId, 0, 16);
 
                 auto runOcrOnImage = [&](const QImage &img, double scaleFactor, const QPoint &subOrigin) -> QList<ControlNode> {
+                    const QImage ocrInput = ControlTreeSnapshot::preprocessImageForOcr(img);
                     QByteArray pngBytes;
                     QBuffer buf(&pngBytes);
                     buf.open(QIODevice::WriteOnly);
-                    if (!img.save(&buf, "PNG") || pngBytes.isEmpty()) return {};
+                    if (!ocrInput.save(&buf, "PNG") || pngBytes.isEmpty()) return {};
                     QProcess tp;
                     tp.start(tessBin, {QStringLiteral("stdin"), QStringLiteral("stdout"),
                                        QStringLiteral("-l"), langs,

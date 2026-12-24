@@ -6,6 +6,8 @@
 
 #include <QDateTime>
 #include <QFile>
+#include <QHash>
+#include <QJsonArray>
 
 namespace wv {
 
@@ -130,8 +132,75 @@ RunOutcome RunFinalizer::finish(bool attemptPublish) {
         if (lf.open(QIODevice::ReadOnly)) {
             wineLogExcerpt = QString::fromUtf8(lf.read(8192));
         }
+        // Build a compact bounded diagnostic payload so large 3,500+ case runs NEVER overflow LLM context limits!
+        QJsonArray sampleDefects;
+        for (int i = 0; i < res.defects.size() && sampleDefects.size() < 20; ++i) {
+            const DefectRecord &d = res.defects[i];
+            QJsonArray cids;
+            for (int ci = 0; ci < d.caseIds.size() && ci < 5; ++ci) cids.append(d.caseIds[ci]);
+            sampleDefects.append(QJsonObject{
+                {"defect_id", d.defectId},
+                {"severity", toString(d.defectSeverity)},
+                {"attribution", toString(d.attribution)},
+                {"reason_code", d.reasonCode},
+                {"case_ids", cids},
+                {"impact", d.impact.left(240)},
+                {"observed", d.observed.left(320)},
+                {"backtrace", d.backtrace.left(1200)},
+            });
+        }
+        QJsonArray sampleCases;
+        QHash<QString, int> blockedPerReason;
+        for (const CaseResult &cr : res.cases) {
+            if (sampleCases.size() >= 25) break;
+            if (cr.status == CaseStatus::Fail) {
+                sampleCases.append(QJsonObject{
+                    {"case_id", cr.caseId},
+                    {"name", cr.name.left(120)},
+                    {"status", toString(cr.status)},
+                    {"attribution", toString(cr.attribution)},
+                    {"reason_code", cr.reasonCode},
+                    {"detail", cr.detail.left(260)},
+                });
+            }
+        }
+        for (const CaseResult &cr : res.cases) {
+            if (sampleCases.size() >= 25) break;
+            if (cr.status == CaseStatus::Blocked || cr.status == CaseStatus::DispatchedUnverified) {
+                const QString rcKey = cr.reasonCode.isEmpty() ? toString(cr.status) : cr.reasonCode;
+                if (blockedPerReason.value(rcKey, 0) >= 3) continue;
+                blockedPerReason.insert(rcKey, blockedPerReason.value(rcKey, 0) + 1);
+                sampleCases.append(QJsonObject{
+                    {"case_id", cr.caseId},
+                    {"name", cr.name.left(120)},
+                    {"status", toString(cr.status)},
+                    {"attribution", toString(cr.attribution)},
+                    {"reason_code", cr.reasonCode},
+                    {"root_cause_case", cr.rootCauseCase},
+                    {"detail", cr.detail.left(260)},
+                });
+            }
+        }
+        const QJsonObject compactSummary{
+            {"run_id", res.runId},
+            {"app_name", res.appName},
+            {"app_version", res.appVersion},
+            {"intensity", toString(res.intensity)},
+            {"verdict", toString(res.summary.verdict)},
+            {"run_status", toString(res.runStatus)},
+            {"duration_ms", res.durationMs},
+            {"run_anomaly", res.runAnomaly},
+            {"run_anomaly_reason", res.runAnomalyReason},
+            {"host_env", res.hostEnv.toJson()},
+            {"capability_report", res.capabilityReport},
+            {"summary", res.summary.toJson()},
+            {"startup_error_log_excerpt", res.startupErrorLogExcerpt.left(2000)},
+            {"total_cases_count", res.cases.size()},
+            {"sample_defects", sampleDefects},
+            {"sample_non_pass_cases", sampleCases},
+        };
         const AiDiagnosticReport diag = m_session.aiGateway()->diagnoseFailures(
-            res.toJson(), wineLogExcerpt, m_session.options().cancelFlag);
+            compactSummary, wineLogExcerpt, m_session.options().cancelFlag);
         res.aiDiagnostics = diag.toJson();
         if (m_session.reportTreeReady) {
             m_recorder.recordEvent(QStringLiteral("ai_diagnose"), {}, {},

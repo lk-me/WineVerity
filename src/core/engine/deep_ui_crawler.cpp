@@ -699,8 +699,14 @@ QList<TestCaseSpec> DeepUiCrawler::authorCasesFromElements(const QList<Discovere
     // Pass 7: Cross-module / cross-tab end-to-end business workflow combinations for large office/productivity suites
     // (Activates only when >= 30 genuine visible controls are discovered, so compact utilities never get bloated.)
     if (elements.size() >= 30 && out.size() < cap) {
+        int multiCharCount = 0;
+        for (const auto &e : elements) {
+            if (e.name.trimmed().size() >= 2) ++multiCharCount;
+        }
+        const bool preferMultiCharXmod = (multiCharCount >= 16);
         QMap<QString, QList<int>> moduleGroups;
         for (int i = 0; i < elements.size(); ++i) {
+            if (preferMultiCharXmod && elements[i].name.trimmed().size() < 2) continue;
             moduleGroups[moduleNameForElement(elements[i])].append(i);
         }
         const QStringList modKeys = moduleGroups.keys();
@@ -1273,6 +1279,66 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
             }
         }
 
+        // Snapshot baseline main window geometry before dynamic sampling so resize cases (TC-UI-RSZ-*)
+        // that fail or block midway NEVER leave the workspace shrunk for hundreds of subsequent cases!
+        QRect baselineMainGeom = session.mainWindow.geometry;
+        if (!baselineMainGeom.isValid() || baselineMainGeom.width() < 640 || baselineMainGeom.height() < 480) {
+            for (const WindowInfo &w : display->listWindows()) {
+                if (w.windowId == session.mainWindow.windowId && w.geometry.isValid()
+                    && w.geometry.width() >= 640 && w.geometry.height() >= 480) {
+                    baselineMainGeom = w.geometry;
+                    break;
+                }
+            }
+        }
+        auto restoreBaselineGeometryIfDrifted = [&]() {
+            if (!baselineMainGeom.isValid() || session.mainWindow.windowId == 0) return;
+            QRect curGeom = session.mainWindow.geometry;
+            for (const WindowInfo &w : display->listWindows()) {
+                if (w.windowId == session.mainWindow.windowId && w.geometry.isValid()) {
+                    curGeom = w.geometry;
+                    break;
+                }
+            }
+            if (std::abs(curGeom.width() - baselineMainGeom.width()) > 40
+                || std::abs(curGeom.height() - baselineMainGeom.height()) > 40) {
+                if (display->resizeWindow(session.mainWindow.windowId,
+                                          baselineMainGeom.width(),
+                                          baselineMainGeom.height())) {
+                    if (opts.postClickSettleMs > 0) {
+                        QThread::msleep(static_cast<unsigned long>(std::min(opts.postClickSettleMs, 200)));
+                    }
+                    for (const WindowInfo &w : display->listWindows()) {
+                        if (w.windowId == session.mainWindow.windowId && w.geometry.isValid()) {
+                            session.mainWindow.geometry = w.geometry;
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+
+        auto firstClickRootKey = [](const TestCaseSpec &tc) -> QString {
+            for (const StepSpec &st : tc.steps) {
+                if (st.action == QLatin1String("click")) {
+                    const QString tn = st.params.value(QLatin1String("target_name")).toString().trimmed();
+                    const QString tp = st.params.value(QLatin1String("target_path")).toString().trimmed();
+                    const QString raw = !tn.isEmpty() ? tn : tp.section(QLatin1Char('>'), 0, 0).trimmed();
+                    return ControlTreeSnapshot::stripMenuMnemonic(raw).toLower();
+                }
+            }
+            return {};
+        };
+        auto caseHasResizeStep = [](const TestCaseSpec &tc) -> bool {
+            for (const StepSpec &st : tc.steps) {
+                if (st.action == QLatin1String("resize_window")) return true;
+            }
+            return false;
+        };
+
+        QHash<QString, int> consecutiveRootMisses;
+        QHash<QString, QString> unlocatableRootCauseCase;
+
         for (int k = 0; k < selectedIdx.size(); ++k) {
             if (session.isCancelled()) {
                 session.result().runStatus = RunStatus::Cancelled;
@@ -1290,6 +1356,33 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
                 break;
             }
             const TestCaseSpec &tc = res.authoredCases[selectedIdx[k]];
+            const QString rootKey = firstClickRootKey(tc);
+
+            // Smart prefix pruning: once a Step-1 click target has failed CLICK_TARGET_NOT_FOUND
+            // 3 consecutive times even after popup dismissal & window geometry restore, honestly
+            // fast-block redundant cases sharing that exact broken Step-1 target (zero fake PASS,
+            // saves hours of repeated identical failures while still testing all other targets!).
+            if (!rootKey.isEmpty() && unlocatableRootCauseCase.contains(rootKey)) {
+                CaseResult cr;
+                cr.caseId = tc.caseId;
+                cr.name = tc.name;
+                cr.category = tc.category;
+                cr.severity = tc.severity;
+                cr.required = tc.required;
+                cr.source = tc.source;
+                cr.status = CaseStatus::Blocked;
+                cr.dispatchStatus = DispatchStatus::NotRun;
+                cr.verificationStatus = VerificationStatus::NotApplicable;
+                cr.attribution = FailureAttribution::Framework;
+                cr.reasonCode = QStringLiteral("UPSTREAM_TARGET_UNLOCATABLE");
+                cr.rootCauseCase = unlocatableRootCauseCase.value(rootKey);
+                cr.detail = QStringLiteral("Skipped redundant retry: Step-1 target '%1' failed CLICK_TARGET_NOT_FOUND 3 consecutive times after recovery (root_cause=%2)")
+                                .arg(rootKey, cr.rootCauseCase);
+                cr.durationMs = 0;
+                recorder.recordCaseResult(cr);
+                continue;
+            }
+
             dismissTransientPopups(1);
             notify(75 + (20 * (k + 1)) / std::max(1, selectedIdx.size()),
                    QStringLiteral("正在实机执行抽样动态用例 [%1/%2]：%3")
@@ -1301,7 +1394,14 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
             res.executedCases.append(tc);
             session.executedDynamicCases.append(tc.toJson());
 
+            if (caseHasResizeStep(tc)) {
+                restoreBaselineGeometryIfDrifted();
+            }
+
             if (st == CaseStatus::Pass) {
+                if (!rootKey.isEmpty()) {
+                    consecutiveRootMisses.insert(rootKey, 0);
+                }
                 const QImage afterFrame = display->captureWindow(session.mainWindow.windowId);
                 QString afterTitle = beforeTitle;
                 for (const WindowInfo &w : display->listWindows()) {
@@ -1322,14 +1422,38 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
                     res.dispatchOnlyUnverifiedIds.append(tc.caseId);
                 }
             } else if (!session.result().cases.isEmpty()
-                       && session.result().cases.last().caseId == tc.caseId
-                       && session.result().cases.last().reasonCode == QLatin1String("APP_CRASH")) {
-                res.stoppedEarly = true;
-                res.stoppedReason = QStringLiteral("APP_CRASH_DURING_SAMPLING");
-                break;
+                       && session.result().cases.last().caseId == tc.caseId) {
+                const CaseResult &lastCr = session.result().cases.last();
+                if (lastCr.reasonCode == QLatin1String("APP_CRASH")) {
+                    res.stoppedEarly = true;
+                    res.stoppedReason = QStringLiteral("APP_CRASH_DURING_SAMPLING");
+                    break;
+                }
+                if (!rootKey.isEmpty()) {
+                    if (lastCr.dispatchStatus == DispatchStatus::Dispatched) {
+                        consecutiveRootMisses.insert(rootKey, 0);
+                    } else if (lastCr.status == CaseStatus::Blocked
+                               && lastCr.reasonCode == QLatin1String("CLICK_TARGET_NOT_FOUND")) {
+                        const int misses = consecutiveRootMisses.value(rootKey, 0) + 1;
+                        consecutiveRootMisses.insert(rootKey, misses);
+                        if (misses < 3) {
+                            dismissTransientPopups(2);
+                            restoreBaselineGeometryIfDrifted();
+                        } else {
+                            unlocatableRootCauseCase.insert(rootKey, tc.caseId);
+                            recorder.recordEvent(
+                                QStringLiteral("deep_crawl"), tc.caseId, {},
+                                QStringLiteral("ROOT_TARGET_PRUNED"),
+                                QStringLiteral("UPSTREAM_TARGET_UNLOCATABLE"),
+                                QStringLiteral("Step-1 target '%1' missed 3 consecutive times after recovery; fast-blocking remaining same-root dynamic cases")
+                                    .arg(rootKey));
+                        }
+                    }
+                }
             }
         }
         dismissTransientPopups(2);
+        restoreBaselineGeometryIfDrifted();
     }
 
     // Export executed dynamic cases as LOW-constrained replay profile if requested

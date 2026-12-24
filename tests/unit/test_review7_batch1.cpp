@@ -922,17 +922,15 @@ private slots:
             // verify the prompt/expectedCode by capturing what probeVisionCapability returns when transport answers wrong vs right.
             tr->codeResolver = [&](const QByteArray &pngBytes) -> QString {
                 const QImage img = QImage::fromData(pngBytes, "PNG");
-                if (img.width() != 64 || img.height() != 64) return QStringLiteral("BAD_SIZE");
-                // Read exact expected digits from PNG text chunk metadata "wv_probe_test_oracle" ONLY in unit test?
-                // Even better: check img.size() == 64x64 and non-blank, and return wrong digits in Case 2 below!
+                if (img.width() != 256 || img.height() != 96) return QStringLiteral("BAD_SIZE");
                 return img.text(QStringLiteral("wv_probe_code"));
             };
             const wv::VisionProbeResult vrOk = gw.probeVisionCapability();
             QCOMPARE(tr->visionCalls, 1);
             const QImage sentImg = QImage::fromData(tr->lastImageBytes, "PNG");
             QVERIFY2(!sentImg.isNull(), "Active vision probe did not send a valid PNG");
-            QCOMPARE(sentImg.width(), 64);
-            QCOMPARE(sentImg.height(), 64);
+            QCOMPARE(sentImg.width(), 256);
+            QCOMPARE(sentImg.height(), 96);
             QVERIFY2(vrOk.supported, qPrintable(vrOk.detail));
             QCOMPARE(vrOk.status, QStringLiteral("PROBED_SUPPORTED"));
             QCOMPARE(vrOk.model, QStringLiteral("deepseek-flash"));

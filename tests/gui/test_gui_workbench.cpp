@@ -45,6 +45,7 @@ private slots:
     void testReview7Batch3_RunDocumentAndHistoricalReportLoading();
     void testM3_SideBySideDiffAndWindowsReplayPanel();
     void testHybridTutorialDocVideoControlsAndStudio();
+    void testPersistentResultsPreservedUntilClearOrNextRun();
 };
 
 void TestGuiWorkbench::testBilingualHotSwitching() {
@@ -1316,6 +1317,129 @@ void TestGuiWorkbench::testHybridTutorialDocVideoControlsAndStudio() {
     QCOMPARE(studio->tutorialVideos().size(), 2);
     QCOMPARE(studio->tutorialFiles().size(), 1); // paired 1_intro.srt deduplicated!
     studio->clearTutorialSources();
+    qunsetenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG");
+}
+
+void TestGuiWorkbench::testPersistentResultsPreservedUntilClearOrNextRun() {
+    qputenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG", "1");
+    const QString sourceDir = QStringLiteral(WV_SOURCE_DIR);
+    const QString buildDir = QStringLiteral(WV_BUILD_DIR);
+    const QString profilesDir = sourceDir + QStringLiteral("/profiles");
+
+    QTemporaryDir td;
+    QVERIFY(td.isValid());
+    const QString uiStateIni = td.filePath(QStringLiteral("ui_state.ini"));
+    const QString reportsRoot = td.filePath(QStringLiteral("reports"));
+    const QString repDir = reportsRoot + QStringLiteral("/photoshop_run_001");
+    QVERIFY(QDir().mkpath(repDir));
+
+    // Publish a real Schema 0.3 report on disk
+    wv::RunResult r;
+    r.schemaVersion = QStringLiteral("0.3");
+    r.runId = QStringLiteral("photoshop_run_001");
+    r.appName = QStringLiteral("Adobe Photoshop CS6");
+    r.appVersion = QStringLiteral("CS6");
+    r.entryId = QStringLiteral("photoshop");
+    r.intensity = wv::Intensity::High;
+    r.plan.appProfile = QStringLiteral("PROFILE_MEDIA_GRAPHICS");
+    r.plan.lifecycle = wv::LifecycleType::Gui;
+    for (int i = 1; i <= 5; ++i) {
+        wv::TestCaseSpec sp;
+        sp.caseId = QStringLiteral("TC-PS-%1").arg(i);
+        sp.name = QStringLiteral("Photoshop 用例 %1").arg(i);
+        sp.category = wv::CategoryId::Interaction;
+        sp.severity = wv::Severity::P1;
+        r.plan.cases.append(sp);
+
+        wv::CaseResult cr;
+        cr.caseId = sp.caseId;
+        cr.name = sp.name;
+        cr.category = sp.category;
+        cr.severity = sp.severity;
+        cr.status = wv::CaseStatus::Pass;
+        cr.dispatchStatus = wv::DispatchStatus::Dispatched;
+        cr.verificationStatus = wv::VerificationStatus::Verified;
+        cr.assertionsPassed = 1;
+        cr.businessAssertionVerified = true;
+        r.cases.append(cr);
+    }
+    r.summary = wv::ResultAggregator::aggregate(r);
+    QString pubErr;
+    QVERIFY2(wv::ReportWriter::publish(repDir, r, &pubErr), qPrintable(pubErr));
+
+    // 1. Apply outcome in Window 1 -> displayed, Clear button enabled, persisted to INI
+    wv::MainWindow win1(profilesDir);
+    win1.setReportBaseDirForTesting(reportsRoot);
+    win1.setUiStateFileForTesting(uiStateIni);
+    wv::RunOutcome out;
+    out.reportDir = repDir;
+    out.published = true;
+    out.result = r;
+    win1.applyRunOutcome(out);
+    QVERIFY(win1.hasActiveOutcome());
+    QVERIFY(win1.clearResultsButton() && win1.clearResultsButton()->isEnabled());
+    QCOMPARE(win1.caseTreeModel()->totalCaseCount(), 5);
+    QVERIFY(win1.reportViewText().contains(QStringLiteral("Adobe Photoshop CS6")));
+
+    // 2. Switching intensity/AI or statically analyzing a next deb WITHOUT clearing or starting
+    //    MUST preserve the previously displayed Photoshop test results!
+    win1.setSelectedIntensity(wv::Intensity::Low);
+    win1.setAiModeEnabled(false);
+    QVERIFY(win1.hasActiveOutcome());
+    QCOMPARE(win1.caseTreeModel()->totalCaseCount(), 5);
+
+    const QString debPath = buildDir + QStringLiteral("/gui-debs/wv-fixture-gui_default_1.0.0_amd64.deb");
+    if (QFileInfo(debPath).isFile()) {
+        QString aErr;
+        QVERIFY2(win1.analyzeInputPath(debPath, &aErr), qPrintable(aErr));
+        // Previous Photoshop results MUST remain displayed while Start button is enabled for next app!
+        QVERIFY(win1.hasActiveOutcome());
+        QCOMPARE(win1.caseTreeModel()->totalCaseCount(), 5);
+        QVERIFY(win1.reportViewText().contains(QStringLiteral("Adobe Photoshop CS6")));
+        QVERIFY(win1.startButton()->isEnabled());
+    }
+
+    // 3. Simulated app restart: Window 2 restores last persisted results automatically!
+    wv::MainWindow win2(profilesDir);
+    win2.setReportBaseDirForTesting(reportsRoot);
+    win2.setUiStateFileForTesting(uiStateIni);
+    QVERIFY(win2.restorePersistedLastResult());
+    QVERIFY(win2.hasActiveOutcome());
+    QCOMPARE(win2.runDocument().sourceDir, repDir);
+    QCOMPARE(win2.caseTreeModel()->totalCaseCount(), 5);
+    QVERIFY(win2.reportViewText().contains(QStringLiteral("Adobe Photoshop CS6")));
+    QVERIFY(win2.clearResultsButton()->isEnabled());
+
+    // 4a. Clicking "清空结果" and cancelling the confirmation popup MUST keep all results intact!
+    int confirmPrompts = 0;
+    win2.setConfirmClearCallbackForTesting([&]() {
+        ++confirmPrompts;
+        return false;
+    });
+    win2.clearResultsButton()->click();
+    QCOMPARE(confirmPrompts, 1);
+    QVERIFY(win2.hasActiveOutcome());
+    QVERIFY(win2.clearResultsButton()->isEnabled());
+    QCOMPARE(win2.caseTreeModel()->totalCaseCount(), 5);
+
+    // 4b. Clicking "清空结果" and confirming the popup -> cleared immediately AND stays cleared on next restart!
+    win2.setConfirmClearCallbackForTesting([&]() {
+        ++confirmPrompts;
+        return true;
+    });
+    win2.clearResultsButton()->click();
+    QCOMPARE(confirmPrompts, 2);
+    QVERIFY(!win2.hasActiveOutcome());
+    QVERIFY(!win2.clearResultsButton()->isEnabled());
+    QCOMPARE(win2.caseTreeModel()->totalCaseCount(), 0);
+
+    wv::MainWindow win3(profilesDir);
+    win3.setReportBaseDirForTesting(reportsRoot);
+    win3.setUiStateFileForTesting(uiStateIni);
+    QVERIFY(!win3.restorePersistedLastResult());
+    QVERIFY(!win3.hasActiveOutcome());
+    QCOMPARE(win3.caseTreeModel()->totalCaseCount(), 0);
+
     qunsetenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG");
 }
 

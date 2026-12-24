@@ -422,7 +422,7 @@ WineCrashObservation StateKeeper::detectWineCrash(const QList<WindowInfo> &windo
 bool StateKeeper::isSaveChangesDialogWindow(const WindowInfo &w, const QString &visibleText) {
     const QString combined = w.title + QLatin1Char('\n') + visibleText;
     static const QRegularExpression kSavePromptRx(
-        QStringLiteral(R"((是否保存|保存更改|要保存对|保存对.+的更改|不保存|Save changes|Do you want to save|Want to save your changes|Don't Save))"),
+        QStringLiteral(R"((是否保存|保存更改|要保存对|保存对.+的更改|不保存|是否存储|存储更改|要存储对|存储对.+的更改|退出之前.{0,12}(保存|存储|存)|退出之前.+更改|的更改吗|Save changes|Do you want to save|Want to save your changes|Save changes to .+ before closing|Don't Save))"),
         QRegularExpression::CaseInsensitiveOption);
     return kSavePromptRx.match(combined).hasMatch();
 }

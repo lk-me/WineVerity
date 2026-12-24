@@ -5,6 +5,14 @@
   "description": "适用于音视频播放器、图像/CAD 阅览与 DirectX/OpenGL/Vulkan 图形应用",
   "default_lifecycle": "GUI",
   "login_gate_hint": "NONE",
+  "thresholds": {
+    "ready_timeout_ms": 90000,
+    "cross_arch_ready_timeout_ms": 150000,
+    "stable_window_ms": 3000,
+    "max_auto_relaunch": 2,
+    "min_main_width": 420,
+    "min_main_height": 260
+  },
   "match_rules": {
     "desktop_categories": ["AudioVideo", "Audio", "Video", "Graphics"],
     "exe_keywords": ["vlc", "potplayer", "mpv", "foobar", "obs", "blender", "cad", "photoshop", "gimp", "krita"],

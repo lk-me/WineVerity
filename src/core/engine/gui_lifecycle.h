@@ -14,6 +14,7 @@ class GuiLifecycle {
 public:
     static bool isWineInfraWindow(const WindowInfo &w, const QSet<qint64> &wineInfraPids);
     static bool isSplashWindow(const WindowInfo &w);
+    static bool isLoadingSplashFrame(const QImage &frame, const QString &ocrTextOverride = QString());
     static bool isLoginDialogWindow(const WindowInfo &w);
     static bool isOfficeRecoveryDialog(const WindowInfo &w);
 

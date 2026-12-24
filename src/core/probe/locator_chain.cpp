@@ -58,10 +58,11 @@ QList<ControlNode> runTesseractOnWindowFrame(const QImage &frame, const QPoint &
     const QString winHex = QStringLiteral("0x%1").arg(winId, 0, 16);
 
     auto ocrCrop = [&](const QImage &crop, double scale, const QPoint &subOrigin) -> QList<ControlNode> {
+        const QImage ocrInput = ControlTreeSnapshot::preprocessImageForOcr(crop);
         QByteArray png;
         QBuffer buf(&png);
         buf.open(QIODevice::WriteOnly);
-        if (!crop.save(&buf, "PNG") || png.isEmpty()) return {};
+        if (!ocrInput.save(&buf, "PNG") || png.isEmpty()) return {};
         QProcess tp;
         tp.start(tessBin, {QStringLiteral("stdin"), QStringLiteral("stdout"),
                            QStringLiteral("-l"), langs,
@@ -108,6 +109,69 @@ QList<ControlNode> runTesseractOnWindowFrame(const QImage &frame, const QPoint &
         }
     }
     return all;
+}
+
+QString normalizeUiLabelForMatch(const QString &raw) {
+    QString s = ControlTreeSnapshot::stripMenuMnemonic(raw);
+    while (s.endsWith(QLatin1Char('.')) || s.endsWith(QChar(0x2026))) {
+        s.chop(1);
+    }
+    return s.trimmed();
+}
+
+QStringList bilingualMenuAliases(const QString &label) {
+    const QString norm = normalizeUiLabelForMatch(label);
+    const QString low = norm.toLower();
+    QStringList out;
+    if (!norm.isEmpty()) out.append(norm);
+
+    static const QList<QStringList> kAliasGroups = {
+        {QStringLiteral("文件"), QStringLiteral("File")},
+        {QStringLiteral("编辑"), QStringLiteral("Edit")},
+        {QStringLiteral("图像"), QStringLiteral("Image")},
+        {QStringLiteral("图层"), QStringLiteral("Layer"), QStringLiteral("Layers")},
+        {QStringLiteral("文字"), QStringLiteral("文本"), QStringLiteral("Type")},
+        {QStringLiteral("选择"), QStringLiteral("Select")},
+        {QStringLiteral("滤镜"), QStringLiteral("Filter")},
+        {QStringLiteral("视图"), QStringLiteral("查看"), QStringLiteral("View")},
+        {QStringLiteral("窗口"), QStringLiteral("Window")},
+        {QStringLiteral("帮助"), QStringLiteral("Help")},
+        {QStringLiteral("开始"), QStringLiteral("Home")},
+        {QStringLiteral("插入"), QStringLiteral("Insert")},
+        {QStringLiteral("页面布局"), QStringLiteral("布局"), QStringLiteral("页面"), QStringLiteral("Layout"), QStringLiteral("Page Layout")},
+        {QStringLiteral("公式"), QStringLiteral("Formulas")},
+        {QStringLiteral("数据"), QStringLiteral("Data")},
+        {QStringLiteral("审阅"), QStringLiteral("Review")},
+        {QStringLiteral("设计"), QStringLiteral("Design")},
+        {QStringLiteral("工具"), QStringLiteral("Tools")},
+        {QStringLiteral("格式"), QStringLiteral("Format")},
+        {QStringLiteral("新建"), QStringLiteral("New")},
+        {QStringLiteral("打开"), QStringLiteral("Open")},
+        {QStringLiteral("打印"), QStringLiteral("Print")},
+        {QStringLiteral("选项"), QStringLiteral("首选项"), QStringLiteral("Options"), QStringLiteral("Preferences")},
+        {QStringLiteral("调整"), QStringLiteral("Adjustments")},
+        {QStringLiteral("历史记录"), QStringLiteral("History")},
+        {QStringLiteral("通道"), QStringLiteral("Channels")},
+        {QStringLiteral("路径"), QStringLiteral("Paths")},
+        {QStringLiteral("颜色"), QStringLiteral("Color")},
+        {QStringLiteral("样式"), QStringLiteral("Styles")},
+        {QStringLiteral("动作"), QStringLiteral("Actions")},
+    };
+    for (const QStringList &grp : kAliasGroups) {
+        bool hit = false;
+        for (const QString &g : grp) {
+            if (g.compare(low, Qt::CaseInsensitive) == 0) {
+                hit = true;
+                break;
+            }
+        }
+        if (hit) {
+            for (const QString &g : grp) {
+                if (!out.contains(g, Qt::CaseInsensitive)) out.append(g);
+            }
+        }
+    }
+    return out;
 }
 
 bool detectKeyTipOcrBadge(const QList<ControlNode> &nodes, const QString &expectedKey) {
@@ -540,10 +604,29 @@ LocatorMatch LocatorChain::locateViaOfflineOcr(const LocatorTarget &target, cons
         return m;
     }
 
+    const QString normWanted = normalizeUiLabelForMatch(wanted);
     QList<ControlNode> exactMatches;
     for (const ControlNode &n : ocrNodes) {
-        if (n.name.trimmed().compare(wanted, Qt::CaseInsensitive) == 0) {
+        const QString normNode = normalizeUiLabelForMatch(n.name);
+        if (n.name.trimmed().compare(wanted, Qt::CaseInsensitive) == 0
+            || (!normWanted.isEmpty() && normNode.compare(normWanted, Qt::CaseInsensitive) == 0)) {
             exactMatches.append(n);
+        }
+    }
+    bool matchedViaAlias = false;
+    if (exactMatches.isEmpty() && !normWanted.isEmpty()) {
+        const QStringList aliases = bilingualMenuAliases(normWanted);
+        for (const QString &al : aliases) {
+            if (al.compare(normWanted, Qt::CaseInsensitive) == 0) continue;
+            for (const ControlNode &n : ocrNodes) {
+                if (normalizeUiLabelForMatch(n.name).compare(al, Qt::CaseInsensitive) == 0) {
+                    exactMatches.append(n);
+                }
+            }
+            if (!exactMatches.isEmpty()) {
+                matchedViaAlias = true;
+                break;
+            }
         }
     }
     if (exactMatches.isEmpty()) {
@@ -569,12 +652,15 @@ LocatorMatch LocatorChain::locateViaOfflineOcr(const LocatorTarget &target, cons
 
     m.ok = true;
     m.verified = true;
-    m.confidence = 0.80;
+    m.confidence = matchedViaAlias ? 0.76 : 0.80;
     m.matchedControl = exactMatches.first();
     m.bounds = exactMatches.first().rect;
     m.clickPoint = exactMatches.first().rect.center();
-    m.detail = QStringLiteral("Located uniquely via offline OCR '%1' at (%2,%3)")
-                   .arg(wanted).arg(m.clickPoint.x()).arg(m.clickPoint.y());
+    m.detail = matchedViaAlias
+        ? QStringLiteral("Located uniquely via offline OCR bilingual alias '%1' -> '%2' at (%3,%4)")
+              .arg(wanted, exactMatches.first().name).arg(m.clickPoint.x()).arg(m.clickPoint.y())
+        : QStringLiteral("Located uniquely via offline OCR '%1' at (%2,%3)")
+              .arg(wanted).arg(m.clickPoint.x()).arg(m.clickPoint.y());
     return m;
 }
 
@@ -845,11 +931,7 @@ LocatorMatch LocatorChain::locate(const LocatorTarget &target, const LocatorCont
             ? target.targetName.trimmed()
             : target.targetPath.section(QLatin1Char('>'), -1).trimmed();
         if (!parentSeg.isEmpty() && !leafSeg.isEmpty() && parentSeg.compare(leafSeg, Qt::CaseInsensitive) != 0) {
-            QStringList parentCandidates{parentSeg};
-            if (parentSeg == QStringLiteral("页面布局")) parentCandidates.append(QStringLiteral("页面"));
-            else if (parentSeg == QStringLiteral("布局")) parentCandidates.append(QStringLiteral("页面"));
-            else if (parentSeg == QStringLiteral("页面")) parentCandidates.append(QStringLiteral("页面布局"));
-            else if (parentSeg == QStringLiteral("文件")) parentCandidates.append(QStringLiteral("File"));
+            const QStringList parentCandidates = bilingualMenuAliases(parentSeg);
 
             // Find parent tab via ControlTree -> Top-Ribbon OCR -> VisionSoM
             QPoint parentClickPt;
@@ -871,7 +953,7 @@ LocatorMatch LocatorChain::locate(const LocatorTarget &target, const LocatorCont
                 QList<ControlNode> anyHits;
                 for (const ControlNode &n : freshOcr) {
                     if (n.destructive || n.sensitive || !n.rect.isValid()) continue;
-                    if (n.name.trimmed().compare(cand, Qt::CaseInsensitive) == 0) {
+                    if (normalizeUiLabelForMatch(n.name).compare(cand, Qt::CaseInsensitive) == 0) {
                         anyHits.append(n);
                         if (n.rect.top() <= topRibbonMaxY) topTabHits.append(n);
                     }

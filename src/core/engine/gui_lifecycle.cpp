@@ -3,10 +3,15 @@
 #include "ai/privacy_guard.h"
 #include "engine/lifecycle_strategy.h"
 #include "engine/state_keeper.h"
+#include "probe/control_probe.h"
 
+#include <QBuffer>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QStandardPaths>
 #include <QThread>
 
 #include <algorithm>
@@ -148,6 +153,101 @@ bool GuiLifecycle::isSplashWindow(const WindowInfo &w) {
             || t.contains(QLatin1String("initializing"))
             || t.contains(QLatin1String("launching"))
             || t.contains(QLatin1String("splash")))) {
+        return true;
+    }
+    return false;
+}
+
+bool GuiLifecycle::isLoadingSplashFrame(const QImage &frame, const QString &ocrTextOverride) {
+    static const QRegularExpression kSplashOcrRx(
+        QStringLiteral(R"((正在读取|正在初始化|正在载入|正在加载|正在启动|读取首选项|初始化面板|正在扫描插件|Reading Preferences|Initializing|Loading plug-?ins|Starting up|Splash Screen))"),
+        QRegularExpression::CaseInsensitiveOption);
+    // Secondary splash signature ONLY valid when the window ALSO has a heavy shaped pure-black border (>=70%):
+    // catches Adobe/commercial splash art whose tiny status line transiently failed OCR while copyright/credits remain crisp!
+    static const QRegularExpression kShapedSplashCreditsRx(
+        QStringLiteral(R"((All rights reserved|©\s*19\d\d|©\s*20\d\d|199\d[-–]20\d\d|Adobe.{0,24}Extended|Thomas Knoll))"),
+        QRegularExpression::CaseInsensitiveOption);
+
+    if (!ocrTextOverride.trimmed().isEmpty()) {
+        return kSplashOcrRx.match(ocrTextOverride).hasMatch();
+    }
+    if (frame.isNull() || frame.width() < 200 || frame.height() < 150) {
+        return false;
+    }
+
+    // Fast pure-pixel gate: shaped / borderless splash windows (e.g. Adobe Photoshop CS6 848x716)
+    // render over pure-black transparent outer corners/margins (>= 45% outer 10% ring pure black).
+    // Normal workspace windows fail this check in < 1 ms with zero OCR overhead!
+    const QImage rgb = frame.convertToFormat(QImage::Format_RGB32);
+    const int w = rgb.width();
+    const int h = rgb.height();
+    const int marginX = std::max(8, w / 10);
+    const int marginY = std::max(8, h / 10);
+    int borderSamples = 0;
+    int blackSamples = 0;
+    for (int y = 0; y < h; y += 4) {
+        const QRgb *line = reinterpret_cast<const QRgb *>(rgb.constScanLine(y));
+        const bool inVertBorder = (y < marginY || y >= h - marginY);
+        for (int x = 0; x < w; x += 4) {
+            if (!inVertBorder && x >= marginX && x < w - marginX) continue;
+            const QRgb px = line[x];
+            ++borderSamples;
+            if (qRed(px) < 12 && qGreen(px) < 12 && qBlue(px) < 12) {
+                ++blackSamples;
+            }
+        }
+    }
+    if (borderSamples <= 0 || (blackSamples * 100) < (borderSamples * 45)) {
+        return false;
+    }
+    const bool heavyShapedBorder = ((blackSamples * 100) >= (borderSamples * 70));
+
+    const QString tessBin = QStandardPaths::findExecutable(QStringLiteral("tesseract"));
+    if (tessBin.isEmpty()) return false;
+
+    // Inspect central splash text region (20%..80% X, 20%..82% Y) at 2x dark-theme preprocessed grayscale
+    const QRect roi(w / 5, h / 5, std::max(64, (w * 3) / 5), std::max(48, (h * 62) / 100));
+    const QImage crop = rgb.copy(roi.intersected(rgb.rect()));
+    const QImage scaled = crop.scaled(crop.width() * 2, crop.height() * 2,
+                                      Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    const QImage prep = ControlTreeSnapshot::preprocessImageForOcr(scaled);
+    QByteArray pngBytes;
+    QBuffer buf(&pngBytes);
+    buf.open(QIODevice::WriteOnly);
+    if (!prep.save(&buf, "PNG") || pngBytes.isEmpty()) return false;
+
+    static QString cachedLangs;
+    static bool langsChecked = false;
+    if (!langsChecked) {
+        langsChecked = true;
+        cachedLangs = QStringLiteral("eng");
+        QProcess lp;
+        lp.start(tessBin, {QStringLiteral("--list-langs")});
+        if (lp.waitForStarted(1500) && lp.waitForFinished(2500)) {
+            const QString out = QString::fromUtf8(lp.readAllStandardOutput() + lp.readAllStandardError());
+            if (out.contains(QLatin1String("chi_sim"), Qt::CaseInsensitive)) {
+                cachedLangs = QStringLiteral("chi_sim+eng");
+            }
+        }
+    }
+
+    QProcess tp;
+    tp.start(tessBin, {QStringLiteral("stdin"), QStringLiteral("stdout"),
+                       QStringLiteral("-l"), cachedLangs,
+                       QStringLiteral("--psm"), QStringLiteral("6")});
+    if (!tp.waitForStarted(1500)) return false;
+    tp.write(pngBytes);
+    tp.closeWriteChannel();
+    if (!tp.waitForFinished(3000) || tp.exitCode() != 0) {
+        tp.kill();
+        tp.waitForFinished(400);
+        return false;
+    }
+    const QString ocrText = QString::fromUtf8(tp.readAllStandardOutput());
+    if (kSplashOcrRx.match(ocrText).hasMatch()) {
+        return true;
+    }
+    if (heavyShapedBorder && kShapedSplashCreditsRx.match(ocrText).hasMatch()) {
         return true;
     }
     return false;
@@ -810,6 +910,8 @@ StepResult GuiLifecycle::assertWindowReady(const StepSpec &step,
     quint64 stableCandidateId = 0;
     QSize stableCandidateSize;
     QElapsedTimer stableTimer;
+    QElapsedTimer splashContentCheckTimer;
+    bool lastSplashFrameDetected = false;
 
     while (true) {
         if (session.isCancelled()) {
@@ -852,6 +954,27 @@ StepResult GuiLifecycle::assertWindowReady(const StepSpec &step,
             lastNonBlank = bestEval.nonBlank;
 
             if (bestEval.nonBlank && bestEval.meetsSize) {
+                // Reject large shaped startup loading splashes (e.g. Adobe Photoshop CS6 848x716 "正在读取首选项...")
+                // when stability checking is enabled so BASE-02 waits for the genuine main workspace window!
+                if (stableWindowMs > 0) {
+                    const bool shouldCheckSplashContent = !splashContentCheckTimer.isValid()
+                        || splashContentCheckTimer.elapsed() >= 1200
+                        || stableCandidateId != best.windowId;
+                    if (shouldCheckSplashContent) {
+                        splashContentCheckTimer.restart();
+                        lastSplashFrameDetected = isLoadingSplashFrame(frame);
+                    }
+                    if (lastSplashFrameDetected) {
+                        session.sawSplashWindow = true;
+                        stableCandidateId = 0;
+                        stableCandidateSize = QSize();
+                        const qint64 rem = session.remainingBudgetMs(deadlineMs);
+                        if (rem <= 0) break;
+                        QThread::msleep(static_cast<unsigned long>(std::min<qint64>(200, rem)));
+                        continue;
+                    }
+                }
+
                 // F3: Continuous stability window check — if window handle changed (splash -> successor)
                 // or geometry jumped substantially (>100px), reset stability timer and follow the successor!
                 const bool sizeJumped = stableCandidateSize.isValid()
@@ -1205,11 +1328,88 @@ StepResult GuiLifecycle::assertCleanExitAndZeroZombies(const StepSpec &step,
             break;
         }
 
-        // Item #4: Before failing GRACEFUL_EXIT_TIMEOUT, inspect mapped windows for a "是否保存更改" / "Save changes"
-        // confirmation dialog caused by our earlier test edits! Screenshot + inspect via StateKeeper non-masking FIRST,
-        // then choose "Don't Save" (Alt+N / Right+Return) and record as EXPECTED_TEST_DIALOG (test-action-induced).
-        if (session.display() && savePromptAttempts < 2 && exitTimer.elapsed() >= 900) {
+        // Item #4: Before failing GRACEFUL_EXIT_TIMEOUT, inspect mapped windows for a "是否保存更改" / "存储...更改" /
+        // "Save changes" confirmation dialog caused by our earlier test edits! Screenshot + inspect dialog body text
+        // via StateKeeper non-masking FIRST, then choose "Don't Save" / "否(N)" and record as EXPECTED_TEST_DIALOG.
+        // Allow up to 8 prompts to cleanly drain multi-document apps (e.g. 5 unsaved Photoshop tabs on exit).
+        if (session.display() && savePromptAttempts < 8 && exitTimer.elapsed() >= 900) {
+            auto extractDialogBodyText = [&](const WindowInfo &dlg, QPoint *dontSaveBtnPtOut) -> QString {
+                if (dontSaveBtnPtOut) *dontSaveBtnPtOut = QPoint();
+                QStringList parts;
+                const QImage dlgImg = session.display()->captureWindow(dlg.windowId);
+                if (dlgImg.isNull() || dlgImg.width() < 120 || dlgImg.height() < 60) {
+                    return {};
+                }
+                const QString tessBin = QStandardPaths::findExecutable(QStringLiteral("tesseract"));
+                if (tessBin.isEmpty()) return {};
+                const QImage scaled = dlgImg.scaled(dlgImg.width() * 2, dlgImg.height() * 2,
+                                                    Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                const QImage prep = ControlTreeSnapshot::preprocessImageForOcr(scaled);
+                QByteArray pngBytes;
+                QBuffer buf(&pngBytes);
+                buf.open(QIODevice::WriteOnly);
+                if (!prep.save(&buf, "PNG") || pngBytes.isEmpty()) return {};
+
+                static QString cachedDlgLangs;
+                static bool dlgLangChecked = false;
+                if (!dlgLangChecked) {
+                    dlgLangChecked = true;
+                    cachedDlgLangs = QStringLiteral("eng");
+                    QProcess lp;
+                    lp.start(tessBin, {QStringLiteral("--list-langs")});
+                    if (lp.waitForStarted(1500) && lp.waitForFinished(2500)) {
+                        const QString out = QString::fromUtf8(lp.readAllStandardOutput() + lp.readAllStandardError());
+                        if (out.contains(QLatin1String("chi_sim"), Qt::CaseInsensitive)) {
+                            cachedDlgLangs = QStringLiteral("chi_sim+eng");
+                        }
+                    }
+                }
+                // Use --psm 6 (uniform block of text) which reads compact MessageBox sentences far more accurately than --psm 11
+                QProcess tp;
+                tp.start(tessBin, {QStringLiteral("stdin"), QStringLiteral("stdout"),
+                                   QStringLiteral("-l"), cachedDlgLangs,
+                                   QStringLiteral("--psm"), QStringLiteral("6"),
+                                   QStringLiteral("tsv")});
+                if (!tp.waitForStarted(1500)) return {};
+                tp.write(pngBytes);
+                tp.closeWriteChannel();
+                if (!tp.waitForFinished(3000) || tp.exitCode() != 0) {
+                    tp.kill();
+                    tp.waitForFinished(400);
+                    return {};
+                }
+                const QByteArray tsv = tp.readAllStandardOutput();
+                const QList<ControlNode> nodes = ControlTreeSnapshot::parseTesseractTsv(
+                    tsv, QPoint(0, 0), prep.size(), QStringLiteral("0x%1").arg(dlg.windowId, 0, 16), 2.0, 0);
+                for (const ControlNode &n : nodes) {
+                    if (!n.name.isEmpty()) parts.append(n.name);
+                    if (dontSaveBtnPtOut && dontSaveBtnPtOut->isNull()) {
+                        const QString nm = ControlTreeSnapshot::stripMenuMnemonic(n.name).trimmed();
+                        if (nm == QStringLiteral("否") || nm == QStringLiteral("不保存")
+                            || nm == QStringLiteral("不存储")
+                            || nm.compare(QLatin1String("No"), Qt::CaseInsensitive) == 0
+                            || nm.compare(QLatin1String("Don't Save"), Qt::CaseInsensitive) == 0) {
+                            const int gx = dlg.geometry.left() + n.rect.center().x() / 2;
+                            const int gy = dlg.geometry.top() + n.rect.center().y() / 2;
+                            if (dlg.geometry.contains(gx, gy)) {
+                                *dontSaveBtnPtOut = QPoint(gx, gy);
+                            }
+                        }
+                    }
+                }
+                for (const QByteArray &rawLn : tsv.split('\n')) {
+                    const QList<QByteArray> cols = rawLn.trimmed().split('\t');
+                    if (cols.size() >= 12 && cols[0].toInt() == 5) {
+                        const QString wtxt = QString::fromUtf8(cols[11]).trimmed();
+                        if (!wtxt.isEmpty()) parts.append(wtxt);
+                    }
+                }
+                return parts.join(QString());
+            };
+
             WindowInfo saveDlg;
+            QString saveDlgVisibleText;
+            QPoint saveDlgDontSavePt;
             bool foundSaveDlg = false;
             for (const WindowInfo &w : curWins) {
                 if (StateKeeper::isWineCrashDialogWindow(w)) {
@@ -1219,18 +1419,32 @@ StepResult GuiLifecycle::assertCleanExitAndZeroZombies(const StepSpec &step,
                 }
                 if (StateKeeper::isSaveChangesDialogWindow(w)) {
                     saveDlg = w;
+                    saveDlgVisibleText = w.title;
                     foundSaveDlg = true;
                     break;
                 }
-                // Secondary smaller modal dialog spawned after graceful exit request on Office/WPS
+                // Secondary smaller modal dialog spawned after graceful exit request on ANY desktop app
                 if (w.windowId != session.mainWindow.windowId
-                    && w.geometry.isValid() && w.geometry.width() >= 200 && w.geometry.width() <= 720
-                    && w.geometry.height() >= 90 && w.geometry.height() <= 420) {
+                    && w.geometry.isValid() && w.geometry.width() >= 180 && w.geometry.width() <= 760
+                    && w.geometry.height() >= 80 && w.geometry.height() <= 440) {
                     const QString tLow = w.title.toLower();
                     if (tLow.contains(QLatin1String("excel")) || tLow.contains(QLatin1String("word"))
                         || tLow.contains(QLatin1String("powerpoint")) || tLow.contains(QLatin1String("wps"))
-                        || tLow.contains(QLatin1String("save")) || w.title.contains(QStringLiteral("保存"))) {
+                        || tLow.contains(QLatin1String("save")) || w.title.contains(QStringLiteral("保存"))
+                        || w.title.contains(QStringLiteral("存储"))) {
                         saveDlg = w;
+                        saveDlgVisibleText = w.title;
+                        foundSaveDlg = true;
+                        break;
+                    }
+                    // Universal OCR body inspection for dialogs whose title is just the app name
+                    // (e.g. "Adobe Photoshop CS6 Extended" asking "要在退出之前存储对...的更改吗？")
+                    QPoint btnPt;
+                    const QString bodyText = extractDialogBodyText(w, &btnPt);
+                    if (!bodyText.isEmpty() && StateKeeper::isSaveChangesDialogWindow(w, bodyText)) {
+                        saveDlg = w;
+                        saveDlgVisibleText = bodyText;
+                        saveDlgDontSavePt = btnPt;
                         foundSaveDlg = true;
                         break;
                     }
@@ -1246,9 +1460,9 @@ StepResult GuiLifecycle::assertCleanExitAndZeroZombies(const StepSpec &step,
                     ctx.caseEvidence.append(dlgEv);
                 }
                 const DialogObservation dObs = StateKeeper::inspectDialogNonMasking(
-                    saveDlg, saveDlg.title, dlgEv,
+                    saveDlg, saveDlgVisibleText, dlgEv,
                     QStringLiteral("request_graceful_exit"), exitTimer.elapsed(), StateSignatures{});
-                if (dObs.safeToAutoDismiss || StateKeeper::isSaveChangesDialogWindow(saveDlg)) {
+                if (dObs.safeToAutoDismiss || StateKeeper::isSaveChangesDialogWindow(saveDlg, saveDlgVisibleText)) {
                     recorder.recordEvent(
                         QStringLiteral("lifecycle"), ctx.caseId, step.id,
                         QStringLiteral("EXPECTED_TEST_DIALOG"), QStringLiteral("EXPECTED_TEST_DIALOG"),
@@ -1257,9 +1471,14 @@ StepResult GuiLifecycle::assertCleanExitAndZeroZombies(const StepSpec &step,
                         dlgEv);
                     (void)session.display()->activateWindow(saveDlg.windowId);
                     QThread::msleep(120);
-                    if (savePromptAttempts == 1) {
+                    if (!saveDlgDontSavePt.isNull()) {
+                        (void)session.display()->sendClick(saveDlgDontSavePt.x(), saveDlgDontSavePt.y(), 1);
+                    } else if ((savePromptAttempts % 3) == 1) {
                         (void)session.display()->sendKeyCombo(
                             {QStringLiteral("Alt"), QStringLiteral("N")}, saveDlg.windowId, session.options().cancelFlag);
+                    } else if ((savePromptAttempts % 3) == 2) {
+                        (void)session.display()->sendKeyCombo(
+                            {QStringLiteral("N")}, saveDlg.windowId, session.options().cancelFlag);
                     } else {
                         (void)session.display()->sendKeyCombo(
                             {QStringLiteral("Right")}, saveDlg.windowId, session.options().cancelFlag);

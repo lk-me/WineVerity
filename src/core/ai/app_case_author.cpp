@@ -1442,6 +1442,43 @@ QJsonObject AiAuthoringResult::toJson() const {
     return out;
 }
 
+QString AppCaseAuthor::detectUiLanguage(const LiveUiContext &liveUi) {
+    if (!liveUi.available) return {};
+    int cjkItems = 0;
+    int latinItems = 0;
+    auto inspectText = [&](const QString &txt) {
+        const QString t = txt.trimmed();
+        if (t.isEmpty()) return;
+        bool hasCjk = false;
+        bool hasLatin = false;
+        for (const QChar ch : t) {
+            const ushort u = ch.unicode();
+            if ((u >= 0x4E00 && u <= 0x9FFF) || (u >= 0x3400 && u <= 0x4DBF)) {
+                hasCjk = true;
+            } else if ((u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z')) {
+                hasLatin = true;
+            }
+        }
+        if (hasCjk) ++cjkItems;
+        else if (hasLatin && t.size() >= 2) ++latinItems;
+    };
+    for (const QString &lbl : liveUi.visibleLabels) {
+        inspectText(lbl);
+    }
+    const int total = cjkItems + latinItems;
+    if (cjkItems >= 2 || (cjkItems >= 1 && total > 0 && cjkItems * 10 >= total * 3)) {
+        return QStringLiteral("zh-CN");
+    }
+    if (latinItems >= 3 && cjkItems == 0) {
+        return QStringLiteral("en-US");
+    }
+    // Fallback to window title if visibleLabels was empty
+    inspectText(liveUi.windowTitle);
+    if (cjkItems > 0) return QStringLiteral("zh-CN");
+    if (latinItems > 0) return QStringLiteral("en-US");
+    return {};
+}
+
 SoftwareRecognition AppCaseAuthor::classifySoftware(const AppManifest &manifest,
                                                     const CandidateEntry &entry,
                                                     const QString &profileIdHint) {
@@ -1706,6 +1743,7 @@ AiAuthoringResult AppCaseAuthor::authorCasesWithAiDialogue(AiGateway *gateway,
         ? extractBoundKeytipPaths(effectiveKeytipsMap, result.recognition.softwareFamily, 80)
         : QStringList{};
     QString liveUiBanner;
+    const QString detectedUiLang = detectUiLanguage(opts.liveUi);
     if (opts.liveUi.available) {
         QStringList locList;
         if (opts.liveUi.controlTreeUsable) locList.append(QStringLiteral("win32_control_tree"));
@@ -1719,11 +1757,21 @@ AiAuthoringResult AppCaseAuthor::authorCasesWithAiDialogue(AiGateway *gateway,
             liveUiBanner += QStringLiteral("当前界面真实可见控件/选项卡标签（前 45 项）：%1\n")
                 .arg(opts.liveUi.visibleLabels.mid(0, 45).join(QStringLiteral(" | ")));
         }
+        if (detectedUiLang == QLatin1String("zh-CN")) {
+            liveUiBanner += QStringLiteral(
+                "【界面语言强约束：简体中文】实测目标软件界面为简体中文！所有 menu_paths 以及 click 的 target_name / target_path "
+                "必须严格使用与实机一致的简体中文菜单/按钮名称（例如 '文件 > 新建'、'编辑 > 首选项'、'图像 > 调整'、'图层 > 新建'、'滤镜 > 模糊'、'视图 > 缩放'、'窗口 > 图层'），"
+                "严禁输出英文菜单名（如 'File > New'、'Window > Layers'）！\n");
+        } else if (detectedUiLang == QLatin1String("en-US")) {
+            liveUiBanner += QStringLiteral(
+                "[UI Language Constraint: English] The live application UI is English. All menu_paths and click target_name / target_path "
+                "MUST use the exact English menu/button labels shown on screen (do NOT translate them into Chinese).\n");
+        }
     }
     const QString docSystemPrompt = QStringLiteral(
         "You are WineVerity Senior QA Architect. Output ONLY compact valid JSON (keep response concise so it returns fast) with keys:\n"
         "\"product_doc_markdown\" (concise Chinese overview covering main UI tabs, key shortcuts, and Wine compatibility hotspots),\n"
-        "\"modules\" (array of 8-12 module objects, each with: module_id, module_name, category_id [CAT_INTERACTION|CAT_LIFECYCLE|CAT_NETWORK|CAT_SERVICE|CAT_STRESS], summary, sub_features [string array of 6-8 features], menu_paths [ONLY valid top-to-leaf menu paths supported by the app], shortcuts [safe non-closing shortcuts like \"Ctrl+B\"]).\n"
+        "\"modules\" (array of 8-12 module objects, each with: module_id, module_name, category_id [CAT_INTERACTION|CAT_LIFECYCLE|CAT_NETWORK|CAT_SERVICE|CAT_STRESS], summary, sub_features [string array of 6-8 features], menu_paths [ONLY valid top-to-leaf menu paths in the EXACT UI language of the live application], shortcuts [safe non-closing shortcuts like \"Ctrl+B\"]).\n"
         "Do NOT include window-closing shortcuts (Alt+F4/Ctrl+W/Ctrl+Q) or bare Escape.");
 
     const QString docUserPrompt = result.recognition.isKnownMajorApp

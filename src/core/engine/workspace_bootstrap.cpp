@@ -71,8 +71,10 @@ LiveScan scanLiveWorkspace(RunSession &session, RunRecorder &recorder) {
     };
     static const QStringList kClassicMenus = {
         QStringLiteral("文件"), QStringLiteral("编辑"), QStringLiteral("查看"), QStringLiteral("视图"),
+        QStringLiteral("图像"), QStringLiteral("图层"), QStringLiteral("滤镜"), QStringLiteral("窗口"),
         QStringLiteral("工具"), QStringLiteral("帮助"),
-        QStringLiteral("File"), QStringLiteral("Edit"), QStringLiteral("View"),
+        QStringLiteral("File"), QStringLiteral("Edit"), QStringLiteral("Image"), QStringLiteral("Layer"),
+        QStringLiteral("Filter"), QStringLiteral("View"), QStringLiteral("Window"),
         QStringLiteral("Tools"), QStringLiteral("Help"),
     };
     static const QStringList kLoginOverlayMarkers = {

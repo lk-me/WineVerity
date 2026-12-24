@@ -201,6 +201,7 @@ AttributionDecision FailureAttributor::classifyFailure(const QString &reasonCode
     // 2. Item #4: Known FRAMEWORK issues (locator not found, session unobservable, probe/driver faults)
     static const QStringList kFrameworkSignals = {
         QStringLiteral("CLICK_TARGET_NOT_FOUND"),
+        QStringLiteral("UPSTREAM_TARGET_UNLOCATABLE"),
         QStringLiteral("LOCATOR_NOT_FOUND"),
         QStringLiteral("TARGET_NOT_FOUND"),
         QStringLiteral("SESSION_UNOBSERVABLE"),

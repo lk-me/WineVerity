@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QImage>
 #include <QJsonObject>
 #include <QList>
 #include <QRect>
@@ -56,6 +57,8 @@ struct ControlTreeSnapshot {
     QJsonObject toJson() const;
 
     static ControlTreeSnapshot parseJson(const QByteArray &rawJson, QString *errorOut = nullptr);
+    static QImage preprocessImageForOcr(const QImage &src, bool *invertedOut = nullptr);
+    static QString stripMenuMnemonic(const QString &raw);
     static QList<ControlNode> parseTesseractTsv(const QByteArray &tsvBytes,
                                                 const QPoint &windowOrigin,
                                                 const QSize &windowSize,

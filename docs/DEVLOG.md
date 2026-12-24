@@ -536,3 +536,23 @@
 - **验证结果**：
   - 新增 `tests/unit/test_tutorial_ingestor.cpp`（6 组核心回归，含真实 `ffmpeg` 双场景 MP4 抽帧、真 `.docx` 解包、VTT 去重、注入/CAPTCHA/SSRF 拦截、博查/公开文档/缓存/离线降级与 AI/离线编排）及 `test_gui_workbench::testHybridTutorialDocVideoControlsAndStudio`；
   - 全量 **27/27 CTest PASS**、`build/cli-noxcb` 通过、Debian 10 `.deb` 打包门禁通过（`max GLIBC 2.17 <= 2.28`），本机实测 `tutorial-fetch` 同时成功采集 1 份文档 + 1 个真实 MP4 视频（`keyframes=2`, `subtitles=yes`）+ 2 篇在线公开文档（`warnings=[]`），已部署至 `exe-harbor-debian11` 并完成端到端实测验证。
+
+---
+
+### 2026-12-24（深色主题 OCR / 视觉探活 / 动态用例剪枝与缩放复位 / GUI 测试结果持久显示）
+
+针对 Adobe Photoshop CS6 实测 3,619 条用例暴露的定位阻塞、长时无效重试、上下文超限与界面结果不留存问题，完成全链路修复并新增 GUI 结果持久化机制：
+
+- **视觉探活与深色主题离线 OCR 修复**：
+  - `src/core/ai/ai_gateway.cpp`：主动视觉探活合成图由 `64×64` 升级为 `256×96` 高对比大号纯像素数字（无斜杠开口 `0`），并支持单次偶发误读重试一次，消除 `deepseek-flash` 因图太糊误判 `vision_model_available=false` 的问题；
+  - `src/core/probe/control_probe.{h,cpp}` & `src/core/probe/locator_chain.cpp`：新增 `preprocessImageForOcr`（深色背景自动灰度反色 + 2%–98% 分位对比拉伸）与 `stripMenuMnemonic`（精准剥离 `文件(F)`、`选择 S`、`3D(D)` 等 Win32 助记符），防止顶部徽标与菜单合并，并支持离线 OCR 中英文菜单双向别名唯一匹配（严守 R9 消歧与破坏性拦截）。
+- **窗口缩放复位、同前置目标剪枝与生命周期增强**：
+  - `src/core/engine/deep_ui_crawler.cpp` & `src/core/engine/failure_attributor.cpp`：动态抽样执行 `TC-UI-RSZ-*` 后无论成败均恢复主窗口基线尺寸；同一 Step-1 目标连续 `CLICK_TARGET_NOT_FOUND` 3 次且经弹窗/尺寸恢复仍无效时，对后续同前置目标冗余用例诚实快判 `BLOCKED (UPSTREAM_TARGET_UNLOCATABLE)`（归因 `FRAMEWORK`，记录 `root_cause_case`，零伪造 PASS），避免在单一失效入口上空耗数小时；
+  - `src/core/engine/gui_lifecycle.{h,cpp}`、`src/core/engine/state_keeper.cpp`、`profiles/media_graphics.json`：增加异形黑边启动闪屏内容识别与 `PROFILE_MEDIA_GRAPHICS` 稳定性阈值（`ready_timeout_ms=90000`, `stable_window_ms=3000`）；退出确认框改用 `--psm 6` 对话框正文 OCR 与最多 8 轮 `否(N)` 清理，支持 Adobe 中文“存储…更改吗”多标签退出。
+- **AI 语言对齐与超大报告诊断限流**：
+  - `src/core/ai/app_case_author.{h,cpp}` & `src/core/engine/workspace_bootstrap.cpp`：依据实机可见标签自动识别界面语言（`zh-CN`/`en-US`）并向两轮 AI Prompt 注入界面语言强约束；
+  - `src/core/engine/run_finalizer.cpp` & `src/core/ai/ai_gateway.cpp`：`diagnoseFailures` 发送精简故障摘要并设置 32 KB 硬上限，杜绝 3,500+ 用例报告触发超百万 token HTTP 400。
+- **GUI 测试结果持久保存显示与显式清空按钮**：
+  - `src/gui/main_window.{h,cpp}`：新增 `清空结果 / Clear Results` 按钮（点击时弹窗要求用户二次确认，默认焦点在「取消」防误触）与 `results/lastReportDir` + `results/explicitlyCleared` 持久化状态；用户未主动确认清空且未启动下一个程序测试时，切换强度/AI、静态分析下一个安装包乃至重启 WineVerity 均保持显示上次测试结果；点击「开始测试」运行下一个程序或主动确认「清空结果」时才清空替换。
+- **验证结果**：
+  - 新增 `tests/unit/test_dark_ocr_vision_and_pruning.cpp`（7 组专项回归）与 `test_gui_workbench::testPersistentResultsPreservedUntilClearOrNextRun`，全量 **28/28 CTest PASS**、`build/cli-noxcb` 通过、Debian 10 `.deb` 打包门禁通过（`max GLIBC 2.17 <= 2.28`）。

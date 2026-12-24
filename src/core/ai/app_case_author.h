@@ -127,6 +127,9 @@ public:
                                                 const CandidateEntry &entry,
                                                 const QString &profileIdHint = QString());
 
+    // Detects primary live UI language ("zh-CN", "en-US", or "") from observed OCR/Win32 labels.
+    static QString detectUiLanguage(const LiveUiContext &liveUi);
+
     static QList<TestCaseSpec> buildUniversalCasesForUnknownApp(const CandidateEntry &entry,
                                                                 const TestPlan &basePlan,
                                                                 const ActionRegistry &registry,
