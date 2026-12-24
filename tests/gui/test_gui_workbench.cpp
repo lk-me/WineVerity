@@ -47,6 +47,7 @@ private slots:
     void testHybridTutorialDocVideoControlsAndStudio();
     void testPersistentResultsPreservedUntilClearOrNextRun();
     void testRetestCountControlsAndFull3500Toggle();
+    void testManualAnalyzeTriggerLiveProgressAndWakePersistence();
 };
 
 void TestGuiWorkbench::testBilingualHotSwitching() {
@@ -56,7 +57,7 @@ void TestGuiWorkbench::testBilingualHotSwitching() {
 
     QVERIFY(win.windowTitle().contains(QStringLiteral("自动化验证工作台")));
     QCOMPARE(win.startButtonText(), QStringLiteral("开始测试"));
-    QCOMPARE(win.analyzeButtonText(), QStringLiteral("静态分析"));
+    QCOMPARE(win.analyzeButtonText(), QStringLiteral("开始分析"));
     QCOMPARE(win.caseTreeModel()->headerData(wv::CaseTreeModel::ColSeverity, Qt::Horizontal).toString(),
              QStringLiteral("严重程度"));
 
@@ -64,7 +65,7 @@ void TestGuiWorkbench::testBilingualHotSwitching() {
     wv::I18n::instance().setLanguage(wv::UiLanguage::EnUS);
     QVERIFY(win.windowTitle().contains(QStringLiteral("Verification Workbench")));
     QCOMPARE(win.startButtonText(), QStringLiteral("Start Test"));
-    QCOMPARE(win.analyzeButtonText(), QStringLiteral("Analyze"));
+    QCOMPARE(win.analyzeButtonText(), QStringLiteral("Start Analysis"));
     QCOMPARE(win.caseTreeModel()->headerData(wv::CaseTreeModel::ColSeverity, Qt::Horizontal).toString(),
              QStringLiteral("Severity"));
     QCOMPARE(wv::I18n::instance().severityName(wv::Severity::P0), QStringLiteral("P0 Blocker"));
@@ -1651,6 +1652,117 @@ void TestGuiWorkbench::testRetestCountControlsAndFull3500Toggle() {
     QVERIFY(!win.full3500RetestCheckBox()->isChecked());
     QCOMPARE(win.retestCountSpinBox()->value(), 130);
     QCOMPARE(win.aiConfig().maxExecDynamicCases, 130);
+
+    // 7. Startup safety: even if saved ai_config.json had max_exec_dynamic_cases=3500,
+    //    a fresh MainWindow launch MUST default Full 3500 Retest to UNCHECKED (30 cases)!
+    {
+        wv::AiConfig saved3500 = wv::AiConfig::fromProviderPreset(QStringLiteral("deepseek"));
+        saved3500.maxExecDynamicCases = 3500;
+        QVERIFY(wv::AiConfig::saveToFile(aiCfgPath, saved3500));
+
+        wv::MainWindow freshWin(profilesDir);
+        freshWin.loadStartupAiConfigForTesting(aiCfgPath);
+        freshWin.setAiModeEnabled(true);
+        freshWin.setSelectedIntensity(wv::Intensity::High);
+        QVERIFY(!freshWin.full3500RetestCheckBox()->isChecked());
+        QCOMPARE(freshWin.retestCountSpinBox()->value(), 30);
+        QCOMPARE(freshWin.aiConfig().maxExecDynamicCases, 30);
+    }
+
+    qunsetenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG");
+}
+
+void TestGuiWorkbench::testManualAnalyzeTriggerLiveProgressAndWakePersistence() {
+    qputenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG", "1");
+    const QString sourceDir = QStringLiteral(WV_SOURCE_DIR);
+    const QString buildDir = QStringLiteral(WV_BUILD_DIR);
+    const QString profilesDir = sourceDir + QStringLiteral("/profiles");
+    const QString debPath = buildDir + QStringLiteral("/gui-debs/wv-fixture-gui_default_1.0.0_amd64.deb");
+    QVERIFY2(QFileInfo(debPath).isFile(), qPrintable(debPath));
+
+    wv::I18n::instance().setLanguage(wv::UiLanguage::ZhCN);
+    wv::MainWindow win(profilesDir);
+    win.resize(1280, 800);
+    win.show();
+    QApplication::processEvents();
+
+    // 1. Selecting a file path MUST NOT auto-analyze; user must click "开始分析" first!
+    win.selectInputPathWithoutAnalyzing(debPath);
+    QCOMPARE(win.inputLineEdit()->text(), debPath);
+    QVERIFY2(!win.isAnalyzingTask(), "Selecting a file must NOT auto-start static analysis!");
+    QVERIFY2(!win.startButton()->isEnabled(), "Start Test must remain disabled until user clicks Start Analysis!");
+    QCOMPARE(win.entryComboCount(), 0);
+
+    // Clicking "开始分析" triggers async analysis and enables Start Test once finished
+    QTest::mouseClick(win.analyzeButton(), Qt::LeftButton);
+    QVERIFY(win.isAnalyzingTask());
+    QTRY_VERIFY_WITH_TIMEOUT(!win.isAnalyzingTask(), 15000);
+    QCOMPARE(win.entryComboCount(), 1);
+    QVERIFY(win.startButton()->isEnabled());
+
+    // 2. Live progress tracking: Stage-2 plan update + case start ("执行中...") + case finish
+    //    must update CaseTreeModel, scroll/select active row, and update summary banner & detail pane!
+    const quint64 gen = win.activeRunGeneration();
+    wv::TestCaseSpec dynCase;
+    dynCase.caseId = QStringLiteral("TC-LIVE-001");
+    dynCase.name = QStringLiteral("实时进度验证用例");
+    dynCase.category = wv::CategoryId::Interaction;
+    dynCase.severity = wv::Severity::P1;
+    dynCase.source = wv::CaseSource::AiPlanned;
+
+    QVERIFY(win.applyPlanUpdateForGeneration(gen, {dynCase}));
+    QVERIFY(win.caseTreeModel()->indexForCaseId(dynCase.caseId).isValid());
+
+    QVERIFY(win.applyCaseStartForGeneration(gen, dynCase));
+    const QModelIndex runIdx = win.caseTreeModel()->indexForCaseId(dynCase.caseId);
+    QVERIFY(runIdx.isValid());
+    QVERIFY(runIdx.data(wv::CaseTreeModel::RoleRunning).toBool());
+    QCOMPARE(runIdx.sibling(runIdx.row(), wv::CaseTreeModel::ColStatus).data().toString(),
+             QStringLiteral("执行中..."));
+
+    wv::CaseResult doneCr;
+    doneCr.caseId = dynCase.caseId;
+    doneCr.name = dynCase.name;
+    doneCr.category = dynCase.category;
+    doneCr.severity = dynCase.severity;
+    doneCr.source = dynCase.source;
+    doneCr.status = wv::CaseStatus::Pass;
+    doneCr.durationMs = 345;
+    doneCr.assertionsPassed = 1;
+    doneCr.detail = QStringLiteral("Live verified!");
+    QVERIFY(win.applyCaseUpdateForGeneration(gen, doneCr));
+    const QModelIndex finIdx = win.caseTreeModel()->indexForCaseId(dynCase.caseId);
+    QVERIFY(!finIdx.data(wv::CaseTreeModel::RoleRunning).toBool());
+    QVERIFY(finIdx.data(wv::CaseTreeModel::RoleExecuted).toBool());
+
+    // 3. VM wake / display layout resilience:
+    //    No AppleCard may attach QGraphicsDropShadowEffect (causes Qt5 X11/VMware blanking on wake!),
+    //    and simulated WindowActivate / Resize / forceRefreshAfterWakeOrLayout preserves all rows & details!
+    for (wv::AppleCard *card : win.findChildren<wv::AppleCard *>()) {
+        QVERIFY2(card->graphicsEffect() == nullptr,
+                 "AppleCard must not attach QGraphicsDropShadowEffect (blanks QTreeView on VMware/X11 wake)!");
+    }
+    wv::RunOutcome out;
+    out.published = true;
+    out.reportDir = QStringLiteral("/tmp/mock_wake_report");
+    out.result.runId = QStringLiteral("wake-test-001");
+    out.result.appName = QStringLiteral("Adobe Photoshop CS6");
+    out.result.cases = {doneCr};
+    out.result.summary = wv::ResultAggregator::aggregate(out.result);
+    win.applyRunOutcome(out);
+    QCOMPARE(win.caseTreeModel()->totalCaseCount(), 1);
+    QVERIFY2(win.caseDetailText().contains(QStringLiteral("TC-LIVE-001")), qPrintable(win.caseDetailText()));
+
+    // Simulate VM wake layout changes + activation events
+    win.resize(1366, 768);
+    QEvent actEv(QEvent::ActivationChange);
+    QApplication::sendEvent(&win, &actEv);
+    win.forceRefreshAfterWakeOrLayout();
+    QApplication::processEvents();
+    QCOMPARE(win.caseTreeModel()->totalCaseCount(), 1);
+    QVERIFY(win.hasActiveOutcome());
+    QVERIFY(win.caseTreeView()->isVisible());
+    QVERIFY2(win.caseDetailText().contains(QStringLiteral("TC-LIVE-001")), qPrintable(win.caseDetailText()));
 
     qunsetenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG");
 }

@@ -19,19 +19,21 @@ AppleCard::AppleCard(QWidget *parent)
     : QFrame(parent) {
     setObjectName(QStringLiteral("AppleCard"));
     setFrameShape(QFrame::NoFrame);
-    AppleTheme::applyCardElevation(this, AppleTheme::instance().appearance(), 20, 4);
+    // NOTE: Intentionally avoid QGraphicsDropShadowEffect on container cards wrapping QTreeView /
+    // QPlainTextEdit / QTextBrowser. On Linux X11 + VMware/QXL/VirtualBox, VM suspend/wake or
+    // XRandR layout transitions invalidate Qt5's offscreen QGraphicsEffect pixmap cache and can
+    // blank out child scroll views. Instead, paint crisp hairline + bottom elevation directly.
     connect(&AppleTheme::instance(), &AppleTheme::appearanceChanged,
             this, &AppleCard::onAppearanceChanged);
 }
 
-void AppleCard::onAppearanceChanged(AppleAppearance mode) {
-    AppleTheme::applyCardElevation(this, mode, 20, 4);
+void AppleCard::onAppearanceChanged(AppleAppearance) {
     update();
 }
 
 void AppleCard::paintEvent(QPaintEvent *event) {
     QFrame::paintEvent(event);
-    // Paint subtle macOS top specular glass highlight along the upper inner edge
+    // Paint subtle macOS top specular highlight & crisp bottom elevation rim without offscreen effect cache
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
     const bool dark = AppleTheme::instance().isDark();
@@ -42,6 +44,14 @@ void AppleCard::paintEvent(QPaintEvent *event) {
     spec.setColorAt(1.0, QColor(255, 255, 255, 0));
     p.setPen(QPen(QBrush(spec), 1.0));
     p.drawLine(QPointF(16.0, 1.5), QPointF(std::max(16.0, width() - 16.0), 1.5));
+
+    QLinearGradient bottomRim(0, height() - 1, width(), height() - 1);
+    bottomRim.setColorAt(0.0, QColor(0, 0, 0, 0));
+    bottomRim.setColorAt(0.15, QColor(0, 0, 0, dark ? 70 : 18));
+    bottomRim.setColorAt(0.85, QColor(0, 0, 0, dark ? 70 : 18));
+    bottomRim.setColorAt(1.0, QColor(0, 0, 0, 0));
+    p.setPen(QPen(QBrush(bottomRim), 1.0));
+    p.drawLine(QPointF(14.0, height() - 0.5), QPointF(std::max(14.0, width() - 14.0), height() - 0.5));
 }
 
 // ==================== AppleGlassHeader ====================
@@ -109,32 +119,18 @@ AppleAnimatedStack::AppleAnimatedStack(QWidget *parent)
     : QStackedWidget(parent) {}
 
 void AppleAnimatedStack::switchToIndex(int index, bool animate) {
+    Q_UNUSED(animate);
     if (index < 0 || index >= count() || index == currentIndex()) {
         return;
     }
     setCurrentIndex(index);
-    QWidget *w = currentWidget();
-    if (!animate || !w || !isVisible()) {
-        return;
-    }
-    auto *eff = qobject_cast<QGraphicsOpacityEffect *>(w->graphicsEffect());
-    if (!eff) {
-        eff = new QGraphicsOpacityEffect(w);
-        w->setGraphicsEffect(eff);
-    }
-    eff->setOpacity(0.18);
-    auto *anim = new QPropertyAnimation(eff, "opacity", w);
-    anim->setDuration(170);
-    anim->setStartValue(0.18);
-    anim->setEndValue(1.0);
-    anim->setEasingCurve(QEasingCurve::OutCubic);
-    connect(anim, &QPropertyAnimation::finished, w, [w]() {
-        // Remove effect after fade-in finishes so child card drop shadows compose cleanly
-        if (qobject_cast<QGraphicsOpacityEffect *>(w->graphicsEffect())) {
+    if (QWidget *w = currentWidget()) {
+        // Ensure no stale QGraphicsOpacityEffect can ever leave child scroll views blank on VM wake
+        if (w->graphicsEffect()) {
             w->setGraphicsEffect(nullptr);
         }
-    });
-    anim->start(QAbstractAnimation::DeleteWhenStopped);
+        w->update();
+    }
 }
 
 // ==================== AppleNavButton ====================

@@ -1384,6 +1384,9 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
             }
 
             dismissTransientPopups(1);
+            if (session.options().callbacks.onCaseStarted) {
+                session.options().callbacks.onCaseStarted(tc);
+            }
             notify(75 + (20 * (k + 1)) / std::max(1, selectedIdx.size()),
                    QStringLiteral("正在实机执行抽样动态用例 [%1/%2]：%3")
                        .arg(k + 1).arg(selectedIdx.size()).arg(tc.name));

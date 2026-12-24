@@ -17,6 +17,7 @@ struct CaseRowItem {
     bool required = true;
     CaseSource source = CaseSource::Fixed;
     bool executed = false;
+    bool running = false;
     bool catalogOnly = false; // Post-login discovered & authored UI case not executed in this run
     CaseStatus status = CaseStatus::Blocked;
     QString reasonCode;
@@ -48,6 +49,7 @@ public:
         RoleRequired,
         RoleSource,
         RoleExecuted,
+        RoleRunning,
         RoleStatus,
         RoleCaseId,
     };
@@ -56,9 +58,13 @@ public:
 
     void clear();
     void loadPlan(const TestPlan &plan);
+    void appendPlannedCases(const QList<TestCaseSpec> &plannedCases);
     void appendCatalogCases(const QList<TestCaseSpec> &catalogCases);
     void applyResults(const QList<CaseResult> &results);
-    void upsertCaseResult(const CaseResult &cr);
+    QModelIndex markCaseRunning(const TestCaseSpec &spec);
+    void clearRunningMarkers();
+    QModelIndex upsertCaseResult(const CaseResult &cr);
+    QModelIndex indexForCaseId(const QString &caseId) const;
     int totalCaseCount() const;
     int catalogedOnlyCount() const;
 

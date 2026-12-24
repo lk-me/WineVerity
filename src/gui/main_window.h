@@ -13,7 +13,9 @@
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QEvent>
 #include <QFutureWatcher>
+#include <QHash>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMainWindow>
@@ -21,6 +23,7 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QShowEvent>
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QTabWidget>
@@ -39,9 +42,11 @@ public:
     ~MainWindow() override;
 
     // Programmatic hooks for both UI & QtTest verification
+    void selectInputPathWithoutAnalyzing(const QString &path);
     bool analyzeInputPath(const QString &path, QString *errorOut = nullptr);
     void startAnalyzeAsync(const QString &path);
     void cancelAnalyzeForTesting();
+    void loadStartupAiConfigForTesting(const QString &path);
     bool validateStartPreconditions(QString *reasonOut = nullptr) const;
     void setSelectedIntensity(Intensity intensity);
     void setAiModeEnabled(bool enabled);
@@ -53,6 +58,7 @@ public:
     const RunDocument &runDocument() const { return m_runDoc; }
     bool hasActiveOutcome() const { return m_hasOutcome; }
     QPushButton *clearResultsButton() const { return m_btnClearResults; }
+    QPushButton *analyzeButton() const { return m_btnAnalyze; }
     QSpinBox *retestCountSpinBox() const { return m_spinRetestCount; }
     QCheckBox *full3500RetestCheckBox() const { return m_chkFull3500Retest; }
     QLabel *retestHintLabel() const { return m_lblRetestHint; }
@@ -77,7 +83,10 @@ public:
     void triggerStartForTesting() { onStartTestClicked(); }
     void triggerCancelForTesting() { onCancelTestClicked(); }
     quint64 activeRunGeneration() const { return m_activeRunGen; }
+    bool applyPlanUpdateForGeneration(quint64 runGen, const QList<TestCaseSpec> &addedCases);
+    bool applyCaseStartForGeneration(quint64 runGen, const TestCaseSpec &spec);
     bool applyCaseUpdateForGeneration(quint64 runGen, const CaseResult &cr);
+    void forceRefreshAfterWakeOrLayout();
 
     CaseTreeModel *caseTreeModel() const { return m_treeModel; }
     CaseFilterProxyModel *filterProxy() const { return m_filterProxy; }
@@ -111,6 +120,8 @@ public slots:
 
 protected:
     void closeEvent(QCloseEvent *event) override;
+    void changeEvent(QEvent *event) override;
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void onBrowseInput();
@@ -153,6 +164,11 @@ private:
     };
 
     void setupUi();
+    void loadStartupAiConfig(const QString &path);
+    void connectScreenWakeHooks();
+    void expandAllCategoriesInView();
+    void appendLiveTimelineLine(const QString &line);
+    void refreshLiveProgressDetailPane();
     void applyAnalyzeOutcome(const AnalyzeOutcome &outcome, bool showErrorDialog);
     void updateProgressDisplay(bool active, int percent, const QString &text, bool showCancelAnalyze);
     QString formatStageProgressText(bool isAnalyze, const QString &stage, const QString &detail, int percent) const;
@@ -213,6 +229,20 @@ private:
     std::function<bool()> m_confirmClearCallback;
     std::function<bool()> m_confirmFull3500Callback;
     int m_nonFullRetestCountBackup = 30;
+
+    // Live execution tracking state (keeps tree view, summary banner & detail pane synced in real time)
+    int m_liveTotalPlanned = 0;
+    int m_liveCompletedCount = 0;
+    int m_livePassCount = 0;
+    int m_liveFailCount = 0;
+    int m_liveBlockedCount = 0;
+    int m_liveOtherCount = 0;
+    QString m_liveRunningCaseId;
+    QString m_liveRunningCaseName;
+    QHash<QString, CaseResult> m_liveCaseResultsById;
+    QStringList m_liveTimelineLines;
+    bool m_programmaticTreeSelect = false;
+    bool m_userPinnedInspectDuringRun = false;
 
     // Top Apple glass chrome bar & appearance/language controls
     AppleGlassHeader *m_glassHeader = nullptr;

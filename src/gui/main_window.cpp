@@ -63,12 +63,7 @@ MainWindow::MainWindow(const QString &profilesDir, QWidget *parent)
     }
 
     if (!qEnvironmentVariableIsSet("WINEVERITY_IGNORE_SAVED_AI_CONFIG")) {
-        AiConfig savedCfg;
-        if (AiConfig::loadFromFile(AiConfig::defaultConfigPath(), &savedCfg)) {
-            m_aiConfig = savedCfg;
-        } else {
-            m_aiConfig = AiConfig::fromProviderPreset(QStringLiteral("deepseek"));
-        }
+        loadStartupAiConfig(AiConfig::defaultConfigPath());
     } else {
         m_aiConfig = AiConfig::fromProviderPreset(QStringLiteral("deepseek"));
     }
@@ -76,6 +71,7 @@ MainWindow::MainWindow(const QString &profilesDir, QWidget *parent)
     setWindowIcon(AppIcon::applicationIcon());
     setupUi();
     restoreOrFitInitialWindowGeometry();
+    connectScreenWakeHooks();
     onAppearanceChanged(AppleTheme::instance().appearance());
     connect(&AppleTheme::instance(), &AppleTheme::appearanceChanged, this, &MainWindow::onAppearanceChanged);
     connect(&I18n::instance(), &I18n::languageChanged, this, &MainWindow::retranslateUi);
@@ -204,14 +200,259 @@ void MainWindow::restoreOrFitInitialWindowGeometry() {
          avail.y() + std::max(0, (avail.height() - targetH) / 2));
 }
 
+void MainWindow::loadStartupAiConfig(const QString &path) {
+    AiConfig savedCfg;
+    if (AiConfig::loadFromFile(path, &savedCfg)) {
+        m_aiConfig = savedCfg;
+        // Full 3500 retest MUST always default to UNCHECKED on fresh launch; never silently re-arm 3500!
+        if (m_aiConfig.maxExecDynamicCases >= 3500) {
+            m_aiConfig.maxExecDynamicCases = 30;
+        }
+        m_nonFullRetestCountBackup = std::max(0, m_aiConfig.maxExecDynamicCases);
+    } else {
+        m_aiConfig = AiConfig::fromProviderPreset(QStringLiteral("deepseek"));
+        m_nonFullRetestCountBackup = 30;
+    }
+}
+
+void MainWindow::loadStartupAiConfigForTesting(const QString &path) {
+    loadStartupAiConfig(path);
+    syncRetestControlsFromConfig();
+    updateAiConfigButtonSummary();
+    updateCompactConfigSummary();
+}
+
+void MainWindow::connectScreenWakeHooks() {
+    auto hookScreen = [this](QScreen *scr) {
+        if (!scr) return;
+        connect(scr, &QScreen::geometryChanged, this, [this](const QRect &) {
+            forceRefreshAfterWakeOrLayout();
+        }, Qt::UniqueConnection);
+        connect(scr, &QScreen::availableGeometryChanged, this, [this](const QRect &) {
+            forceRefreshAfterWakeOrLayout();
+        }, Qt::UniqueConnection);
+    };
+    for (QScreen *s : QGuiApplication::screens()) {
+        hookScreen(s);
+    }
+    if (auto *guiApp = qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
+        connect(guiApp, &QGuiApplication::screenAdded, this, [hookScreen, this](QScreen *scr) {
+            hookScreen(scr);
+            forceRefreshAfterWakeOrLayout();
+        });
+        connect(guiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState st) {
+            if (st == Qt::ApplicationActive) {
+                forceRefreshAfterWakeOrLayout();
+            }
+        });
+    }
+}
+
+void MainWindow::changeEvent(QEvent *event) {
+    QMainWindow::changeEvent(event);
+    if (!event) return;
+    if (event->type() == QEvent::ActivationChange
+        || event->type() == QEvent::WindowStateChange) {
+        if (isActiveWindow() || (windowState() & Qt::WindowMinimized) == 0) {
+            forceRefreshAfterWakeOrLayout();
+        }
+    }
+}
+
+void MainWindow::showEvent(QShowEvent *event) {
+    QMainWindow::showEvent(event);
+    forceRefreshAfterWakeOrLayout();
+}
+
+void MainWindow::expandAllCategoriesInView() {
+    if (!m_treeView || !m_filterProxy) return;
+    for (int r = 0; r < m_filterProxy->rowCount(); ++r) {
+        m_treeView->expand(m_filterProxy->index(r, 0));
+    }
+}
+
+void MainWindow::forceRefreshAfterWakeOrLayout() {
+    if (m_closing) return;
+    // Self-heal if model unexpectedly cleared while a valid outcome is still held
+    if (!m_running && m_hasOutcome && m_treeModel && m_treeModel->totalCaseCount() == 0
+        && !m_lastOutcome.result.cases.isEmpty()) {
+        renderActiveRunDocument();
+    }
+    if (m_treeView) {
+        if (m_treeModel && m_treeModel->totalCaseCount() > 0 && m_filterProxy && m_filterProxy->rowCount() > 0) {
+            bool anyExpanded = false;
+            for (int r = 0; r < m_filterProxy->rowCount(); ++r) {
+                if (m_treeView->isExpanded(m_filterProxy->index(r, 0))) {
+                    anyExpanded = true;
+                    break;
+                }
+            }
+            if (!anyExpanded) {
+                expandAllCategoriesInView();
+            }
+        }
+        m_treeView->doItemsLayout();
+        if (m_treeView->viewport()) m_treeView->viewport()->update();
+        m_treeView->update();
+    }
+    if (m_caseDetailView) {
+        if (m_caseDetailView->viewport()) m_caseDetailView->viewport()->update();
+        m_caseDetailView->update();
+    }
+    if (m_reportHtmlView) {
+        if (m_reportHtmlView->viewport()) m_reportHtmlView->viewport()->update();
+        m_reportHtmlView->update();
+    }
+    if (m_reportView) {
+        if (m_reportView->viewport()) m_reportView->viewport()->update();
+        m_reportView->update();
+    }
+    if (centralWidget()) centralWidget()->update();
+    update();
+}
+
+void MainWindow::appendLiveTimelineLine(const QString &line) {
+    if (line.trimmed().isEmpty()) return;
+    const QString ts = QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"));
+    const QString formatted = QStringLiteral("[%1] %2").arg(ts, line);
+    if (!m_liveTimelineLines.isEmpty() && m_liveTimelineLines.last().endsWith(line)) {
+        return;
+    }
+    m_liveTimelineLines.append(formatted);
+    while (m_liveTimelineLines.size() > 200) {
+        m_liveTimelineLines.removeFirst();
+    }
+}
+
+void MainWindow::refreshLiveProgressDetailPane() {
+    if (!m_caseDetailView || !m_running || m_userPinnedInspectDuringRun) return;
+    QStringList lines;
+    const QString curDesc = m_liveRunningCaseId.isEmpty()
+        ? trBi("准备/编排中...", "Preparing / authoring...")
+        : QStringLiteral("%1 — %2").arg(m_liveRunningCaseId, m_liveRunningCaseName);
+    lines << trBi("▶ 当前进度: %1/%2 | 通过: %3 · 失败: %4 · 受阻: %5 · 其他: %6 | 当前项: %7",
+                  "▶ Live Progress: %1/%2 | Pass: %3 · Fail: %4 · Blocked: %5 · Other: %6 | Current: %7")
+                 .arg(m_liveCompletedCount)
+                 .arg(std::max(m_liveTotalPlanned, m_liveCompletedCount))
+                 .arg(m_livePassCount)
+                 .arg(m_liveFailCount)
+                 .arg(m_liveBlockedCount)
+                 .arg(m_liveOtherCount)
+                 .arg(curDesc);
+    lines << QStringLiteral("--------------------------------------------------------------------------------");
+    const int startIdx = std::max(0, m_liveTimelineLines.size() - 40);
+    for (int i = startIdx; i < m_liveTimelineLines.size(); ++i) {
+        lines << m_liveTimelineLines.at(i);
+    }
+    m_caseDetailView->setPlainText(lines.join(QLatin1Char('\n')));
+    QTextCursor cursor = m_caseDetailView->textCursor();
+    cursor.movePosition(QTextCursor::End);
+    m_caseDetailView->setTextCursor(cursor);
+}
+
+bool MainWindow::applyPlanUpdateForGeneration(quint64 runGen, const QList<TestCaseSpec> &addedCases) {
+    if (m_closing || runGen != m_activeRunGen || addedCases.isEmpty()) {
+        return false;
+    }
+    m_treeModel->appendPlannedCases(addedCases);
+    m_liveTotalPlanned = std::max(m_liveTotalPlanned, m_treeModel->totalCaseCount());
+    expandAllCategoriesInView();
+    appendLiveTimelineLine(
+        trBi("已实时同步 %1 条动态编排用例到树表（当前总计划 %2 条）",
+             "Synced %1 dynamically authored case(s) to tree (total planned: %2)")
+            .arg(addedCases.size())
+            .arg(m_liveTotalPlanned));
+    updateSummaryBanner();
+    refreshLiveProgressDetailPane();
+    return true;
+}
+
+bool MainWindow::applyCaseStartForGeneration(quint64 runGen, const TestCaseSpec &spec) {
+    if (m_closing || runGen != m_activeRunGen) {
+        return false;
+    }
+    const QModelIndex srcIdx = m_treeModel->markCaseRunning(spec);
+    m_liveRunningCaseId = spec.caseId;
+    m_liveRunningCaseName = spec.name;
+    m_liveTotalPlanned = std::max(m_liveTotalPlanned, m_treeModel->totalCaseCount());
+
+    if (m_treeView && m_filterProxy && srcIdx.isValid()) {
+        const QModelIndex proxyIdx = m_filterProxy->mapFromSource(srcIdx);
+        if (proxyIdx.isValid()) {
+            if (proxyIdx.parent().isValid()) {
+                m_treeView->expand(proxyIdx.parent());
+            }
+            if (!m_userPinnedInspectDuringRun) {
+                m_programmaticTreeSelect = true;
+                m_treeView->setCurrentIndex(proxyIdx);
+                m_programmaticTreeSelect = false;
+                m_treeView->scrollTo(proxyIdx, QAbstractItemView::PositionAtCenter);
+            }
+        }
+    }
+    appendLiveTimelineLine(
+        trBi("开始执行 [%1/%2]: %3 · %4", "Starting [%1/%2]: %3 · %4")
+            .arg(std::min(std::max(1, m_liveTotalPlanned), m_liveCompletedCount + 1))
+            .arg(std::max(1, m_liveTotalPlanned))
+            .arg(spec.caseId, spec.name));
+    updateSummaryBanner();
+    refreshLiveProgressDetailPane();
+    return true;
+}
+
 bool MainWindow::applyCaseUpdateForGeneration(quint64 runGen, const CaseResult &cr) {
     if (m_closing || runGen != m_activeRunGen) {
         return false;
     }
-    m_treeModel->upsertCaseResult(cr);
-    if (m_treeModel->totalCaseCount() <= 400) {
-        m_treeView->expandAll();
+    const bool alreadyCounted = m_liveCaseResultsById.contains(cr.caseId);
+    if (alreadyCounted) {
+        const CaseStatus prevSt = m_liveCaseResultsById.value(cr.caseId).status;
+        if (prevSt == CaseStatus::Pass) --m_livePassCount;
+        else if (prevSt == CaseStatus::Fail) --m_liveFailCount;
+        else if (prevSt == CaseStatus::Blocked) --m_liveBlockedCount;
+        else --m_liveOtherCount;
+    } else {
+        ++m_liveCompletedCount;
     }
+    m_liveCaseResultsById.insert(cr.caseId, cr);
+    if (cr.status == CaseStatus::Pass) ++m_livePassCount;
+    else if (cr.status == CaseStatus::Fail) ++m_liveFailCount;
+    else if (cr.status == CaseStatus::Blocked) ++m_liveBlockedCount;
+    else ++m_liveOtherCount;
+
+    if (m_liveRunningCaseId == cr.caseId) {
+        m_liveRunningCaseId.clear();
+        m_liveRunningCaseName.clear();
+    }
+
+    const QModelIndex srcIdx = m_treeModel->upsertCaseResult(cr);
+    m_liveTotalPlanned = std::max(m_liveTotalPlanned, m_treeModel->totalCaseCount());
+
+    if (m_treeView && m_filterProxy && srcIdx.isValid()) {
+        const QModelIndex proxyIdx = m_filterProxy->mapFromSource(srcIdx);
+        if (proxyIdx.isValid()) {
+            if (proxyIdx.parent().isValid()) {
+                m_treeView->expand(proxyIdx.parent());
+            }
+            if (!m_userPinnedInspectDuringRun) {
+                m_programmaticTreeSelect = true;
+                m_treeView->setCurrentIndex(proxyIdx);
+                m_programmaticTreeSelect = false;
+                m_treeView->scrollTo(proxyIdx, QAbstractItemView::EnsureVisible);
+            }
+        }
+    }
+
+    const QString reasonPart = !cr.reasonCode.isEmpty()
+        ? cr.reasonCode
+        : (cr.detail.isEmpty() ? QString() : cr.detail.left(80));
+    appendLiveTimelineLine(
+        QStringLiteral("%1 %2 (%3 ms)%4")
+            .arg(I18n::instance().statusName(cr.status), cr.caseId)
+            .arg(cr.durationMs)
+            .arg(reasonPart.isEmpty() ? QString() : QStringLiteral(" — ") + reasonPart));
+    updateSummaryBanner();
+    refreshLiveProgressDetailPane();
     return true;
 }
 
@@ -886,7 +1127,7 @@ void MainWindow::retranslateUi() {
     m_lblInput->setText(trBi("安装包 / 入口:", "Package / Entry:"));
     m_editInput->setPlaceholderText(trBi("选择 .deb、.desktop、.sh 或 .exe 文件...", "Select a .deb, .desktop, .sh, or .exe file..."));
     m_btnBrowse->setText(trBi("浏览...", "Browse..."));
-    m_btnAnalyze->setText(trBi("静态分析", "Analyze"));
+    m_btnAnalyze->setText(trBi("开始分析", "Start Analysis"));
 
     m_lblEntry->setText(trBi("启动入口:", "Entry:"));
     m_lblProfile->setText(trBi("测试框架:", "Profile:"));
@@ -929,8 +1170,12 @@ void MainWindow::retranslateUi() {
                                            "Clear currently displayed test results (saved report files on disk are kept)"));
     }
     if (m_lblCaseDetailTitle) {
-        m_lblCaseDetailTitle->setText(trBi("用例执行详情与证据（点击上方树表行查看）",
-                                           "Case Execution Details & Evidence (select a row above)"));
+        m_lblCaseDetailTitle->setText(
+            m_running
+                ? trBi("实时执行记录与当前进度（点击上方树表行可查看单条详情）",
+                       "Live Execution Log & Progress (select any row above for case details)")
+                : trBi("用例执行详情与证据（点击上方树表行查看）",
+                       "Case Execution Details & Evidence (select a row above)"));
     }
     if (m_btnReportHtmlPreview) m_btnReportHtmlPreview->setText(trBi("排版预览 (HTML)", "HTML Preview"));
     if (m_btnReportMdSource) m_btnReportMdSource->setText(trBi("Markdown 源码", "Markdown"));
@@ -1036,6 +1281,17 @@ void MainWindow::onLanguageComboChanged(int index) {
     I18n::instance().setLanguageByCode(code);
 }
 
+void MainWindow::selectInputPathWithoutAnalyzing(const QString &path) {
+    if (m_running || m_analyzing || m_closing) return;
+    const QString trimmed = path.trimmed();
+    if (trimmed.isEmpty()) return;
+    m_editInput->setText(trimmed);
+    m_lastStatusMessage = trBi("已选择安装包/入口：%1，请点击“开始分析”按钮执行静态分析。",
+                               "Selected package/entry: %1. Click 'Start Analysis' to run static analysis.")
+                              .arg(QFileInfo(trimmed).fileName());
+    statusBar()->showMessage(m_lastStatusMessage, 6000);
+}
+
 void MainWindow::onBrowseInput() {
     if (m_running || m_analyzing || m_closing) return;
     const QString path = QFileDialog::getOpenFileName(
@@ -1044,8 +1300,8 @@ void MainWindow::onBrowseInput() {
         QString(),
         trBi("支持的文件 (*.deb *.desktop *.sh *.exe);;所有文件 (*)", "Supported Files (*.deb *.desktop *.sh *.exe);;All Files (*)"));
     if (!path.isEmpty()) {
-        m_editInput->setText(path);
-        startAnalyzeAsync(path);
+        // Only fill the path on selection; wait for the user to explicitly click "开始分析"!
+        selectInputPathWithoutAnalyzing(path);
     }
 }
 
@@ -1365,8 +1621,8 @@ bool MainWindow::validateStartPreconditions(QString *reasonOut) const {
     }
     if (m_analyzedInputPath.isEmpty() || currentInput != m_analyzedInputPath || m_manifest.entries.isEmpty()) {
         if (reasonOut) {
-            *reasonOut = trBi("当前路径尚未完成有效静态分析，请点击“静态分析”。",
-                              "Current input path has not been analyzed; click Analyze first.");
+            *reasonOut = trBi("当前路径尚未完成有效静态分析，请先点击“开始分析”。",
+                              "Current input path has not been analyzed; click 'Start Analysis' first.");
         }
         return false;
     }
@@ -1520,7 +1776,22 @@ void MainWindow::onFiltersChanged() {
 }
 
 void MainWindow::updateSummaryBanner() {
-    if (m_hasOutcome) {
+    if (m_running) {
+        const int totalDisp = std::max(m_liveTotalPlanned, std::max(m_liveCompletedCount, m_treeModel ? m_treeModel->totalCaseCount() : 0));
+        const QString curItem = m_liveRunningCaseId.isEmpty()
+            ? trBi("准备 / 编排中", "Preparing / Authoring")
+            : QStringLiteral("%1 · %2").arg(m_liveRunningCaseId, m_liveRunningCaseName.left(32));
+        m_summaryLabel->setText(
+            trBi("实时测试中 · 已完成: %1/%2 | 通过: %3 · 失败: %4 · 受阻: %5 · 其他: %6 | 当前执行: %7",
+                 "Running Live · Progress: %1/%2 | Pass: %3 · Fail: %4 · Blocked: %5 · Other: %6 | Active: %7")
+                .arg(m_liveCompletedCount)
+                .arg(totalDisp)
+                .arg(m_livePassCount)
+                .arg(m_liveFailCount)
+                .arg(m_liveBlockedCount)
+                .arg(m_liveOtherCount)
+                .arg(curItem));
+    } else if (m_hasOutcome) {
         const auto &sum = m_lastOutcome.result.summary;
         const int authoredUiCnt = m_lastOutcome.result.aiExploration.value(QLatin1String("authored_ui_cases_count")).toInt(0);
         const QString authoredTag = authoredUiCnt > 0
@@ -1567,8 +1838,8 @@ void MainWindow::updateSummaryBanner() {
                 .arg(m_previewPlan.cases.size()));
     } else {
         m_summaryLabel->setText(
-            trBi("就绪：导入 .deb/入口点击“静态分析”，或点击右上角“打开报告...”查阅历史运行结果。",
-                 "Ready: import a .deb/entry and click Analyze, or click 'Open Report...' to inspect historical runs."));
+            trBi("就绪：选择 .deb/入口后点击“开始分析”，或点击右上角“打开报告...”查阅历史运行结果。",
+                 "Ready: select a .deb/entry and click 'Start Analysis', or click 'Open Report...' to inspect historical runs."));
     }
     if (m_lblSidebarStatus) {
         const QString modeTxt = m_running
@@ -1611,6 +1882,14 @@ void MainWindow::setRunningState(bool running) {
         if (activeWorkspacePage() == 0 && !m_cfgUserOverride) {
             setConfigExpanded(true);
         }
+    }
+    if (m_lblCaseDetailTitle) {
+        m_lblCaseDetailTitle->setText(
+            running
+                ? trBi("实时执行记录与当前进度（点击上方树表行可查看单条详情）",
+                       "Live Execution Log & Progress (select any row above for case details)")
+                : trBi("用例执行详情与证据（点击上方树表行查看）",
+                       "Case Execution Details & Evidence (select a row above)"));
     }
     updateStartButtonState();
     updateClearResultsButtonState();
@@ -1786,22 +2065,42 @@ void MainWindow::launchRunWithOptions(RunOptions opts) {
     if (m_caseDetailView) m_caseDetailView->clear();
     m_runDoc.clear();
     m_hasOutcome = false;
+    m_liveCompletedCount = 0;
+    m_livePassCount = 0;
+    m_liveFailCount = 0;
+    m_liveBlockedCount = 0;
+    m_liveOtherCount = 0;
+    m_liveRunningCaseId.clear();
+    m_liveRunningCaseName.clear();
+    m_liveCaseResultsById.clear();
+    m_liveTimelineLines.clear();
+    m_userPinnedInspectDuringRun = false;
     if (m_btnReportExportMd) m_btnReportExportMd->setEnabled(false);
     if (m_btnReportExportHtml) m_btnReportExportHtml->setEnabled(false);
     if (m_btnReportExportPdf) m_btnReportExportPdf->setEnabled(false);
     if (!m_previewPlan.cases.isEmpty()) {
         m_treeModel->loadPlan(m_previewPlan);
-        m_treeView->expandAll();
+        expandAllCategoriesInView();
+        m_liveTotalPlanned = m_treeModel->totalCaseCount();
     } else {
         m_treeModel->clear();
+        m_liveTotalPlanned = 0;
     }
     setRunningState(true);
+    appendLiveTimelineLine(
+        trBi("测试已启动：%1（计划用例 %2 条，正在实时同步进度...）",
+             "Test started: %1 (%2 planned cases, streaming live progress...)")
+            .arg(QFileInfo(opts.inputPath).fileName())
+            .arg(m_liveTotalPlanned));
+    refreshLiveProgressDetailPane();
 
     // Thread-safe queued UI updates from background TestRunner, filtered by runGen
     opts.callbacks.onStage = [this, runGen](const QString &stage, const QString &detail) {
         QMetaObject::invokeMethod(this, [this, runGen, stage, detail]() {
             if (m_closing || runGen != m_activeRunGen) return;
             m_hudWidget->appendLog(stage, detail);
+            appendLiveTimelineLine(QStringLiteral("[%1] %2").arg(stage, detail));
+            refreshLiveProgressDetailPane();
             statusBar()->showMessage(QStringLiteral("[%1] %2").arg(stage, detail));
         }, Qt::QueuedConnection);
     };
@@ -1815,7 +2114,21 @@ void MainWindow::launchRunWithOptions(RunOptions opts) {
             }
             const QString msg = formatStageProgressText(false, stage, detail, effPct);
             updateProgressDisplay(true, effPct, msg, false);
+            if (stage != QLatin1String("execute")) {
+                appendLiveTimelineLine(msg);
+                refreshLiveProgressDetailPane();
+            }
             statusBar()->showMessage(msg);
+        }, Qt::QueuedConnection);
+    };
+    opts.callbacks.onPlanUpdated = [this, runGen](const QList<TestCaseSpec> &addedCases) {
+        QMetaObject::invokeMethod(this, [this, runGen, addedCases]() {
+            (void)applyPlanUpdateForGeneration(runGen, addedCases);
+        }, Qt::QueuedConnection);
+    };
+    opts.callbacks.onCaseStarted = [this, runGen](const TestCaseSpec &spec) {
+        QMetaObject::invokeMethod(this, [this, runGen, spec]() {
+            (void)applyCaseStartForGeneration(runGen, spec);
         }, Qt::QueuedConnection);
     };
     opts.callbacks.onCaseUpdated = [this, runGen](const CaseResult &cr) {
@@ -1858,6 +2171,10 @@ void MainWindow::onRunFinished() {
 }
 
 void MainWindow::applyRunOutcome(const RunOutcome &outcome) {
+    m_liveCaseResultsById.clear();
+    m_liveRunningCaseId.clear();
+    m_liveRunningCaseName.clear();
+    m_userPinnedInspectDuringRun = false;
     m_runDoc.loadFromLiveOutcome(outcome);
     m_lastOutcome = m_runDoc.outcome;
     m_hasOutcome = true;
@@ -1947,6 +2264,17 @@ bool MainWindow::restorePersistedLastResult() {
 void MainWindow::clearCurrentResults() {
     if (m_running || m_analyzing || m_closing) return;
     ++m_activeRunGen;
+    m_liveCaseResultsById.clear();
+    m_liveTimelineLines.clear();
+    m_liveRunningCaseId.clear();
+    m_liveRunningCaseName.clear();
+    m_liveTotalPlanned = 0;
+    m_liveCompletedCount = 0;
+    m_livePassCount = 0;
+    m_liveFailCount = 0;
+    m_liveBlockedCount = 0;
+    m_liveOtherCount = 0;
+    m_userPinnedInspectDuringRun = false;
     m_runDoc.clear();
     m_lastOutcome = RunOutcome{};
     m_hasOutcome = false;
@@ -2252,6 +2580,36 @@ void MainWindow::renderActiveRunDocument() {
     updateCompactConfigSummary();
     updateSummaryBanner();
     syncRegressionSpecContext();
+
+    // Auto-select the first meaningful executed case (preferring FAIL/BLOCKED) so the bottom detail
+    // pane immediately shows real case evidence instead of reverting to an empty prompt!
+    if (m_treeView && m_filterProxy && m_filterProxy->rowCount() > 0) {
+        QModelIndex pickIdx;
+        for (int r = 0; r < m_filterProxy->rowCount() && !pickIdx.isValid(); ++r) {
+            const QModelIndex catIdx = m_filterProxy->index(r, 0);
+            const int cnt = m_filterProxy->rowCount(catIdx);
+            for (int c = 0; c < cnt; ++c) {
+                const QModelIndex leaf = m_filterProxy->index(c, 0, catIdx);
+                const int st = leaf.data(CaseTreeModel::RoleStatus).toInt();
+                if (leaf.data(CaseTreeModel::RoleExecuted).toBool()
+                    && (st == static_cast<int>(CaseStatus::Fail) || st == static_cast<int>(CaseStatus::Blocked))) {
+                    pickIdx = leaf;
+                    break;
+                }
+            }
+        }
+        if (!pickIdx.isValid()) {
+            const QModelIndex firstCat = m_filterProxy->index(0, 0);
+            if (m_filterProxy->rowCount(firstCat) > 0) {
+                pickIdx = m_filterProxy->index(0, 0, firstCat);
+            }
+        }
+        if (pickIdx.isValid()) {
+            m_programmaticTreeSelect = true;
+            m_treeView->setCurrentIndex(pickIdx);
+            m_programmaticTreeSelect = false;
+        }
+    }
     onTreeSelectionChanged();
 
     const QString md = m_runDoc.markdownReport.isEmpty()
@@ -2304,29 +2662,58 @@ void MainWindow::renderActiveRunDocument() {
 
 void MainWindow::onTreeSelectionChanged() {
     if (!m_treeView || !m_caseDetailView) return;
+    if (m_programmaticTreeSelect) return;
     const QModelIndex cur = m_treeView->currentIndex();
     if (!cur.isValid() || cur.data(CaseTreeModel::RoleIsCategory).toBool()) {
+        if (m_running) {
+            m_userPinnedInspectDuringRun = false;
+            refreshLiveProgressDetailPane();
+            return;
+        }
         updateCaseDetailPane(QString());
         return;
     }
     const QString caseId = cur.data(CaseTreeModel::RoleCaseId).toString();
+    if (m_running) {
+        m_userPinnedInspectDuringRun = (caseId != m_liveRunningCaseId);
+        if (!m_userPinnedInspectDuringRun) {
+            refreshLiveProgressDetailPane();
+            return;
+        }
+    }
     updateCaseDetailPane(caseId);
 }
 
 void MainWindow::updateCaseDetailPane(const QString &caseId) {
     if (!m_caseDetailView) return;
     if (caseId.isEmpty()) {
+        if (m_running) {
+            refreshLiveProgressDetailPane();
+            return;
+        }
         m_caseDetailView->setPlainText(
             m_hasOutcome
                 ? trBi("请在上方树表中点击任意具体用例行，查看完整状态、派发/验证拆分、归因、定位方式与证据路径。",
                        "Select any test case row above to inspect status, dispatch/verification split, attribution, locator, and evidence paths.")
-                : trBi("尚无运行结果。请先点击“静态分析”并运行测试，或点击右上角“打开报告...”载入历史报告。",
-                       "No execution results yet. Analyze and run a package, or click 'Open Report...' to inspect a historical report."));
+                : trBi("尚无运行结果。请先选择安装包并点击“开始分析”运行测试，或点击右上角“打开报告...”载入历史报告。",
+                       "No execution results yet. Select a package, click 'Start Analysis' and run tests, or click 'Open Report...' to inspect a historical report."));
         return;
     }
 
     const CaseResult *cr = m_runDoc.findCaseById(caseId);
+    CaseResult liveCopy;
     if (!cr) {
+        auto liveIt = m_liveCaseResultsById.constFind(caseId);
+        if (liveIt != m_liveCaseResultsById.constEnd()) {
+            liveCopy = liveIt.value();
+            cr = &liveCopy;
+        }
+    }
+    if (!cr) {
+        if (m_running && caseId == m_liveRunningCaseId) {
+            refreshLiveProgressDetailPane();
+            return;
+        }
         // Show planned case preview if not yet executed
         for (const auto &tc : m_previewPlan.cases) {
             if (tc.caseId == caseId) {

@@ -24,8 +24,9 @@ QColor severityColor(Severity s) {
     return dark ? QColor(174, 174, 178) : QColor(80, 80, 80);
 }
 
-QColor statusColor(bool executed, CaseStatus st) {
+QColor statusColor(bool executed, bool running, CaseStatus st) {
     const bool dark = AppleTheme::instance().isDark();
+    if (running && !executed) return dark ? QColor(10, 132, 255) : QColor(0, 122, 255);
     if (!executed) return dark ? QColor(152, 152, 157) : QColor(110, 110, 115);
     switch (st) {
     case CaseStatus::Pass:                 return dark ? QColor(48, 209, 88)  : QColor(36, 138, 61);
@@ -118,6 +119,115 @@ void CaseTreeModel::loadPlan(const TestPlan &plan) {
     endResetModel();
 }
 
+void CaseTreeModel::appendPlannedCases(const QList<TestCaseSpec> &plannedCases) {
+    if (plannedCases.isEmpty()) return;
+    QHash<int, QList<CaseRowItem>> toAppendByBucket;
+    for (const auto &c : plannedCases) {
+        const int bi = bucketIndexFor(c.category);
+        auto &b = m_buckets[bi];
+        if (b.indexByCaseId.contains(c.caseId)) continue;
+        bool alreadyQueued = false;
+        for (const auto &q : toAppendByBucket[bi]) {
+            if (q.caseId == c.caseId) { alreadyQueued = true; break; }
+        }
+        if (alreadyQueued) continue;
+        CaseRowItem row;
+        row.caseId = c.caseId;
+        row.name = c.name;
+        row.category = c.category;
+        row.severity = c.severity;
+        row.required = c.required;
+        row.source = c.source;
+        row.executed = false;
+        row.running = false;
+        row.catalogOnly = false;
+        toAppendByBucket[bi].append(row);
+    }
+    for (auto it = toAppendByBucket.begin(); it != toAppendByBucket.end(); ++it) {
+        const int bi = it.key();
+        const QList<CaseRowItem> &rows = it.value();
+        if (rows.isEmpty()) continue;
+        auto &bucket = m_buckets[bi];
+        const QModelIndex catIdx = index(bi, 0);
+        const int firstNew = bucket.items.size();
+        const int lastNew = firstNew + rows.size() - 1;
+        beginInsertRows(catIdx, firstNew, lastNew);
+        for (const auto &row : rows) {
+            bucket.indexByCaseId.insert(row.caseId, bucket.items.size());
+            bucket.items.append(row);
+        }
+        endInsertRows();
+        emit dataChanged(index(bi, 0), index(bi, ColCount - 1));
+    }
+}
+
+void CaseTreeModel::clearRunningMarkers() {
+    for (int bi = 0; bi < m_buckets.size(); ++bi) {
+        auto &bucket = m_buckets[bi];
+        bool bucketChanged = false;
+        const QModelIndex catIdx = index(bi, 0);
+        for (int r = 0; r < bucket.items.size(); ++r) {
+            if (bucket.items[r].running) {
+                bucket.items[r].running = false;
+                emit dataChanged(index(r, 0, catIdx), index(r, ColCount - 1, catIdx));
+                bucketChanged = true;
+            }
+        }
+        if (bucketChanged) {
+            emit dataChanged(index(bi, 0), index(bi, ColCount - 1));
+        }
+    }
+}
+
+QModelIndex CaseTreeModel::markCaseRunning(const TestCaseSpec &spec) {
+    clearRunningMarkers();
+    const int bi = bucketIndexFor(spec.category);
+    auto &bucket = m_buckets[bi];
+    const QModelIndex catIdx = index(bi, 0);
+
+    auto existingIt = bucket.indexByCaseId.constFind(spec.caseId);
+    if (existingIt != bucket.indexByCaseId.constEnd()) {
+        const int r = existingIt.value();
+        auto &it = bucket.items[r];
+        if (!spec.name.isEmpty()) it.name = spec.name;
+        it.running = true;
+        it.executed = false;
+        it.catalogOnly = false;
+        emit dataChanged(index(r, 0, catIdx), index(r, ColCount - 1, catIdx));
+        emit dataChanged(index(bi, 0), index(bi, ColCount - 1));
+        return index(r, 0, catIdx);
+    }
+
+    const int newRow = bucket.items.size();
+    beginInsertRows(catIdx, newRow, newRow);
+    CaseRowItem row;
+    row.caseId = spec.caseId;
+    row.name = spec.name;
+    row.category = spec.category;
+    row.severity = spec.severity;
+    row.required = spec.required;
+    row.source = spec.source;
+    row.executed = false;
+    row.running = true;
+    row.catalogOnly = false;
+    bucket.indexByCaseId.insert(row.caseId, newRow);
+    bucket.items.append(row);
+    endInsertRows();
+    emit dataChanged(index(bi, 0), index(bi, ColCount - 1));
+    return index(newRow, 0, catIdx);
+}
+
+QModelIndex CaseTreeModel::indexForCaseId(const QString &caseId) const {
+    if (caseId.isEmpty()) return {};
+    for (int bi = 0; bi < m_buckets.size(); ++bi) {
+        auto it = m_buckets[bi].indexByCaseId.constFind(caseId);
+        if (it != m_buckets[bi].indexByCaseId.constEnd()) {
+            return index(it.value(), 0, index(bi, 0));
+        }
+    }
+    return {};
+}
+
 void CaseTreeModel::appendCatalogCases(const QList<TestCaseSpec> &catalogCases) {
     if (catalogCases.isEmpty()) return;
     beginResetModel();
@@ -155,6 +265,7 @@ void CaseTreeModel::applyResults(const QList<CaseResult> &results) {
                 it.required = cr.required;
                 it.source = cr.source;
                 it.executed = true;
+                it.running = false;
                 it.catalogOnly = false;
                 it.status = cr.status;
                 it.reasonCode = cr.reasonCode;
@@ -188,7 +299,7 @@ void CaseTreeModel::applyResults(const QList<CaseResult> &results) {
     }
 }
 
-void CaseTreeModel::upsertCaseResult(const CaseResult &cr) {
+QModelIndex CaseTreeModel::upsertCaseResult(const CaseResult &cr) {
     const int bi = bucketIndexFor(cr.category);
     auto &bucket = m_buckets[bi];
     const QModelIndex catIdx = index(bi, 0);
@@ -202,6 +313,7 @@ void CaseTreeModel::upsertCaseResult(const CaseResult &cr) {
         it.required = cr.required;
         it.source = cr.source;
         it.executed = true;
+        it.running = false;
         it.catalogOnly = false;
         it.status = cr.status;
         it.reasonCode = cr.reasonCode;
@@ -210,7 +322,7 @@ void CaseTreeModel::upsertCaseResult(const CaseResult &cr) {
         it.evidencePaths = cr.evidencePaths;
         emit dataChanged(index(r, 0, catIdx), index(r, ColCount - 1, catIdx));
         emit dataChanged(index(bi, 0), index(bi, ColCount - 1));
-        return;
+        return index(r, 0, catIdx);
     }
 
     const int newRow = bucket.items.size();
@@ -223,6 +335,7 @@ void CaseTreeModel::upsertCaseResult(const CaseResult &cr) {
     row.required = cr.required;
     row.source = cr.source;
     row.executed = true;
+    row.running = false;
     row.catalogOnly = false;
     row.status = cr.status;
     row.reasonCode = cr.reasonCode;
@@ -233,6 +346,7 @@ void CaseTreeModel::upsertCaseResult(const CaseResult &cr) {
     bucket.items.append(row);
     endInsertRows();
     emit dataChanged(index(bi, 0), index(bi, ColCount - 1));
+    return index(newRow, 0, catIdx);
 }
 
 int CaseTreeModel::totalCaseCount() const {
@@ -310,13 +424,16 @@ QVariant CaseTreeModel::data(const QModelIndex &idx, int role) const {
             }
             if (idx.column() == ColStatus && !b.items.isEmpty()) {
                 int pass = 0, fail = 0, blocked = 0;
+                bool anyRunning = false;
                 for (const auto &it : b.items) {
+                    if (it.running && !it.executed) anyRunning = true;
                     if (!it.executed) continue;
                     if (it.status == CaseStatus::Pass) ++pass;
                     else if (it.status == CaseStatus::Fail) ++fail;
                     else if (it.status == CaseStatus::Blocked) ++blocked;
                 }
-                return QStringLiteral("PASS:%1  FAIL:%2  BLK:%3").arg(pass).arg(fail).arg(blocked);
+                const QString runTag = anyRunning ? i18n.bi("  ▶ 执行中", "  ▶ Running") : QString();
+                return QStringLiteral("PASS:%1  FAIL:%2  BLK:%3%4").arg(pass).arg(fail).arg(blocked).arg(runTag);
             }
         }
         return {};
@@ -332,14 +449,18 @@ QVariant CaseTreeModel::data(const QModelIndex &idx, int role) const {
     if (role == RoleRequired) return item.required;
     if (role == RoleSource) return static_cast<int>(item.source);
     if (role == RoleExecuted) return item.executed;
+    if (role == RoleRunning) return item.running;
     if (role == RoleStatus) return static_cast<int>(item.status);
     if (role == RoleCaseId) return item.caseId;
 
+    if (role == Qt::BackgroundRole && item.running && !item.executed) {
+        return QBrush(AppleTheme::instance().isDark() ? QColor(10, 132, 255, 42) : QColor(0, 122, 255, 24));
+    }
     if (role == Qt::ForegroundRole) {
         if (idx.column() == ColSeverity) return QBrush(severityColor(item.severity));
-        if (idx.column() == ColStatus) return QBrush(statusColor(item.executed, item.status));
+        if (idx.column() == ColStatus) return QBrush(statusColor(item.executed, item.running, item.status));
     }
-    if (role == Qt::FontRole && (idx.column() == ColSeverity || idx.column() == ColStatus)) {
+    if (role == Qt::FontRole && (idx.column() == ColSeverity || idx.column() == ColStatus || (item.running && !item.executed))) {
         QFont f;
         f.setBold(true);
         return f;
@@ -357,9 +478,11 @@ QVariant CaseTreeModel::data(const QModelIndex &idx, int role) const {
         case ColSource:   return i18n.sourceName(item.source);
         case ColStatus:   return item.executed
                                  ? i18n.statusName(item.status)
-                                 : (item.catalogOnly
-                                        ? i18n.bi("已编录(待回放)", "Cataloged")
-                                        : i18n.bi("待执行", "Pending"));
+                                 : (item.running
+                                        ? i18n.bi("执行中...", "Running...")
+                                        : (item.catalogOnly
+                                               ? i18n.bi("已编录(待回放)", "Cataloged")
+                                               : i18n.bi("待执行", "Pending")));
         case ColDuration: return item.executed ? QStringLiteral("%1 ms").arg(item.durationMs) : QStringLiteral("-");
         case ColReasonEvidence: {
             QStringList parts;

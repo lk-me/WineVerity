@@ -549,6 +549,9 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         return std::min(caseEndPct, caseStartPct + (completed * span) / std::max(1, totalPlannedCases));
     };
     auto reportCaseStart = [&](const TestCaseSpec &sp) {
+        if (opts.callbacks.onCaseStarted) {
+            opts.callbacks.onCaseStarted(sp);
+        }
         const int idxDisplay = std::min(totalPlannedCases, completedCasesCount + 1);
         emitProgress(computeCasePct(completedCasesCount),
                      QStringLiteral("execute"),
@@ -800,6 +803,9 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                 recorder.recordWarning(QStringLiteral("Stage-2 dynamic cases failed merged plan validation; discarded"));
             } else {
                 stage2DynamicSpecs = dynRes.resolvedCases;
+                if (opts.callbacks.onPlanUpdated && !stage2DynamicSpecs.isEmpty()) {
+                    opts.callbacks.onPlanUpdated(stage2DynamicSpecs);
+                }
                 recorder.recordEvent(QStringLiteral("plan"), {}, {}, QStringLiteral("DYNAMIC_FROZEN"), {},
                                      QStringLiteral("Stage-2 resolved %1 case(s) (ai_parsed=%2, doc_derived=%3, not_supported=%4, sha256=%5)")
                                          .arg(dynRes.resolvedCases.size())

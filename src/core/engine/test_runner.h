@@ -28,6 +28,8 @@ struct HudEvent {
 struct RunProgressCallbacks {
     std::function<void(const QString &stage, const QString &detail)> onStage;
     std::function<void(int percent, const QString &stage, const QString &detail)> onProgress;
+    std::function<void(const QList<TestCaseSpec> &addedCases)> onPlanUpdated;
+    std::function<void(const TestCaseSpec &spec)> onCaseStarted;
     std::function<void(const CaseResult &cr)> onCaseUpdated;
     std::function<void(const QImage &frame, const HudEvent &hud)> onFrame;
 };
