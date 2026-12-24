@@ -760,7 +760,19 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
         m_lowYieldWin32Count = 0;
     }
 
-    const bool skipWin32Helper = (session.mainWindow.windowId != 0
+    QList<PopupWindowInfo> openPopups;
+    if (session.display()->supportsPopupObservation()) {
+        for (const PopupWindowInfo &pw : session.display()->listOverrideRedirectPopups()) {
+            if (pw.geometry.isValid() && pw.geometry.width() >= 40 && pw.geometry.height() >= 24) {
+                openPopups.append(pw);
+            }
+        }
+    }
+    const bool hasOpenPopups = !openPopups.isEmpty();
+
+    // NEVER skip the Win32 probe helper when an override-redirect popup menu (#32768) is currently open!
+    const bool skipWin32Helper = (!hasOpenPopups
+                                  && session.mainWindow.windowId != 0
                                   && m_ocrFastPathWindowId == session.mainWindow.windowId);
     if (!skipWin32Helper) {
         // Stage the read-only probe executable inside the task's bind-mounted sandbox dir
@@ -839,7 +851,7 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
     // or ZERO top-bar controls (e.g. owner-drawn Office NetUIHWND Ribbon, WPS Qt, Electron).
     // Never skip Win32 probing on genuine Win32 utility windows that already expose native controls!
     const bool needsOcrAugment = (!snap.valid || namedInteractiveCount == 0 || ribbonInteractiveCount == 0);
-    if (!skipWin32Helper && session.mainWindow.windowId != 0) {
+    if (!skipWin32Helper && !hasOpenPopups && session.mainWindow.windowId != 0) {
         if (!snap.valid || namedInteractiveCount == 0) {
             ++m_lowYieldWin32Count;
             if (m_lowYieldWin32Count >= 2) {
@@ -850,7 +862,20 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
         }
     }
 
-    if (needsOcrAugment && session.mainWindow.windowId != 0 && session.display()) {
+    // Check if Win32 #32768 MN_GETHMENU already populated named menu items for open popup menus
+    int win32PopupMenuItems = 0;
+    for (const auto &w : snap.windows) {
+        if (w.className.compare(QLatin1String("#32768"), Qt::CaseInsensitive) == 0) {
+            for (const auto &c : w.controls) {
+                if (c.sourceLayer == QLatin1String("menu") && !c.name.trimmed().isEmpty()) {
+                    ++win32PopupMenuItems;
+                }
+            }
+        }
+    }
+    const bool needsPopupOcr = hasOpenPopups && (win32PopupMenuItems == 0);
+
+    if ((needsOcrAugment || needsPopupOcr) && session.mainWindow.windowId != 0 && session.display()) {
         // Offline tesseract runs 100% locally (zero network upload); always run it so WorkspaceBootstrap
         // and local OCR can inspect titleless login/welcome overlays as well as owner-drawn Ribbons/Qt UIs!
         const QString tessBin = QStandardPaths::findExecutable(QStringLiteral("tesseract"));
@@ -859,6 +884,7 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
             // (e.g. WPS "+ 新建" picker or optional login modal), OCR that foreground window using its real origin!
             quint64 ocrWinId = session.mainWindow.windowId;
             QPoint ocrOrigin = winOrigin;
+            QRect ocrRect = session.mainWindow.geometry;
             const quint64 actId = session.display()->activeWindow();
             if (actId != 0 && actId != session.mainWindow.windowId) {
                 for (const WindowInfo &w : session.display()->listWindows()) {
@@ -866,17 +892,61 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
                     if (w.geometry.isValid() && w.geometry.width() >= 180 && w.geometry.height() >= 120) {
                         ocrWinId = actId;
                         ocrOrigin = w.geometry.topLeft();
+                        ocrRect = w.geometry;
                     }
                     break;
                 }
             }
-            const QImage frame = session.display()->captureWindow(ocrWinId);
-            const FrameBlankAnalysis blank = IDisplayDriver::analyzeBlankness(frame);
+            QImage rootFrame = hasOpenPopups ? session.display()->captureScreen() : QImage();
+            QImage frame;
+            if (!rootFrame.isNull() && ocrRect.isValid()) {
+                const QRect clipped = ocrRect.intersected(rootFrame.rect());
+                if (clipped.width() >= 100 && clipped.height() >= 80) {
+                    frame = rootFrame.copy(clipped);
+                    ocrOrigin = clipped.topLeft();
+                }
+            }
+            if (frame.isNull()) {
+                frame = session.display()->captureWindow(ocrWinId);
+            }
+            FrameBlankAnalysis blank = IDisplayDriver::analyzeBlankness(frame);
+            // If an active floating/helper child window (e.g. Photoshop detached tool/dock helper)
+            // captured blank or invalid, fall back to mainWindow and then composited captureScreen()
+            // so DeepUiCrawler / Locator never falsely aborts with CONTROL_PROBE_FAILED!
+            if ((frame.isNull() || frame.width() < 100 || frame.height() < 80 || !blank.valid || blank.isBlank)
+                && ocrWinId != session.mainWindow.windowId) {
+                ocrWinId = session.mainWindow.windowId;
+                ocrOrigin = winOrigin;
+                ocrRect = session.mainWindow.geometry;
+                frame = session.display()->captureWindow(ocrWinId);
+                blank = IDisplayDriver::analyzeBlankness(frame);
+            }
+            if (frame.isNull() || frame.width() < 100 || frame.height() < 80 || !blank.valid || blank.isBlank) {
+                if (rootFrame.isNull()) {
+                    rootFrame = session.display()->captureScreen();
+                }
+                if (!rootFrame.isNull()) {
+                    const QRect mainClip = session.mainWindow.geometry.isValid()
+                        ? session.mainWindow.geometry.intersected(rootFrame.rect())
+                        : rootFrame.rect();
+                    if (mainClip.width() >= 100 && mainClip.height() >= 80) {
+                        frame = rootFrame.copy(mainClip);
+                        ocrOrigin = mainClip.topLeft();
+                    } else {
+                        frame = rootFrame;
+                        ocrOrigin = QPoint(0, 0);
+                    }
+                    blank = IDisplayDriver::analyzeBlankness(frame);
+                }
+            }
             if (!frame.isNull() && frame.width() >= 100 && frame.height() >= 80 && blank.valid && !blank.isBlank) {
                 const QString langs = resolveTesseractLanguages(tessBin);
                 const QString winHex = QStringLiteral("0x%1").arg(ocrWinId, 0, 16);
 
-                auto runOcrOnImage = [&](const QImage &img, double scaleFactor, const QPoint &subOrigin) -> QList<ControlNode> {
+                auto runOcrOnImage = [&](const QImage &img, double scaleFactor, const QPoint &subOrigin,
+                                         const QString &psmMode = QStringLiteral("11"),
+                                         const QPoint &baseOrigin = QPoint(-99999, -99999)) -> QList<ControlNode> {
+                    const QPoint effBase = (baseOrigin.x() == -99999) ? ocrOrigin : baseOrigin;
                     const QImage ocrInput = ControlTreeSnapshot::preprocessImageForOcr(img);
                     QByteArray pngBytes;
                     QBuffer buf(&pngBytes);
@@ -885,7 +955,7 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
                     QProcess tp;
                     tp.start(tessBin, {QStringLiteral("stdin"), QStringLiteral("stdout"),
                                        QStringLiteral("-l"), langs,
-                                       QStringLiteral("--psm"), QStringLiteral("11"),
+                                       QStringLiteral("--psm"), psmMode,
                                        QStringLiteral("tsv")});
                     if (!tp.waitForStarted(2000)) return {};
                     tp.write(pngBytes);
@@ -906,32 +976,54 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
                             const int sh = std::max(8, static_cast<int>(n.rect.height() / scaleFactor));
                             n.rect = QRect(sx, sy, sw, sh);
                         }
-                        n.rect.translate(ocrOrigin + subOrigin);
+                        n.rect.translate(effBase + subOrigin);
                     }
                     return parsed;
                 };
 
                 QList<ControlNode> ocrNodes;
-                // 1) 2x upscaled top Ribbon/menu strip for crisp small CJK glyph OCR (e.g. 开始/插入/页面布局/表格/插入列)
-                const int ribbonH = std::min(frame.height(), 235);
-                if (ribbonH >= 48) {
-                    const QImage ribbonCrop = frame.copy(0, 0, frame.width(), ribbonH)
-                                                  .scaled(frame.width() * 2, ribbonH * 2,
-                                                          Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-                    ocrNodes.append(runOcrOnImage(ribbonCrop, 2.0, QPoint(0, 0)));
+                if (needsPopupOcr && !rootFrame.isNull()) {
+                    // Independently OCR each visible owner-drawn override-redirect popup menu
+                    // (preserves light/dark polarity separately from mainWindow!).
+                    for (const PopupWindowInfo &pw : openPopups) {
+                        const QRect pr = pw.geometry.intersected(rootFrame.rect());
+                        if (pr.width() < 40 || pr.height() < 24) continue;
+                        const QImage popCrop = rootFrame.copy(pr)
+                                                   .scaled(pr.width() * 2, pr.height() * 2,
+                                                           Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                        QList<ControlNode> popNodes = runOcrOnImage(popCrop, 2.0, QPoint(0, 0),
+                                                                    QStringLiteral("6"), pr.topLeft());
+                        for (ControlNode &pn : popNodes) {
+                            pn.controlId = QStringLiteral("ocr_pop_%1").arg(ocrNodes.size() + 1);
+                            pn.role = QStringLiteral("menu_item");
+                            pn.parentPath = QStringLiteral("弹出菜单");
+                            pn.depth = 2;
+                            ocrNodes.append(pn);
+                        }
+                    }
                 }
-                // 2) 1.5x upscaled dropdown/popup/Start-Screen body region (captures "空白工作簿" & opened Ribbon dropdown items!)
-                if (frame.height() > ribbonH + 30) {
-                    const int bodyY = std::max(0, ribbonH - 16);
-                    const int bodyH = std::min(frame.height() - bodyY, 440);
-                    if (bodyH >= 40) {
-                        const QImage bodyCrop = frame.copy(0, bodyY, frame.width(), bodyH)
-                                                    .scaled((frame.width() * 3) / 2, (bodyH * 3) / 2,
-                                                            Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-                        const QList<ControlNode> bodyNodes = runOcrOnImage(bodyCrop, 1.5, QPoint(0, bodyY));
-                        for (ControlNode bn : bodyNodes) {
-                            bn.controlId = QStringLiteral("ocr_b_%1").arg(ocrNodes.size() + 1);
-                            ocrNodes.append(bn);
+                if (needsOcrAugment) {
+                    // 1) 2x upscaled top Ribbon/menu strip for crisp small CJK glyph OCR (e.g. 开始/插入/页面布局/表格/插入列)
+                    const int ribbonH = std::min(frame.height(), 235);
+                    if (ribbonH >= 48) {
+                        const QImage ribbonCrop = frame.copy(0, 0, frame.width(), ribbonH)
+                                                      .scaled(frame.width() * 2, ribbonH * 2,
+                                                              Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                        ocrNodes.append(runOcrOnImage(ribbonCrop, 2.0, QPoint(0, 0)));
+                    }
+                    // 2) 1.5x upscaled dropdown/popup/Start-Screen body region (captures "空白工作簿" & opened Ribbon dropdown items!)
+                    if (frame.height() > ribbonH + 30) {
+                        const int bodyY = std::max(0, ribbonH - 16);
+                        const int bodyH = std::min(frame.height() - bodyY, 440);
+                        if (bodyH >= 40) {
+                            const QImage bodyCrop = frame.copy(0, bodyY, frame.width(), bodyH)
+                                                        .scaled((frame.width() * 3) / 2, (bodyH * 3) / 2,
+                                                                Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                            const QList<ControlNode> bodyNodes = runOcrOnImage(bodyCrop, 1.5, QPoint(0, bodyY));
+                            for (ControlNode bn : bodyNodes) {
+                                bn.controlId = QStringLiteral("ocr_b_%1").arg(ocrNodes.size() + 1);
+                                ocrNodes.append(bn);
+                            }
                         }
                     }
                 }

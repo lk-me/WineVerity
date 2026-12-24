@@ -50,6 +50,7 @@ struct LocatorMatch {
 };
 
 using OcrFrameCallback = std::function<QList<ControlNode>(const QImage &frame, const QPoint &winOrigin)>;
+using LiveProbeCallback = std::function<ControlTreeSnapshot()>;
 
 struct LocatorContext {
     IDisplayDriver *display = nullptr;
@@ -62,6 +63,7 @@ struct LocatorContext {
     AiGateway *aiGateway = nullptr;
     const std::atomic<bool> *cancelFlag = nullptr;
     OcrFrameCallback ocrOverride; // Optional deterministic OCR hook for unit tests
+    LiveProbeCallback liveProbeCallback; // Optional live re-probe hook after parent menu expansion
 };
 
 class ILocatorStrategy {

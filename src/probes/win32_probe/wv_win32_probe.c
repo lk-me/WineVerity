@@ -437,13 +437,33 @@ static void enum_menu_recursive(HWND top_hwnd,
                                 const wchar_t *parent_path,
                                 int depth,
                                 WindowItem *win,
-                                MenuVisitedSet *visited) {
+                                MenuVisitedSet *visited,
+                                BOOL is_popup_menu) {
     if (!hmenu || !win || depth > MAX_MENU_DEPTH) return;
     if (!menu_mark_visited(visited, hmenu)) return;
 
     int count = GetMenuItemCount(hmenu);
     if (count <= 0) return;
     if (count > 256) count = 256;
+
+    /* Pre-scan visible popup row counts so we can compute exact fallback Y bands
+     * if cross-process GetMenuItemRect returns empty under certain Wine builds. */
+    int non_sep_total = 0;
+    int sep_total = 0;
+    if (is_popup_menu && depth == 1) {
+        for (int k = 0; k < count; ++k) {
+            MENUITEMINFOW smii;
+            memset(&smii, 0, sizeof(smii));
+            smii.cbSize = sizeof(smii);
+            smii.fMask = MIIM_FTYPE;
+            if (GetMenuItemInfoW(hmenu, (UINT)k, TRUE, &smii)) {
+                if ((smii.fType & MFT_SEPARATOR) != 0) ++sep_total;
+                else ++non_sep_total;
+            }
+        }
+    }
+    int seen_non_sep = 0;
+    int seen_sep = 0;
 
     for (int i = 0; i < count; ++i) {
         if (win->control_count >= MAX_CONTROLS_PER_WIN || g_global_control_count >= MAX_CONTROLS_GLOBAL) {
@@ -461,8 +481,10 @@ static void enum_menu_recursive(HWND top_hwnd,
             continue;
         }
         if ((mii.fType & MFT_SEPARATOR) != 0) {
+            ++seen_sep;
             continue;
         }
+        int cur_non_sep_idx = seen_non_sep++;
         wchar_t clean_buf[256];
         clean_menu_label(clean_buf, sizeof(clean_buf) / sizeof(clean_buf[0]), raw_buf);
         if (clean_buf[0] == L'\0') {
@@ -472,7 +494,36 @@ static void enum_menu_recursive(HWND top_hwnd,
         RECT rc;
         memset(&rc, 0, sizeof(rc));
         if (depth == 1) {
-            (void)GetMenuItemRect(top_hwnd, hmenu, (UINT)i, &rc);
+            if (is_popup_menu) {
+                (void)GetMenuItemRect(NULL, hmenu, (UINT)i, &rc);
+                if (rc.right <= rc.left || rc.bottom <= rc.top) {
+                    (void)GetMenuItemRect(top_hwnd, hmenu, (UINT)i, &rc);
+                }
+                if ((rc.right <= rc.left || rc.bottom <= rc.top)
+                    && non_sep_total > 0
+                    && win->rect.right > win->rect.left + 8
+                    && win->rect.bottom > win->rect.top + 8) {
+                    long inner_top = win->rect.top + 3;
+                    long inner_h = (win->rect.bottom - win->rect.top) - 6;
+                    long sep_h = 7;
+                    long avail_h = inner_h - (long)sep_total * sep_h;
+                    if (avail_h < non_sep_total * 12) {
+                        sep_h = 3;
+                        avail_h = inner_h - (long)sep_total * sep_h;
+                    }
+                    if (avail_h > 0) {
+                        long row_h = avail_h / non_sep_total;
+                        if (row_h < 12) row_h = 12;
+                        long y0 = inner_top + (long)cur_non_sep_idx * row_h + (long)seen_sep * sep_h;
+                        rc.left = win->rect.left + 2;
+                        rc.right = win->rect.right - 2;
+                        rc.top = y0;
+                        rc.bottom = (y0 + row_h <= win->rect.bottom - 2) ? (y0 + row_h) : (win->rect.bottom - 2);
+                    }
+                }
+            } else {
+                (void)GetMenuItemRect(top_hwnd, hmenu, (UINT)i, &rc);
+            }
         }
 
         ControlItem *item = append_control_slot(win);
@@ -480,7 +531,8 @@ static void enum_menu_recursive(HWND top_hwnd,
 
         item->hwnd = top_hwnd;
         item->source_layer = "menu";
-        copy_wide_trunc(item->class_name, sizeof(item->class_name) / sizeof(item->class_name[0]), L"Win32Menu");
+        copy_wide_trunc(item->class_name, sizeof(item->class_name) / sizeof(item->class_name[0]),
+                        is_popup_menu ? L"#32768Menu" : L"Win32Menu");
         copy_wide_trunc(item->text, sizeof(item->text) / sizeof(item->text[0]), clean_buf);
         copy_wide_trunc(item->parent_path, sizeof(item->parent_path) / sizeof(item->parent_path[0]), parent_path);
         item->rect = rc;
@@ -496,7 +548,7 @@ static void enum_menu_recursive(HWND top_hwnd,
         if (mii.hSubMenu != NULL) {
             wchar_t next_path[512];
             append_path_segment(next_path, sizeof(next_path) / sizeof(next_path[0]), parent_path, clean_buf);
-            enum_menu_recursive(top_hwnd, mii.hSubMenu, next_path, depth + 1, win, visited);
+            enum_menu_recursive(top_hwnd, mii.hSubMenu, next_path, depth + 1, win, visited, is_popup_menu);
         }
     }
 }
@@ -824,12 +876,22 @@ static BOOL CALLBACK enum_top_proc(HWND hwnd, LPARAM lparam) {
     /* Layer 1: Classic Win32 child controls (HWND) */
     EnumChildWindows(hwnd, enum_child_proc, (LPARAM)win);
 
-    /* Layer 2: Win32 HMENU recursive menu bar & submenus */
+    /* Layer 2: Win32 HMENU recursive menu bar & submenus, plus active #32768 popup menus via MN_GETHMENU! */
     HMENU hmenu = GetMenu(hwnd);
+    BOOL is_popup_menu = FALSE;
+    if (hmenu == NULL && _wcsicmp(win->class_name, L"#32768") == 0) {
+        DWORD_PTR hm_res = 0;
+        if (SendMessageTimeoutW(hwnd, 0x01E1 /* MN_GETHMENU */, 0, 0,
+                                SMTO_ABORTIFHUNG | SMTO_BLOCK, 250, &hm_res) != 0
+            && hm_res != 0) {
+            hmenu = (HMENU)(uintptr_t)hm_res;
+            is_popup_menu = TRUE;
+        }
+    }
     if (hmenu != NULL) {
         MenuVisitedSet visited;
         memset(&visited, 0, sizeof(visited));
-        enum_menu_recursive(hwnd, hmenu, L"", 1, win, &visited);
+        enum_menu_recursive(hwnd, hmenu, L"", 1, win, &visited, is_popup_menu);
     }
 
     /* Layer 3: MSAA (oleacc.dll) recursive tree with strict 2000ms budget & hang guard.

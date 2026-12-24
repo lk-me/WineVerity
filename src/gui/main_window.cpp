@@ -80,14 +80,11 @@ MainWindow::MainWindow(const QString &profilesDir, QWidget *parent)
     retranslateUi();
     refreshRecentRunsList();
     updateEmptyPlaceholders();
-    // Preserve & re-display the most recent test result across restarts unless explicitly cleared by the user.
-    const bool skipAutoRestoreForTests = qEnvironmentVariableIsSet("WINEVERITY_IGNORE_SAVED_AI_CONFIG")
-        || QCoreApplication::applicationName().startsWith(QLatin1String("test_"));
-    if (!skipAutoRestoreForTests) {
-        (void)restorePersistedLastResult();
-    }
+    // Fresh launch always starts clean without auto-loading the previous session's report;
+    // historical reports remain safely archived on disk via "Open Report..." / "Recent Runs".
     syncRetestControlsFromConfig();
     updateClearResultsButtonState();
+    updateRetestGeneratedButtonState();
 }
 
 MainWindow::~MainWindow() {
@@ -666,7 +663,7 @@ void MainWindow::setupUi() {
     row2->addStretch(1);
     cfgVBox->addLayout(row2);
 
-    // Row 2b: Prominent dynamic retest quantity control + Full 3500 Retest toggle + inline purpose/when-to-use note
+    // Row 2b: Prominent dynamic retest quantity control + Full 3500 toggle + Phase-2 Retest Generated button + inline note
     auto *retestRow = new QHBoxLayout();
     retestRow->setSpacing(8);
     m_lblRetestCount = new QLabel(m_cfgFullCard);
@@ -676,6 +673,10 @@ void MainWindow::setupUi() {
     m_spinRetestCount->setMinimumWidth(98);
     m_spinRetestCount->setMaximumWidth(120);
     m_chkFull3500Retest = new QCheckBox(m_cfgFullCard);
+    m_btnRetestGenerated = new QPushButton(m_cfgFullCard);
+    m_btnRetestGenerated->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    m_btnRetestGenerated->setCursor(Qt::PointingHandCursor);
+    m_btnRetestGenerated->setEnabled(false);
     m_lblRetestHint = new QLabel(m_cfgFullCard);
     m_lblRetestHint->setObjectName(QStringLiteral("AppleMutedLabel"));
     m_lblRetestHint->setFont(AppleTheme::preferredFont(9));
@@ -683,6 +684,7 @@ void MainWindow::setupUi() {
     retestRow->addWidget(m_lblRetestCount);
     retestRow->addWidget(m_spinRetestCount);
     retestRow->addWidget(m_chkFull3500Retest);
+    retestRow->addWidget(m_btnRetestGenerated);
     retestRow->addWidget(m_lblRetestHint, 1);
     cfgVBox->addLayout(retestRow);
 
@@ -956,6 +958,7 @@ void MainWindow::setupUi() {
     connect(m_btnAnalyze, &QPushButton::clicked, this, &MainWindow::onAnalyzeClicked);
     connect(m_editInput, &QLineEdit::textChanged, this, [this](const QString &) {
         updateStartButtonState();
+        updateRetestGeneratedButtonState();
         updateCompactConfigSummary();
     });
     connect(m_comboEntry, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onEntryChanged);
@@ -981,6 +984,7 @@ void MainWindow::setupUi() {
     connect(m_btnClearResults, &QPushButton::clicked, this, &MainWindow::onClearResultsClicked);
     connect(m_spinRetestCount, QOverload<int>::of(&QSpinBox::valueChanged), this, &MainWindow::onRetestCountChanged);
     connect(m_chkFull3500Retest, &QCheckBox::toggled, this, &MainWindow::onFull3500RetestToggled);
+    connect(m_btnRetestGenerated, &QPushButton::clicked, this, &MainWindow::onRetestGeneratedCasesClicked);
     connect(m_regSpecWidget, &RegressionSpecWidget::replayFixedStressRequested,
             this, &MainWindow::onReplayFixedStressRequested);
     connect(m_aiStudioWidget, &AiCaseStudioWidget::casesAppliedToPlan,
@@ -1285,9 +1289,30 @@ void MainWindow::selectInputPathWithoutAnalyzing(const QString &path) {
     if (m_running || m_analyzing || m_closing) return;
     const QString trimmed = path.trimmed();
     if (trimmed.isEmpty()) return;
+    const bool switchedTarget = (trimmed != m_analyzedInputPath);
     m_editInput->setText(trimmed);
-    m_lastStatusMessage = trBi("已选择安装包/入口：%1，请点击“开始分析”按钮执行静态分析。",
-                               "Selected package/entry: %1. Click 'Start Analysis' to run static analysis.")
+    // Switching to a new .deb / package MUST immediately clear previous test cases & report!
+    if (switchedTarget || m_hasOutcome) {
+        clearDisplayedResultsSilently();
+        m_analyzedInputPath.clear();
+        m_analyzedFileSize = -1;
+        m_analyzedMtimeMs = -1;
+        m_manifest = AppManifest{};
+        m_previewPlan = TestPlan{};
+        m_planValid = false;
+        m_planErrorHint.clear();
+        if (m_comboEntry) {
+            const QSignalBlocker blocker(m_comboEntry);
+            m_comboEntry->clear();
+        }
+        if (m_treeModel) m_treeModel->clear();
+        updateEmptyPlaceholders();
+        updateSummaryBanner();
+        updateStartButtonState();
+        updateCompactConfigSummary();
+    }
+    m_lastStatusMessage = trBi("已选择新安装包/入口：%1（已清空旧用例），请点击“开始分析”按钮执行静态分析。",
+                               "Selected new package/entry: %1 (cleared previous cases). Click 'Start Analysis' to analyze.")
                               .arg(QFileInfo(trimmed).fileName());
     statusBar()->showMessage(m_lastStatusMessage, 6000);
 }
@@ -1480,6 +1505,9 @@ void MainWindow::onAnalyzeFinished() {
 }
 
 void MainWindow::applyAnalyzeOutcome(const AnalyzeOutcome &outcome, bool showErrorDialog) {
+    // Analyzing a package always clears previous test results so the tree shows ONLY the new target's cases!
+    clearDisplayedResultsSilently();
+
     auto resetInvalidAnalysis = [&]() {
         m_analyzedInputPath.clear();
         m_analyzedFileSize = -1;
@@ -1492,11 +1520,8 @@ void MainWindow::applyAnalyzeOutcome(const AnalyzeOutcome &outcome, bool showErr
             const QSignalBlocker blocker(m_comboEntry);
             m_comboEntry->clear();
         }
-        // Preserve previously displayed test results unless user explicitly cleared them or started a new run!
-        if (!m_hasOutcome) {
-            m_treeModel->clear();
-            updateEmptyPlaceholders();
-        }
+        m_treeModel->clear();
+        updateEmptyPlaceholders();
         updateCompactConfigSummary();
         updateSummaryBanner();
         updateStartButtonState();
@@ -1926,6 +1951,10 @@ void MainWindow::onStartTestClicked() {
     opts.aiModel = m_aiConfig.model;
     opts.enableAiDocAuthoring = opts.aiEnabled && m_aiConfig.enableDocDrivenAuthoring;
     opts.deepUiCrawl = opts.aiEnabled && (opts.intensity == Intensity::High) && m_aiConfig.deepUiCrawl;
+    // Two-phase GUI workflow: Phase 1 ("开始测试") focuses on FIXED + AI_PLANNED tests and catalogs
+    // discovered dynamic UI cases into authored_ui_cases.json WITHOUT executing them yet; once Phase 1
+    // finishes, the user clicks "再测生成用例" to launch Phase 2 execution!
+    opts.executeGeneratedDynamicCases = false;
     if (m_aiStudioWidget) {
         opts.tutorialFiles = m_aiStudioWidget->tutorialFiles();
         opts.tutorialVideos = m_aiStudioWidget->tutorialVideos();
@@ -2178,6 +2207,7 @@ void MainWindow::applyRunOutcome(const RunOutcome &outcome) {
     m_runDoc.loadFromLiveOutcome(outcome);
     m_lastOutcome = m_runDoc.outcome;
     m_hasOutcome = true;
+    loadGeneratedCatalogFromOutcome();
     setRunningState(false);
     renderActiveRunDocument();
     refreshRecentRunsList();
@@ -2185,6 +2215,8 @@ void MainWindow::applyRunOutcome(const RunOutcome &outcome) {
         persistLastDisplayedResult(m_lastOutcome.reportDir, false);
     }
     updateClearResultsButtonState();
+    updateRetestGeneratedButtonState();
+    syncRetestControlsFromConfig();
 }
 
 bool MainWindow::openReportDirectory(const QString &reportDir, QString *errorOut) {
@@ -2200,9 +2232,12 @@ bool MainWindow::openReportDirectory(const QString &reportDir, QString *errorOut
     m_runDoc = std::move(loaded);
     m_lastOutcome = m_runDoc.outcome;
     m_hasOutcome = true;
+    loadGeneratedCatalogFromOutcome();
     renderActiveRunDocument();
     persistLastDisplayedResult(m_runDoc.sourceDir, false);
     updateClearResultsButtonState();
+    updateRetestGeneratedButtonState();
+    syncRetestControlsFromConfig();
     m_lastStatusMessage = m_runDoc.outcome.result.isLegacyReport
         ? trBi("已按 Schema 0.3 只读重算加载历史 0.2 报告：%1",
                "Loaded legacy 0.2 report (read-only recalculated under Schema 0.3): %1")
@@ -2261,7 +2296,7 @@ bool MainWindow::restorePersistedLastResult() {
     return false;
 }
 
-void MainWindow::clearCurrentResults() {
+void MainWindow::clearDisplayedResultsSilently() {
     if (m_running || m_analyzing || m_closing) return;
     ++m_activeRunGen;
     m_liveCaseResultsById.clear();
@@ -2275,6 +2310,9 @@ void MainWindow::clearCurrentResults() {
     m_liveBlockedCount = 0;
     m_liveOtherCount = 0;
     m_userPinnedInspectDuringRun = false;
+    m_generatedCatalogCases.clear();
+    m_generatedCatalogInputPath.clear();
+    m_generatedCatalogEntryId.clear();
     m_runDoc.clear();
     m_lastOutcome = RunOutcome{};
     m_hasOutcome = false;
@@ -2285,6 +2323,176 @@ void MainWindow::clearCurrentResults() {
     if (m_btnReportExportMd) m_btnReportExportMd->setEnabled(false);
     if (m_btnReportExportHtml) m_btnReportExportHtml->setEnabled(false);
     if (m_btnReportExportPdf) m_btnReportExportPdf->setEnabled(false);
+    updateClearResultsButtonState();
+    updateRetestGeneratedButtonState();
+}
+
+void MainWindow::loadGeneratedCatalogFromOutcome() {
+    m_generatedCatalogCases.clear();
+    m_generatedCatalogInputPath.clear();
+    m_generatedCatalogEntryId.clear();
+    if (!m_hasOutcome) return;
+
+    m_generatedCatalogInputPath = !m_lastOutcome.result.manifest.inputPath.isEmpty()
+        ? m_lastOutcome.result.manifest.inputPath
+        : (m_editInput ? m_editInput->text().trimmed() : QString());
+    m_generatedCatalogEntryId = m_lastOutcome.result.entryId;
+
+    if (!m_lastOutcome.result.authoredUiCatalog.isEmpty()) {
+        m_generatedCatalogCases = m_lastOutcome.result.authoredUiCatalog;
+        return;
+    }
+
+    // Fallback: load from replay_bundle/authored_ui_cases.json on disk (e.g. when reopening a Phase-1 report)
+    const QString baseDir = !m_runDoc.sourceDir.isEmpty() ? m_runDoc.sourceDir : m_lastOutcome.reportDir;
+    if (baseDir.isEmpty()) return;
+    const QString catPath = baseDir + QStringLiteral("/replay_bundle/authored_ui_cases.json");
+    QFile f(catPath);
+    if (!f.open(QIODevice::ReadOnly)) return;
+    QJsonParseError pe;
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &pe);
+    if (pe.error != QJsonParseError::NoError || !doc.isObject()) return;
+    const QJsonArray arr = doc.object().value(QLatin1String("cases")).toArray();
+    for (const QJsonValue &v : arr) {
+        if (!v.isObject()) continue;
+        TestCaseSpec tc;
+        QList<ValidationError> errs;
+        if (PlanCompiler::parseCaseJson(v.toObject(), &tc, &errs)) {
+            m_generatedCatalogCases.append(tc);
+        }
+    }
+}
+
+void MainWindow::updateRetestGeneratedButtonState() {
+    if (!m_btnRetestGenerated) return;
+    const int n = m_generatedCatalogCases.size();
+    if (n > 0) {
+        m_btnRetestGenerated->setText(trBi("再测生成用例 (%1)", "Retest Gen (%1)").arg(n));
+    } else {
+        m_btnRetestGenerated->setText(trBi("再测生成用例", "Retest Gen"));
+    }
+    const bool busy = m_running || m_analyzing || m_closing;
+    const bool aiOn = m_chkAiEnabled && m_chkAiEnabled->isChecked();
+    const QString effInput = (m_editInput && !m_editInput->text().trimmed().isEmpty())
+        ? m_editInput->text().trimmed()
+        : m_generatedCatalogInputPath;
+    const bool hasInput = !effInput.isEmpty() && QFileInfo::exists(effInput);
+    const bool canRun = !busy && aiOn && n > 0 && hasInput;
+    m_btnRetestGenerated->setEnabled(canRun);
+    if (n <= 0) {
+        m_btnRetestGenerated->setToolTip(
+            trBi("需先完成一轮 HIGH 高强度测试（自动扫描界面生成动态用例库）后，方可点击此按钮开始二轮实机再测。",
+                 "Run Phase-1 HIGH test first to discover & catalog dynamic UI cases, then click here to run Phase 2."));
+    } else if (!aiOn) {
+        m_btnRetestGenerated->setToolTip(
+            trBi("已编录 %1 条动态用例，请先勾选「启用 AI 网关」后再开始二轮再测。",
+                 "%1 generated cases ready; enable AI Gateway first to start Phase-2 retest.").arg(n));
+    } else if (!hasInput) {
+        m_btnRetestGenerated->setToolTip(
+            trBi("已编录 %1 条动态用例，但找不到原安装包路径，请在顶部重新选择安装包。",
+                 "%1 generated cases ready, but original package path not found; select it above.").arg(n));
+    } else {
+        const int cap = std::min(n, std::max(1, m_aiConfig.maxExecDynamicCases));
+        m_btnRetestGenerated->setToolTip(
+            trBi("点击开始二轮测试：将从首轮生成的 %1 条动态界面用例中实机执行 %2 条（受「动态回测数量」与「全量 3500 回测」控制）。",
+                 "Start Phase-2 retest: executes %2 of %1 Phase-1 generated dynamic UI cases (controlled by Retest Count / Full 3500).")
+                .arg(n).arg(cap));
+    }
+}
+
+void MainWindow::onRetestGeneratedCasesClicked() {
+    if (m_running || m_analyzing || m_runWatcher.isRunning() || m_closing) {
+        return;
+    }
+    if (m_generatedCatalogCases.isEmpty()) {
+        QMessageBox::information(this,
+                                 trBi("尚无已生成的动态用例", "No Generated Cases Available"),
+                                 trBi("请先完成一轮高强度测试（自动扫描界面并生成动态用例库），完成后再点击“再测生成用例”。",
+                                      "Complete a Phase-1 HIGH run first to generate the dynamic UI case catalog, then click Retest Gen."));
+        return;
+    }
+    if (!m_chkAiEnabled || !m_chkAiEnabled->isChecked()) {
+        QMessageBox::warning(this,
+                             trBi("需先开启 AI 网关", "AI Gateway Required"),
+                             trBi("请先勾选「启用 AI 网关」后再启动生成用例的二轮再测。",
+                                  "Please enable AI Gateway before starting Phase-2 dynamic case retest."));
+        return;
+    }
+    QString inputPath = m_editInput ? m_editInput->text().trimmed() : QString();
+    if (inputPath.isEmpty() || !QFileInfo::exists(inputPath)) {
+        inputPath = m_generatedCatalogInputPath;
+    }
+    if (inputPath.isEmpty() || !QFileInfo::exists(inputPath)) {
+        QMessageBox::warning(this,
+                             trBi("缺少目标安装包", "Target Package Missing"),
+                             trBi("找不到原安装包或启动入口，请先在顶部输入栏选择对应安装包。",
+                                  "Original package or launch entry not found; please select it in the top input bar."));
+        return;
+    }
+
+    // Prioritize clean multi-char control labels first (matching DeepUiCrawler sampling quality)
+    const int budget = std::min(m_generatedCatalogCases.size(), std::max(1, m_aiConfig.maxExecDynamicCases));
+    auto isCleanLabel = [](const TestCaseSpec &c) -> bool {
+        if (c.steps.isEmpty()) return false;
+        const QString tn = c.steps.last().action == QLatin1String("click")
+            ? c.steps.last().params.value(QLatin1String("target_name")).toString().trimmed()
+            : c.steps.first().params.value(QLatin1String("target_name")).toString().trimmed();
+        return tn.size() >= 2;
+    };
+    QList<TestCaseSpec> chosen;
+    chosen.reserve(budget);
+    for (int pass = 0; pass < 3 && chosen.size() < budget; ++pass) {
+        for (const TestCaseSpec &tc : m_generatedCatalogCases) {
+            if (chosen.size() >= budget) break;
+            const bool clean = isCleanLabel(tc);
+            const bool match = (pass == 0 && clean && tc.severity == Severity::P1)
+                || (pass == 1 && clean && tc.severity != Severity::P1)
+                || (pass == 2 && !clean);
+            if (match) chosen.append(tc);
+        }
+    }
+
+    RunOptions opts;
+    opts.inputPath = inputPath;
+    if (m_analyzedInputPath == opts.inputPath && !m_manifest.entries.isEmpty()) {
+        opts.precomputedManifest = m_manifest;
+        opts.precomputedFileSize = m_analyzedFileSize;
+        opts.precomputedMtimeMs = m_analyzedMtimeMs;
+    }
+    opts.entryId = (m_comboEntry && m_comboEntry->currentIndex() >= 0)
+        ? m_comboEntry->currentData().toString()
+        : m_generatedCatalogEntryId;
+    opts.explicitProfileId = m_comboProfile ? m_comboProfile->currentData().toString() : QString();
+    opts.profilesDir = m_profilesDir;
+    if (!m_reportBaseDirOverride.isEmpty()) {
+        opts.reportBaseDir = m_reportBaseDirOverride;
+    }
+    opts.intensity = Intensity::High;
+    opts.aiEnabled = true;
+    opts.aiConfig = m_aiConfig;
+    opts.aiConfig.enabled = true;
+    opts.aiModel = m_aiConfig.model;
+    opts.enableAiDocAuthoring = false;
+    opts.deepUiCrawl = false;
+    opts.executeGeneratedDynamicCases = false;
+    opts.dynamicCatalogReplayMode = true;
+    opts.dynamicReplayCases = chosen;
+    opts.loginStrategy = m_comboLogin ? m_comboLogin->currentData().toString() : QStringLiteral("skip");
+    opts.retainSandbox = m_chkAutoDeleteSandbox ? !m_chkAutoDeleteSandbox->isChecked() : false;
+    opts.readyTimeoutMsOverride = m_readyTimeoutOverrideMs;
+    opts.stableWindowMsOverride = m_stableWindowOverrideMs;
+    opts.useInstalledAppRoot = m_useInstalledAppRoot;
+    if (m_regSpecWidget) {
+        opts.traceWineApi = m_regSpecWidget->traceWineApiEnabled();
+        opts.traceModules = m_regSpecWidget->traceWineModules();
+    }
+    selectWorkspacePage(0, false);
+    launchRunWithOptions(std::move(opts));
+}
+
+void MainWindow::clearCurrentResults() {
+    if (m_running || m_analyzing || m_closing) return;
+    clearDisplayedResultsSilently();
     persistLastDisplayedResult(QString(), true);
 
     if (m_planValid && !m_previewPlan.cases.isEmpty()) {
@@ -2298,6 +2506,8 @@ void MainWindow::clearCurrentResults() {
     updateSummaryBanner();
     syncRegressionSpecContext();
     updateClearResultsButtonState();
+    updateRetestGeneratedButtonState();
+    syncRetestControlsFromConfig();
     m_lastStatusMessage = trBi("已清空当前显示的测试结果（历史报告文件仍保留在磁盘中）。",
                                "Cleared displayed test results (saved report files on disk remain intact).");
     statusBar()->showMessage(m_lastStatusMessage, 6000);
@@ -2367,26 +2577,38 @@ void MainWindow::syncRetestControlsFromConfig() {
         m_chkFull3500Retest->setChecked(aiOn && isHigh && cur >= 3500);
         m_chkFull3500Retest->setEnabled(canUseRetest);
     }
+    const int catCount = m_generatedCatalogCases.size();
     if (m_lblRetestHint) {
         if (!aiOn) {
             m_lblRetestHint->setText(
-                trBi("需先开启「启用 AI 网关」并切至「高强度 (HIGH)」才可用；用于控制 AI 实机回测用例数（日常快速验收保持抽样，发版前全界面深度覆盖时勾选全量 3500）",
-                     "Requires Enable AI + HIGH intensity; controls live dynamic UI retest count (keep sampling for daily checks, use Full 3500 before release)"));
+                trBi("需先开启「启用 AI 网关」并切至 HIGH 才可用；首轮测试将扫描界面生成用例库，完成后点「再测生成用例」二轮回测（日常抽样，发版前选 3500 全量）",
+                     "Requires Enable AI + HIGH; Phase 1 catalogs discovered UI cases, then click 'Retest Gen' for Phase 2 (sampling for daily, Full 3500 before release)"));
         } else if (!isHigh) {
             m_lblRetestHint->setText(
-                trBi("需将测试强度切至「高强度 (HIGH)」才可用；用于控制 AI 实机回测用例数（日常快速验收保持抽样，发版前全界面深度覆盖时勾选全量 3500）",
-                     "Switch intensity to HIGH to configure; controls live dynamic UI retest count (keep sampling for daily checks, use Full 3500 before release)"));
+                trBi("需将测试强度切至「高强度 (HIGH)」才可用；首轮扫描生成用例后，点「再测生成用例」按设定数量二轮回测（发版前选 3500 全量）",
+                     "Switch to HIGH intensity; Phase 1 catalogs UI cases, then click 'Retest Gen' for Phase 2 (use Full 3500 before release)"));
+        } else if (catCount > 0) {
+            m_lblRetestHint->setText(
+                cur >= 3500
+                    ? trBi("首轮已生成 %1 条动态用例！当前已选全量 3500（发版前全界面深度覆盖），点击「再测生成用例」开始二轮实机回测",
+                           "%1 generated cases ready! Full 3500 selected (pre-release deep coverage); click 'Retest Gen' to start Phase 2")
+                          .arg(catCount)
+                    : trBi("首轮已生成 %1 条动态用例！点击「再测生成用例」将实机执行 %2 条（日常快速验收保持抽样，发版前勾选全量 3500）",
+                           "%1 generated cases ready! Click 'Retest Gen' to execute %2 (sampling for daily checks, Full 3500 before release)")
+                          .arg(catCount)
+                          .arg(std::min(catCount, std::max(1, cur))));
         } else if (cur >= 3500) {
             m_lblRetestHint->setText(
-                trBi("说明：用于发版前全界面深度覆盖与压力验证（HIGH 模式实机回测最多 3500 条，耗时约 20–40 分钟；日常快速验证可取消勾选恢复抽样）",
-                     "Purpose: Pre-release exhaustive UI coverage & stress check in HIGH mode (up to 3500 cases, ~20–40 min; uncheck for fast daily checks)"));
+                trBi("说明：已设二轮全量 3500 回测（用于发版前全界面深度覆盖）；先点「开始测试」完成首轮并生成用例，结束后再点「再测生成用例」",
+                     "Purpose: Phase-2 Full 3500 selected (pre-release deep coverage); run Phase 1 first to generate cases, then click 'Retest Gen'"));
         } else {
             m_lblRetestHint->setText(
-                trBi("说明：设置 HIGH 模式下实机回测的动态界面用例数；日常快速验收用默认抽样（当前 %1 条），发版前做全界面深度覆盖时勾选「全量 3500 回测」",
-                     "Purpose: Sets live dynamic UI cases run in HIGH mode; keep sampling (%1) for fast daily checks, check Full 3500 for pre-release deep coverage")
+                trBi("说明：首轮先测基础/AI 用例并扫描界面生成动态用例，完成后点「再测生成用例」执行（当前抽样 %1 条，日常快速验收用抽样，发版前勾全量 3500）",
+                     "Purpose: Phase 1 runs base/AI cases & catalogs UI cases; then click 'Retest Gen' (%1 sample for daily checks, Full 3500 before release)")
                     .arg(cur));
         }
     }
+    updateRetestGeneratedButtonState();
     updateCompactConfigSummary();
 }
 

@@ -9,6 +9,7 @@
 #include <QBuffer>
 #include <QJsonArray>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QSet>
 #include <QStandardPaths>
 #include <QThread>
@@ -112,10 +113,17 @@ QList<ControlNode> runTesseractOnWindowFrame(const QImage &frame, const QPoint &
 }
 
 QString normalizeUiLabelForMatch(const QString &raw) {
-    QString s = ControlTreeSnapshot::stripMenuMnemonic(raw);
+    QString s = raw.trimmed();
+    // Strip trailing shortcut parentheticals appended by clean_menu_label, e.g. "打开(O)... (Ctrl+O)" -> "打开(O)..."
+    static const QRegularExpression kTrailingShortcutRx(
+        QStringLiteral(R"(\s*\(((?:Ctrl|Alt|Shift|Win|Cmd|F\d{1,2}|Del|Delete|Ins|Esc|Enter|Tab|Space|Home|End|PgUp|PgDn)[+\w\s\-/]*)\)\s*$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    s.remove(kTrailingShortcutRx);
+    s = ControlTreeSnapshot::stripMenuMnemonic(s);
     while (s.endsWith(QLatin1Char('.')) || s.endsWith(QChar(0x2026))) {
         s.chop(1);
     }
+    s = ControlTreeSnapshot::stripMenuMnemonic(s);
     return s.trimmed();
 }
 
@@ -147,15 +155,56 @@ QStringList bilingualMenuAliases(const QString &label) {
         {QStringLiteral("格式"), QStringLiteral("Format")},
         {QStringLiteral("新建"), QStringLiteral("New")},
         {QStringLiteral("打开"), QStringLiteral("Open")},
+        {QStringLiteral("打开为"), QStringLiteral("Open As")},
+        {QStringLiteral("打开为智能对象"), QStringLiteral("Open as Smart Object")},
+        {QStringLiteral("最近打开文件"), QStringLiteral("Open Recent")},
+        {QStringLiteral("关闭"), QStringLiteral("Close")},
+        {QStringLiteral("关闭全部"), QStringLiteral("Close All")},
+        {QStringLiteral("存储"), QStringLiteral("保存"), QStringLiteral("Save")},
+        {QStringLiteral("存储为"), QStringLiteral("另存为"), QStringLiteral("Save As")},
+        {QStringLiteral("存储为 Web 所用格式"), QStringLiteral("Save for Web"), QStringLiteral("Save for Web & Devices")},
+        {QStringLiteral("恢复"), QStringLiteral("Revert")},
+        {QStringLiteral("置入"), QStringLiteral("Place"), QStringLiteral("Place Embedded")},
+        {QStringLiteral("导入"), QStringLiteral("Import")},
+        {QStringLiteral("导出"), QStringLiteral("Export")},
+        {QStringLiteral("自动"), QStringLiteral("Automate")},
+        {QStringLiteral("脚本"), QStringLiteral("Scripts")},
+        {QStringLiteral("文件简介"), QStringLiteral("File Info")},
         {QStringLiteral("打印"), QStringLiteral("Print")},
+        {QStringLiteral("还原"), QStringLiteral("撤销"), QStringLiteral("Undo")},
+        {QStringLiteral("剪切"), QStringLiteral("Cut")},
+        {QStringLiteral("拷贝"), QStringLiteral("复制"), QStringLiteral("Copy")},
+        {QStringLiteral("粘贴"), QStringLiteral("Paste")},
+        {QStringLiteral("填充"), QStringLiteral("Fill")},
+        {QStringLiteral("描边"), QStringLiteral("Stroke")},
+        {QStringLiteral("自由变换"), QStringLiteral("Free Transform")},
+        {QStringLiteral("变换"), QStringLiteral("Transform")},
         {QStringLiteral("选项"), QStringLiteral("首选项"), QStringLiteral("Options"), QStringLiteral("Preferences")},
+        {QStringLiteral("模式"), QStringLiteral("Mode")},
         {QStringLiteral("调整"), QStringLiteral("Adjustments")},
+        {QStringLiteral("图像大小"), QStringLiteral("Image Size")},
+        {QStringLiteral("画布大小"), QStringLiteral("Canvas Size")},
+        {QStringLiteral("裁剪"), QStringLiteral("Crop")},
+        {QStringLiteral("全部"), QStringLiteral("全选"), QStringLiteral("All"), QStringLiteral("Select All")},
+        {QStringLiteral("取消选择"), QStringLiteral("Deselect")},
+        {QStringLiteral("重新选择"), QStringLiteral("Reselect")},
+        {QStringLiteral("反向"), QStringLiteral("Inverse")},
+        {QStringLiteral("色彩范围"), QStringLiteral("Color Range")},
+        {QStringLiteral("调整边缘"), QStringLiteral("Refine Edge")},
+        {QStringLiteral("修改"), QStringLiteral("Modify")},
+        {QStringLiteral("羽化"), QStringLiteral("Feather")},
+        {QStringLiteral("变换选区"), QStringLiteral("Transform Selection")},
+        {QStringLiteral("载入选区"), QStringLiteral("Load Selection")},
+        {QStringLiteral("存储选区"), QStringLiteral("Save Selection")},
+        {QStringLiteral("模糊"), QStringLiteral("Blur")},
+        {QStringLiteral("锐化"), QStringLiteral("Sharpen")},
         {QStringLiteral("历史记录"), QStringLiteral("History")},
         {QStringLiteral("通道"), QStringLiteral("Channels")},
         {QStringLiteral("路径"), QStringLiteral("Paths")},
         {QStringLiteral("颜色"), QStringLiteral("Color")},
         {QStringLiteral("样式"), QStringLiteral("Styles")},
         {QStringLiteral("动作"), QStringLiteral("Actions")},
+        {QStringLiteral("关于"), QStringLiteral("About")},
     };
     for (const QStringList &grp : kAliasGroups) {
         bool hit = false;
@@ -340,11 +389,25 @@ LocatorMatch LocatorChain::locateViaControlTree(const LocatorTarget &target, con
     const QString tClass = target.targetClass.trimmed();
     const QString tPath = target.targetPath.trimmed();
 
+    const QRect saneBounds = ctx.windowGeometry.isValid()
+        ? ctx.windowGeometry.adjusted(-48, -48, 48, 48)
+        : QRect(0, 0, 4096, 4096);
+    auto isOnScreenControl = [&](const ControlNode &c) -> bool {
+        if (!c.rect.isValid() || c.rect.width() <= 0 || c.rect.height() <= 0) return false;
+        const QPoint ctr = c.rect.center();
+        if (ctr.x() < 0 || ctr.y() < 0 || ctr.x() > 4096 || ctr.y() > 4096) return false;
+        // Guard against offscreen hidden Win32 child widgets (e.g. Photoshop CS6 placing hidden panels at y=10745)
+        if (c.sourceLayer != QLatin1String("menu") && ctx.windowGeometry.isValid() && !saneBounds.contains(ctr)) {
+            return false;
+        }
+        return true;
+    };
+
     QList<ControlNode> matches;
     for (const auto &w : ctx.controlTree->windows) {
         for (const auto &c : w.controls) {
             if (c.sourceLayer == QLatin1String("ocr")) continue;
-            if (!c.visible || !c.enabled || !c.rect.isValid()) continue;
+            if (!c.visible || !c.enabled || !isOnScreenControl(c)) continue;
             if (!tName.isEmpty() && c.name.trimmed().compare(tName, Qt::CaseInsensitive) != 0) continue;
             if (!tRole.isEmpty() && c.role.trimmed().compare(tRole, Qt::CaseInsensitive) != 0) continue;
             if (!tClass.isEmpty() && c.className.trimmed().compare(tClass, Qt::CaseInsensitive) != 0) continue;
@@ -354,6 +417,34 @@ LocatorMatch LocatorChain::locateViaControlTree(const LocatorTarget &target, con
                 continue;
             }
             matches.append(c);
+        }
+    }
+
+    // Fallback: normalized mnemonic/shortcut stripping + bilingual alias matching on visible Win32/HMENU controls
+    // (e.g. target "Open..." / "Save As..." -> Win32 #32768 popup item "打开(O)... (Ctrl+O)" / "存储为(A)... (Shift+Ctrl+S)").
+    if (matches.isEmpty()) {
+        QString leafWanted = !tName.isEmpty() ? tName : tPath;
+        if (leafWanted.contains(QLatin1String(">"))) {
+            leafWanted = leafWanted.section(QLatin1Char('>'), -1).trimmed();
+        }
+        const QStringList aliases = bilingualMenuAliases(leafWanted);
+        if (!aliases.isEmpty()) {
+            for (const auto &w : ctx.controlTree->windows) {
+                for (const auto &c : w.controls) {
+                    if (c.sourceLayer == QLatin1String("ocr")) continue;
+                    if (!c.visible || !c.enabled || !isOnScreenControl(c)) continue;
+                    if (!tRole.isEmpty() && c.role.trimmed().compare(tRole, Qt::CaseInsensitive) != 0) continue;
+                    if (!tClass.isEmpty() && c.className.trimmed().compare(tClass, Qt::CaseInsensitive) != 0) continue;
+                    const QString cNorm = normalizeUiLabelForMatch(c.name);
+                    if (cNorm.isEmpty()) continue;
+                    for (const QString &al : aliases) {
+                        if (cNorm.compare(al, Qt::CaseInsensitive) == 0) {
+                            matches.append(c);
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -585,14 +676,21 @@ LocatorMatch LocatorChain::locateViaOfflineOcr(const LocatorTarget &target, cons
             }
         }
     }
-    // 2. Otherwise run fresh OCR on live window frame (via test override or local tesseract)
+    // 2. Otherwise run fresh OCR on live frame (using captureScreen when override-redirect popups are open!)
     if (ocrNodes.isEmpty() && ctx.display && ctx.windowId != 0) {
-        const QImage frame = ctx.display->captureWindow(ctx.windowId);
+        const bool hasOpenPopups = ctx.display->supportsPopupObservation()
+                                   && !ctx.display->listOverrideRedirectPopups().isEmpty();
+        QImage frame = hasOpenPopups ? ctx.display->captureScreen() : QImage();
+        QPoint frameOrigin = QPoint(0, 0);
+        if (frame.isNull()) {
+            frame = ctx.display->captureWindow(ctx.windowId);
+            frameOrigin = ctx.windowGeometry.topLeft();
+        }
         if (!frame.isNull()) {
             if (ctx.ocrOverride) {
-                ocrNodes = ctx.ocrOverride(frame, ctx.windowGeometry.topLeft());
+                ocrNodes = ctx.ocrOverride(frame, frameOrigin);
             } else if (ctx.capabilities.offlineOcrAvailable) {
-                ocrNodes = runTesseractOnWindowFrame(frame, ctx.windowGeometry.topLeft(), ctx.windowId);
+                ocrNodes = runTesseractOnWindowFrame(frame, frameOrigin, ctx.windowId);
             }
         }
     }
@@ -684,7 +782,20 @@ LocatorMatch LocatorChain::locateViaVisionSom(const LocatorTarget &target, const
         return m;
     }
 
-    const QImage frame = ctx.display->captureWindow(ctx.windowId);
+    // CRITICAL: When override-redirect dropdown/popup menus (#32768 / owner-drawn Ribbon galleries) are open,
+    // captureScreen() includes the floating popup overlay whereas captureWindow(mainWindow) is completely blind to it!
+    const bool hasOpenPopups = ctx.display->supportsPopupObservation()
+                               && !ctx.display->listOverrideRedirectPopups().isEmpty();
+    QImage frame = hasOpenPopups ? ctx.display->captureScreen() : QImage();
+    QPoint frameOrigin = QPoint(0, 0);
+    QRect frameGeom;
+    if (!frame.isNull()) {
+        frameGeom = frame.rect();
+    } else {
+        frame = ctx.display->captureWindow(ctx.windowId);
+        frameOrigin = ctx.windowGeometry.topLeft();
+        frameGeom = ctx.windowGeometry.isValid() ? ctx.windowGeometry : frame.rect();
+    }
     if (frame.isNull()) {
         m.reasonCode = QStringLiteral("SOM_FRAME_UNAVAILABLE");
         m.detail = QStringLiteral("Window frame unavailable for SoM");
@@ -708,9 +819,9 @@ LocatorMatch LocatorChain::locateViaVisionSom(const LocatorTarget &target, const
     if (!ctx.controlTree || !ctx.controlTree->valid || (!hasOcrNodes && leafCount <= 20)) {
         QList<ControlNode> ocrNodes;
         if (ctx.ocrOverride) {
-            ocrNodes = ctx.ocrOverride(frame, ctx.windowGeometry.topLeft());
+            ocrNodes = ctx.ocrOverride(frame, frameOrigin);
         } else if (ctx.capabilities.offlineOcrAvailable) {
-            ocrNodes = runTesseractOnWindowFrame(frame, ctx.windowGeometry.topLeft(), ctx.windowId);
+            ocrNodes = runTesseractOnWindowFrame(frame, frameOrigin, ctx.windowId);
         }
         if (!ocrNodes.isEmpty()) {
             if (ctx.controlTree && ctx.controlTree->valid) {
@@ -721,14 +832,14 @@ LocatorMatch LocatorChain::locateViaVisionSom(const LocatorTarget &target, const
                 WindowControlTree wt;
                 wt.hwndHex = QStringLiteral("0x%1").arg(ctx.windowId, 0, 16);
                 wt.title = ctx.windowTitle;
-                wt.rect = ctx.windowGeometry.isValid() ? ctx.windowGeometry : frame.rect();
+                wt.rect = frameGeom;
                 augmentedTree.windows.append(wt);
             }
             if (augmentedTree.windows.isEmpty()) {
                 WindowControlTree wt;
                 wt.hwndHex = QStringLiteral("0x%1").arg(ctx.windowId, 0, 16);
                 wt.title = ctx.windowTitle;
-                wt.rect = ctx.windowGeometry.isValid() ? ctx.windowGeometry : frame.rect();
+                wt.rect = frameGeom;
                 augmentedTree.windows.append(wt);
             }
             augmentedTree.windows.first().controls.append(ocrNodes);
@@ -754,8 +865,8 @@ LocatorMatch LocatorChain::locateViaVisionSom(const LocatorTarget &target, const
     }
 
     const QImage redactedFrame = PrivacyGuard::redactImageRegions(
-        frame, effectiveTree->allSensitiveRects(), ctx.windowGeometry.topLeft());
-    const SomAnnotationResult som = SomAnnotator::annotate(redactedFrame, *effectiveTree, ctx.windowGeometry.topLeft());
+        frame, effectiveTree->allSensitiveRects(), frameOrigin);
+    const SomAnnotationResult som = SomAnnotator::annotate(redactedFrame, *effectiveTree, frameOrigin);
     const QImage visualInput = !som.annotatedImage.isNull() ? som.annotatedImage : redactedFrame;
 
     const QString wanted = !target.targetPath.isEmpty() ? target.targetPath : target.targetName;
@@ -786,15 +897,15 @@ LocatorMatch LocatorChain::locateViaVisionSom(const LocatorTarget &target, const
         return m;
     }
 
-    // Universal icon-button fallback: VLM returned normalized coordinates (0..1000) for an unlabeled icon
-    if (vm.hasNormPoint && vm.confidence >= 0.68 && ctx.windowGeometry.isValid()
-        && ctx.windowGeometry.width() >= 64 && ctx.windowGeometry.height() >= 48) {
-        const int gx = std::clamp(ctx.windowGeometry.left() + (vm.xNorm * ctx.windowGeometry.width()) / 1000,
-                                  ctx.windowGeometry.left() + 1, ctx.windowGeometry.right() - 1);
-        const int gy = std::clamp(ctx.windowGeometry.top() + (vm.yNorm * ctx.windowGeometry.height()) / 1000,
-                                  ctx.windowGeometry.top() + 1, ctx.windowGeometry.bottom() - 1);
+    // Universal icon-button fallback: VLM returned normalized coordinates (0..1000) for an unlabeled icon or popup item
+    if (vm.hasNormPoint && vm.confidence >= 0.68 && frameGeom.isValid()
+        && frameGeom.width() >= 64 && frameGeom.height() >= 48) {
+        const int gx = std::clamp(frameGeom.left() + (vm.xNorm * frameGeom.width()) / 1000,
+                                  frameGeom.left() + 1, frameGeom.right() - 1);
+        const int gy = std::clamp(frameGeom.top() + (vm.yNorm * frameGeom.height()) / 1000,
+                                  frameGeom.top() + 1, frameGeom.bottom() - 1);
         const QPoint pt(gx, gy);
-        if (ctx.windowGeometry.contains(pt)) {
+        if (frameGeom.contains(pt)) {
             // R9 & PrivacyGuard safety check: never click inside any destructive or sensitive leaf control rect!
             for (const auto &w : effectiveTree->windows) {
                 for (const auto &c : w.controls) {
@@ -804,8 +915,8 @@ LocatorMatch LocatorChain::locateViaVisionSom(const LocatorTarget &target, const
                     const bool isLargeContainer = (c.role == QLatin1String("control")
                                                    || c.role == QLatin1String("pane")
                                                    || c.role == QLatin1String("window"))
-                        && c.rect.width() >= (ctx.windowGeometry.width() * 7) / 10
-                        && c.rect.height() >= (ctx.windowGeometry.height() * 7) / 10;
+                        && c.rect.width() >= (frameGeom.width() * 7) / 10
+                        && c.rect.height() >= (frameGeom.height() * 7) / 10;
                     if (isLargeContainer) continue;
                     m.destructive = true;
                     m.reasonCode = QStringLiteral("CLICK_TARGET_DESTRUCTIVE");
@@ -921,19 +1032,32 @@ LocatorMatch LocatorChain::locate(const LocatorTarget &target, const LocatorCont
         return first;
     }
 
-    // U4: Universal multi-level Ribbon/Menu path walking (e.g. "插入 > 表格" or "页面布局 > 页边距"):
-    // When the leaf target is not visible on the current tab/screen (and KeyTips did not handle it),
-    // locate & click the parent top-level tab/menu first, wait for the sub-ribbon/menu to render,
-    // and then locate the leaf on the freshly revealed screen!
-    if (target.targetPath.contains(QLatin1Char('>')) && ctx.display && ctx.windowId != 0) {
-        const QString parentSeg = target.targetPath.section(QLatin1Char('>'), 0, 0).trimmed();
-        const QString leafSeg = !target.targetName.trimmed().isEmpty()
-            ? target.targetName.trimmed()
-            : target.targetPath.section(QLatin1Char('>'), -1).trimmed();
+    // U4: Universal multi-level Ribbon/Menu path walking (e.g. "插入 > 表格", "文件 > 新建", "滤镜 > 模糊 > 高斯模糊"):
+    // AI-generated cases may place the '>' hierarchy in either target_path OR target_name; handle both!
+    const QString effectivePath = target.targetPath.contains(QLatin1Char('>'))
+        ? target.targetPath
+        : (target.targetName.contains(QLatin1Char('>')) ? target.targetName : QString());
+    if (!effectivePath.isEmpty() && ctx.display && ctx.windowId != 0) {
+        const QStringList rawSegs = effectivePath.split(QLatin1Char('>'));
+        QStringList segs;
+        for (const QString &s : rawSegs) {
+            const QString t = s.trimmed();
+            if (!t.isEmpty()) segs.append(t);
+        }
+        const QString parentSeg = segs.size() >= 2 ? segs.first() : QString();
+        const QString leafSeg = segs.size() >= 2 ? segs.last() : QString();
         if (!parentSeg.isEmpty() && !leafSeg.isEmpty() && parentSeg.compare(leafSeg, Qt::CaseInsensitive) != 0) {
+            // Dismiss any leftover override-redirect popup from an earlier step so clicking parentSeg
+            // opens the requested top menu cleanly instead of toggling/colliding with a stale menu.
+            if (ctx.display->supportsPopupObservation()
+                && !ctx.display->listOverrideRedirectPopups().isEmpty()) {
+                (void)ctx.display->sendKeyCombo({QStringLiteral("Escape")}, ctx.windowId, ctx.cancelFlag);
+                QThread::msleep(160);
+            }
+
             const QStringList parentCandidates = bilingualMenuAliases(parentSeg);
 
-            // Find parent tab via ControlTree -> Top-Ribbon OCR -> VisionSoM
+            // Find parent tab/menu via ControlTree -> Top-Ribbon OCR -> VisionSoM
             QPoint parentClickPt;
             bool foundParent = false;
             QString parentMatchedName;
@@ -980,13 +1104,53 @@ LocatorMatch LocatorChain::locate(const LocatorTarget &target, const LocatorCont
                     break;
                 }
             }
+            // Fallback: locate top menu/tab (e.g. "滤镜", "图层", "选择") via Vision SoM when dark-theme OCR missed it
+            if (!foundParent && visionCanDisambiguate) {
+                LocatorTarget pVisTgt;
+                pVisTgt.targetName = parentSeg;
+                pVisTgt.targetPath = parentSeg;
+                const LocatorMatch pvm = locateViaVisionSom(pVisTgt, ctx);
+                if (pvm.ok && !pvm.destructive && !pvm.ambiguous) {
+                    parentClickPt = pvm.clickPoint;
+                    parentMatchedName = parentSeg;
+                    foundParent = true;
+                }
+            }
 
             if (foundParent && ctx.display->activateWindow(ctx.windowId)
                 && ctx.display->sendClick(parentClickPt.x(), parentClickPt.y(), 1)) {
                 QThread::msleep(380);
-                // Re-probe fresh OCR on the newly revealed tab/menu without stale controlTree
+                // Re-probe live controls (including newly opened #32768 Win32 popup menus!) after opening parent menu
+                ControlTreeSnapshot subTree;
                 LocatorContext subCtx = ctx;
-                subCtx.controlTree = nullptr;
+                if (ctx.liveProbeCallback) {
+                    subTree = ctx.liveProbeCallback();
+                    subCtx.controlTree = subTree.valid ? &subTree : nullptr;
+                } else {
+                    subCtx.controlTree = nullptr;
+                }
+
+                // Support 3+ level paths like "滤镜 > 模糊 > 高斯模糊" by stepping through intermediate submenus!
+                for (int si = 1; si + 1 < segs.size(); ++si) {
+                    LocatorTarget midTgt;
+                    midTgt.targetName = segs[si];
+                    midTgt.targetPath = segs[si];
+                    QStringList midTried;
+                    const LocatorMatch midRes = runSinglePass(midTgt, subCtx, true, &midTried);
+                    if (midRes.ok && !midRes.destructive && !midRes.ambiguous
+                        && ctx.display->sendClick(midRes.clickPoint.x(), midRes.clickPoint.y(), 1)) {
+                        QThread::msleep(360);
+                        if (ctx.liveProbeCallback) {
+                            subTree = ctx.liveProbeCallback();
+                            subCtx.controlTree = subTree.valid ? &subTree : nullptr;
+                        } else {
+                            subCtx.controlTree = nullptr;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+
                 LocatorTarget leafTgt = target;
                 leafTgt.targetName = leafSeg;
                 leafTgt.targetPath = leafSeg;

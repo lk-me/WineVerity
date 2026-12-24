@@ -816,6 +816,11 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
         for (const auto &w : snap.windows) {
             for (const auto &c : w.controls) {
                 if (!c.isCatalogableUiNode()) continue;
+                // Drop tiny top-left corner app logo OCR noise (e.g. Photoshop "Ps"/"PSs" icon at x<38,y<24)
+                if (c.sourceLayer == QLatin1String("ocr")
+                    && c.rect.isValid() && c.rect.left() < 38 && c.rect.top() < 24 && c.rect.width() < 34) {
+                    continue;
+                }
                 // Top-level Ribbon tabs live at depth 1; never nest them under another tab/dropdown
                 if (onlyNewlyRevealed
                     && (c.role == QLatin1String("tab_item")
@@ -1112,11 +1117,14 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
                                      .arg(curCopy.fullPath).arg(newlyFound).arg(res.elements.size()));
         }
 
-        // Only dismiss transient popups/menus or Backstage; keep regular Ribbon tabs active!
+        // Dismiss transient dropdown/popup menus (including Win32 #32768 dropdown menus opened by clicking
+        // classic top menu bars like File/Edit/Image/Select!) or Backstage; keep regular Office Ribbon tabs active!
+        const bool popupOpened = display->supportsPopupObservation()
+                                 && !display->listOverrideRedirectPopups().isEmpty();
         if (isRibbonOrMenuTab(curCopy.role) && isBackstageTabName(curCopy.name)) {
             dismissTransientPopups(2);
             currentActiveTabName.clear();
-        } else if (!isRibbonOrMenuTab(curCopy.role)) {
+        } else if (popupOpened || !isRibbonOrMenuTab(curCopy.role)) {
             popupMightBeOpen = true;
             dismissTransientPopups(1);
         }
@@ -1221,6 +1229,7 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
     }
 
     // 4. Persist full discovered UI tree & full authored 3,000+ catalog BEFORE live execution sampling
+    res.ok = !res.elements.isEmpty();
     const QString replayDir = session.outcome().reportDir + QStringLiteral("/replay_bundle");
     if (!session.outcome().reportDir.isEmpty()) {
         QString ioErr;
@@ -1457,6 +1466,11 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
         }
         dismissTransientPopups(2);
         restoreBaselineGeometryIfDrifted();
+        // Refresh discovered_ui_tree.json so executed_cases_count matches final live sampling count
+        if (!session.outcome().reportDir.isEmpty() && !res.executedCases.isEmpty()) {
+            QString ioErr;
+            (void)exportDiscoveredTreeJson(res, replayDir + QStringLiteral("/discovered_ui_tree.json"), &ioErr);
+        }
     }
 
     // Export executed dynamic cases as LOW-constrained replay profile if requested

@@ -87,7 +87,9 @@ ExplorationSummary HighIntensityExplorer::explore(RunSession &session,
         DeepCrawlOptions crawlOpts;
         crawlOpts.maxCrawlDepth = std::max(2, aiGateway.config().maxExploreDepth);
         crawlOpts.maxAuthoredCases = std::max(100, aiGateway.config().maxAuthoredUiCases);
-        crawlOpts.maxExecuteCases = std::max(0, aiGateway.config().maxExecDynamicCases);
+        crawlOpts.maxExecuteCases = session.options().executeGeneratedDynamicCases
+            ? std::max(0, aiGateway.config().maxExecDynamicCases)
+            : 0;
         crawlOpts.useAiComboAugment = aiGateway.config().enabled;
 
         auto crawlProgressCb = [&](int pct, const QString &detail) {

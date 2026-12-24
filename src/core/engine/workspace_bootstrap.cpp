@@ -7,6 +7,7 @@
 #include "engine/run_recorder.h"
 #include "engine/run_session.h"
 #include "engine/state_keeper.h"
+#include "parity/image_diff.h"
 #include "probe/som_annotator.h"
 
 #include <QRegularExpression>
@@ -694,6 +695,56 @@ WorkspaceBootstrapResult WorkspaceBootstrap::enterInteractiveWorkspace(RunSessio
         // App is already in its steady natural workspace (no hub/overlay/wizard detected)
         res.reachedInteractiveWorkspace = true;
         break;
+    }
+
+    // For media/graphics editors (e.g. Photoshop / GIMP / Paint) that launch onto an empty workspace
+    // with no open canvas (disabling Ctrl+A, Ctrl+S, layers, filters, text tools), open a clean blank
+    // canvas via Ctrl+N -> Return so downstream functional & deep-crawl tests exercise an active document!
+    if (!session.isCancelled()
+        && !session.loginGateDetected
+        && session.mainWindow.windowId != 0
+        && session.result().plan.appProfile == QLatin1String("PROFILE_MEDIA_GRAPHICS")
+        && !session.satisfiedPreconditions.contains(QStringLiteral("NEW_DOC_OPENED"))) {
+        const QImage beforeCanvas = session.display()->captureScreen();
+        QSet<quint64> beforeIds;
+        for (const auto &w : session.display()->listWindows()) beforeIds.insert(w.windowId);
+        (void)session.display()->activateWindow(session.mainWindow.windowId);
+        if (session.display()->sendKeyCombo({QStringLiteral("Ctrl"), QStringLiteral("n")},
+                                            session.mainWindow.windowId, session.options().cancelFlag).ok) {
+            QThread::msleep(900);
+            const quint64 actAfterCtrlN = session.display()->activeWindow();
+            QSet<quint64> afterIds;
+            for (const auto &w : session.display()->listWindows()) afterIds.insert(w.windowId);
+            const QImage afterCtrlN = session.display()->captureScreen();
+            bool dialogOpened = (actAfterCtrlN != 0 && actAfterCtrlN != session.mainWindow.windowId)
+                                || (afterIds != beforeIds);
+            if (!dialogOpened && !beforeCanvas.isNull() && !afterCtrlN.isNull()) {
+                const ImageDiffResult d = ImageDiff::compare(beforeCanvas, afterCtrlN, QRect(), 12);
+                dialogOpened = (d.comparable && d.pixelDiffRatio >= 0.005);
+            }
+            if (dialogOpened) {
+                const quint64 confirmTarget = (actAfterCtrlN != 0) ? actAfterCtrlN : session.mainWindow.windowId;
+                (void)session.display()->sendKeyCombo({QStringLiteral("Return")}, confirmTarget, session.options().cancelFlag);
+                QThread::msleep(1200);
+                (void)GuiLifecycle::ensureLiveMainWindow(session, &recorder);
+                const QImage afterConfirm = session.display()->captureScreen();
+                bool canvasVisible = false;
+                if (!beforeCanvas.isNull() && !afterConfirm.isNull()) {
+                    const ImageDiffResult dc = ImageDiff::compare(beforeCanvas, afterConfirm, QRect(), 12);
+                    canvasVisible = (dc.comparable && dc.pixelDiffRatio >= 0.01);
+                }
+                if (canvasVisible) {
+                    res.documentWorkspaceReady = true;
+                    ++res.transitionsPerformed;
+                    session.satisfiedPreconditions.insert(QStringLiteral("NEW_DOC_OPENED"));
+                    recorder.recordEvent(QStringLiteral("lifecycle"), {}, {}, QStringLiteral("BLANK_CANVAS_OPENED"), {},
+                                         QStringLiteral("WorkspaceBootstrap opened blank media canvas via Ctrl+N -> Return"));
+                } else {
+                    (void)session.display()->sendKeyCombo({QStringLiteral("Escape")}, confirmTarget, session.options().cancelFlag);
+                    QThread::msleep(300);
+                }
+            }
+        }
     }
 
     // Final stabilized live workspace scan so U3 (Grounded Authoring) and Stage-2 have exact live controls!

@@ -60,6 +60,9 @@ struct RunOptions {
     AiConfig aiConfig;                               // M2 AI endpoint/model/budget settings
     bool enableAiDocAuthoring = false;               // Step-1 built-in AI product doc + 100+ case authoring / unknown-app universal suite
     bool deepUiCrawl = false;                        // Post-login deep recursive UI/submenu crawler & 3,000+ case authoring
+    bool executeGeneratedDynamicCases = true;        // If false, Phase 1 catalogs deep-crawl cases without executing them yet (user triggers Phase 2)
+    bool dynamicCatalogReplayMode = false;           // Phase 2: execute previously generated dynamic UI cases directly after BASE-01/BASE-02
+    QList<TestCaseSpec> dynamicReplayCases;          // Selected dynamic UI cases for Phase 2 retest
     QList<TestCaseSpec> extraPlannedCases;           // Pre-authored cases from GUI AI Studio or CLI profile (validated & merged)
     QJsonObject precomputedAiAuthoringSummary;       // Optional summary metadata from GUI AI Studio
     QString precomputedProductDocMarkdown;           // Optional product usage doc from GUI AI Studio

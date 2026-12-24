@@ -1477,7 +1477,8 @@ void TestGuiWorkbench::testPersistentResultsPreservedUntilClearOrNextRun() {
     QVERIFY(win1.reportViewText().contains(QStringLiteral("Adobe Photoshop CS6")));
 
     // 2. Switching intensity/AI or statically analyzing a next deb WITHOUT clearing or starting
-    //    MUST preserve the previously displayed Photoshop test results!
+    // 2. Switching intensity/AI on the same session preserves displayed results,
+    //    while selecting OR analyzing a NEW .deb MUST immediately clear old test cases & report!
     win1.setSelectedIntensity(wv::Intensity::Low);
     win1.setAiModeEnabled(false);
     QVERIFY(win1.hasActiveOutcome());
@@ -1485,20 +1486,31 @@ void TestGuiWorkbench::testPersistentResultsPreservedUntilClearOrNextRun() {
 
     const QString debPath = buildDir + QStringLiteral("/gui-debs/wv-fixture-gui_default_1.0.0_amd64.deb");
     if (QFileInfo(debPath).isFile()) {
+        // Selecting a new .deb clears old Photoshop cases immediately!
+        win1.selectInputPathWithoutAnalyzing(debPath);
+        QVERIFY(!win1.hasActiveOutcome());
+        QCOMPARE(win1.caseTreeModel()->totalCaseCount(), 0);
+        QVERIFY(!win1.reportViewText().contains(QStringLiteral("Adobe Photoshop CS6")));
+
+        // Analyzing the new .deb loads ONLY the new .deb's planned cases!
         QString aErr;
         QVERIFY2(win1.analyzeInputPath(debPath, &aErr), qPrintable(aErr));
-        // Previous Photoshop results MUST remain displayed while Start button is enabled for next app!
-        QVERIFY(win1.hasActiveOutcome());
-        QCOMPARE(win1.caseTreeModel()->totalCaseCount(), 5);
-        QVERIFY(win1.reportViewText().contains(QStringLiteral("Adobe Photoshop CS6")));
+        QVERIFY(!win1.hasActiveOutcome());
+        QVERIFY(win1.caseTreeModel()->totalCaseCount() > 0);
+        QVERIFY(!win1.reportViewText().contains(QStringLiteral("Adobe Photoshop CS6")));
         QVERIFY(win1.startButton()->isEnabled());
     }
 
-    // 3. Simulated app restart: Window 2 restores last persisted results automatically!
+    // 3. Fresh app reopen MUST start clean (previous report NOT auto-loaded; user can still open via Recent Runs)!
     wv::MainWindow win2(profilesDir);
     win2.setReportBaseDirForTesting(reportsRoot);
     win2.setUiStateFileForTesting(uiStateIni);
-    QVERIFY(win2.restorePersistedLastResult());
+    QVERIFY(!win2.hasActiveOutcome());
+    QCOMPARE(win2.caseTreeModel()->totalCaseCount(), 0);
+
+    // Explicitly opening historical report works cleanly, and clicking "清空结果" still requires confirmation!
+    QString openErr;
+    QVERIFY2(win2.openReportDirectory(repDir, &openErr), qPrintable(openErr));
     QVERIFY(win2.hasActiveOutcome());
     QCOMPARE(win2.runDocument().sourceDir, repDir);
     QCOMPARE(win2.caseTreeModel()->totalCaseCount(), 5);
@@ -1517,7 +1529,7 @@ void TestGuiWorkbench::testPersistentResultsPreservedUntilClearOrNextRun() {
     QVERIFY(win2.clearResultsButton()->isEnabled());
     QCOMPARE(win2.caseTreeModel()->totalCaseCount(), 5);
 
-    // 4b. Clicking "清空结果" and confirming the popup -> cleared immediately AND stays cleared on next restart!
+    // 4b. Clicking "清空结果" and confirming the popup clears results immediately!
     win2.setConfirmClearCallbackForTesting([&]() {
         ++confirmPrompts;
         return true;
@@ -1528,12 +1540,33 @@ void TestGuiWorkbench::testPersistentResultsPreservedUntilClearOrNextRun() {
     QVERIFY(!win2.clearResultsButton()->isEnabled());
     QCOMPARE(win2.caseTreeModel()->totalCaseCount(), 0);
 
-    wv::MainWindow win3(profilesDir);
-    win3.setReportBaseDirForTesting(reportsRoot);
-    win3.setUiStateFileForTesting(uiStateIni);
-    QVERIFY(!win3.restorePersistedLastResult());
-    QVERIFY(!win3.hasActiveOutcome());
-    QCOMPARE(win3.caseTreeModel()->totalCaseCount(), 0);
+    // 5. Phase-1 generated catalog enables the dedicated Phase-2 "再测生成用例" button!
+    if (QFileInfo(debPath).isFile()) {
+        wv::RunOutcome p1Out;
+        p1Out.published = true;
+        p1Out.reportDir = repDir;
+        p1Out.result = r;
+        p1Out.result.manifest.inputPath = debPath;
+        for (int k = 1; k <= 4; ++k) {
+            wv::TestCaseSpec genTc;
+            genTc.caseId = QStringLiteral("TC-UI-GEN-%1").arg(k);
+            genTc.name = QStringLiteral("[文件] 打开子菜单项 #%1").arg(k);
+            genTc.category = wv::CategoryId::Interaction;
+            genTc.severity = wv::Severity::P1;
+            genTc.source = wv::CaseSource::AiRuntimeExpanded;
+            p1Out.result.authoredUiCatalog.append(genTc);
+        }
+        win2.applyRunOutcome(p1Out);
+        QCOMPARE(win2.generatedCatalogCount(), 4);
+        QVERIFY(win2.retestGeneratedButton() != nullptr);
+        QVERIFY2(win2.retestGeneratedButton()->text().contains(QStringLiteral("4")),
+                 qPrintable(win2.retestGeneratedButton()->text()));
+        // Disabled while AI is OFF; enabled as soon as AI is ON!
+        win2.setAiModeEnabled(false);
+        QVERIFY(!win2.retestGeneratedButton()->isEnabled());
+        win2.setAiModeEnabled(true);
+        QVERIFY(win2.retestGeneratedButton()->isEnabled());
+    }
 
     qunsetenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG");
 }
@@ -1555,7 +1588,7 @@ void TestGuiWorkbench::testRetestCountControlsAndFull3500Toggle() {
     QVERIFY(!win.retestCountSpinBox()->isEnabled());
     QVERIFY(!win.full3500RetestCheckBox()->isEnabled());
     QVERIFY2(win.retestHintLabel()->text().contains(QStringLiteral("启用 AI 网关"))
-                 && win.retestHintLabel()->text().contains(QStringLiteral("日常快速验收"))
+                 && win.retestHintLabel()->text().contains(QStringLiteral("再测生成用例"))
                  && win.retestHintLabel()->text().contains(QStringLiteral("发版前")),
              qPrintable(win.retestHintLabel()->text()));
     int prompts = 0;
@@ -1594,7 +1627,8 @@ void TestGuiWorkbench::testRetestCountControlsAndFull3500Toggle() {
     QCOMPARE(win.aiConfig().maxExecDynamicCases, 30);
     QVERIFY(!win.full3500RetestCheckBox()->isChecked());
     QVERIFY2(win.retestHintLabel()->text().contains(QStringLiteral("日常快速验收"))
-                 && win.retestHintLabel()->text().contains(QStringLiteral("发版前")),
+                 && win.retestHintLabel()->text().contains(QStringLiteral("发版前"))
+                 && win.retestHintLabel()->text().contains(QStringLiteral("再测生成用例")),
              qPrintable(win.retestHintLabel()->text()));
 
     // 2. Editing the spinbox directly updates live retest count and persists to ai_config.json

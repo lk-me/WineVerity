@@ -622,6 +622,149 @@ private slots:
         QVERIFY2(healthyPassCount >= 3,
                  qPrintable(QStringLiteral("Expected healthy sibling target to keep passing, got %1").arg(healthyPassCount)));
     }
+
+    void test8_Win32PopupMenuBilingualMatchAndScreenCaptureForPopups() {
+        // 1. Win32 #32768 popup menu items ("打开(O)... (Ctrl+O)", "存储为 Web 所用格式... (Alt+Shift+Ctrl+S)", "存储选区(V)...")
+        //    MUST resolve cleanly via ControlTreeStrategy for both Chinese and English AI targets!
+        wv::ControlTreeSnapshot tree;
+        tree.valid = true;
+        wv::WindowControlTree popWin;
+        popWin.hwndHex = QStringLiteral("0x32768");
+        popWin.className = QStringLiteral("#32768");
+        popWin.rect = QRect(38, 22, 236, 452);
+
+        auto mkMenu = [](const QString &nm, const QRect &r, bool dest = false) {
+            wv::ControlNode n;
+            n.name = nm;
+            n.sourceLayer = QStringLiteral("menu");
+            n.className = QStringLiteral("#32768Menu");
+            n.role = QStringLiteral("menu_item");
+            n.visible = true;
+            n.enabled = true;
+            n.destructive = dest;
+            n.rect = r;
+            return n;
+        };
+        popWin.controls = {
+            mkMenu(QStringLiteral("新建(N)... (Ctrl+N)"), QRect(40, 26, 230, 22)),
+            mkMenu(QStringLiteral("打开(O)... (Ctrl+O)"), QRect(40, 48, 230, 22)),
+            mkMenu(QStringLiteral("存储为 Web 所用格式... (Alt+Shift+Ctrl+S)"), QRect(40, 220, 230, 22)),
+            mkMenu(QStringLiteral("文件简介(F)... (Alt+Shift+Ctrl+I)"), QRect(40, 360, 230, 22)),
+            mkMenu(QStringLiteral("存储选区(V)..."), QRect(40, 400, 230, 22)),
+            mkMenu(QStringLiteral("退出(X) (Ctrl+Q)"), QRect(40, 446, 230, 22), true),
+        };
+        tree.windows.append(popWin);
+
+        wv::LocatorContext ctx;
+        ctx.controlTree = &tree;
+
+        wv::LocatorTarget tOpen;
+        tOpen.targetName = QStringLiteral("Open...");
+        const wv::LocatorMatch mOpen = wv::LocatorChain::locateViaControlTree(tOpen, ctx);
+        QVERIFY2(mOpen.ok, qPrintable(mOpen.detail));
+        QCOMPARE(mOpen.clickPoint, QRect(40, 48, 230, 22).center());
+
+        wv::LocatorTarget tWeb;
+        tWeb.targetName = QStringLiteral("Save for Web & Devices...");
+        const wv::LocatorMatch mWeb = wv::LocatorChain::locateViaControlTree(tWeb, ctx);
+        QVERIFY2(mWeb.ok, qPrintable(mWeb.detail));
+        QCOMPARE(mWeb.clickPoint, QRect(40, 220, 230, 22).center());
+
+        wv::LocatorTarget tSel;
+        tSel.targetName = QStringLiteral("存储选区...");
+        const wv::LocatorMatch mSel = wv::LocatorChain::locateViaControlTree(tSel, ctx);
+        QVERIFY2(mSel.ok, qPrintable(mSel.detail));
+        QCOMPARE(mSel.clickPoint, QRect(40, 400, 230, 22).center());
+
+        // Destructive popup menu item ("退出(X)") MUST still be blocked!
+        wv::LocatorTarget tExit;
+        tExit.targetName = QStringLiteral("退出");
+        const wv::LocatorMatch mExit = wv::LocatorChain::locateViaControlTree(tExit, ctx);
+        QVERIFY(!mExit.ok && mExit.destructive);
+        QCOMPARE(mExit.reasonCode, QStringLiteral("CLICK_TARGET_DESTRUCTIVE"));
+
+        // Offscreen hidden Win32 child widget (e.g. Photoshop '创建视频时间轴' at y=10745) MUST be rejected!
+        wv::ControlNode offscreen;
+        offscreen.name = QStringLiteral("创建视频时间轴");
+        offscreen.sourceLayer = QStringLiteral("hwnd");
+        offscreen.role = QStringLiteral("push_button");
+        offscreen.visible = true;
+        offscreen.enabled = true;
+        offscreen.rect = QRect(480, 10735, 110, 22);
+        tree.windows[0].controls.append(offscreen);
+        ctx.windowGeometry = QRect(0, 0, 1280, 800);
+        wv::LocatorTarget tOff;
+        tOff.targetName = QStringLiteral("创建视频时间轴");
+        const wv::LocatorMatch mOff = wv::LocatorChain::locateViaControlTree(tOff, ctx);
+        QVERIFY(!mOff.ok);
+        QCOMPARE(mOff.reasonCode, QStringLiteral("CLICK_TARGET_NOT_FOUND"));
+
+        // 2. U4 path walking MUST trigger even when AI puts '>' hierarchy inside target_name (empty target_path)!
+        class MenuWalkDriver final : public wv::IDisplayDriver {
+        public:
+            bool menuOpened = false;
+            QString driverName() const override { return QStringLiteral("menu_walk_mock"); }
+            QStringList capabilities() const override {
+                return {QStringLiteral("pointer"), QStringLiteral("keyboard"),
+                        QStringLiteral("window_match"), QStringLiteral("display_capture")};
+            }
+            QString displayName() const override { return QStringLiteral(":99"); }
+            QString xauthFile() const override { return {}; }
+            bool start(int, int, QString *err) override { if (err) err->clear(); return true; }
+            void stop() override {}
+            bool isRunning() const override { return true; }
+            QList<wv::WindowInfo> listWindows() override {
+                wv::WindowInfo w;
+                w.windowId = 0x100;
+                w.title = QStringLiteral("Mock PS");
+                w.geometry = QRect(0, 0, 1280, 800);
+                return {w};
+            }
+            quint64 activeWindow() override { return 0x100; }
+            bool activateWindow(quint64) override { return true; }
+            bool resizeWindow(quint64, int, int) override { return true; }
+            bool pingWindow(quint64, int, int *elapsed) override { if (elapsed) *elapsed = 1; return true; }
+            bool closeWindow(quint64) override { return true; }
+            bool sendKeySym(quint32) override { return true; }
+            bool sendClick(int x, int y, int) override {
+                if (QRect(36, 2, 54, 24).contains(x, y)) menuOpened = true;
+                return true;
+            }
+            void releaseAllKeys() override {}
+            QImage captureWindow(quint64) override { QImage img(1280, 800, QImage::Format_RGB32); img.fill(qRgb(58,58,58)); return img; }
+            QImage captureScreen() override { return captureWindow(0x100); }
+        };
+        MenuWalkDriver walkDrv;
+        wv::ControlTreeSnapshot initialTree;
+        initialTree.valid = true;
+        wv::WindowControlTree mainW;
+        mainW.hwndHex = QStringLiteral("0x100");
+        mainW.rect = QRect(0, 0, 1280, 800);
+        wv::ControlNode fileBtn;
+        fileBtn.name = QStringLiteral("文件(F)");
+        fileBtn.role = QStringLiteral("menu_item");
+        fileBtn.visible = true;
+        fileBtn.enabled = true;
+        fileBtn.rect = QRect(38, 4, 48, 20);
+        mainW.controls.append(fileBtn);
+        initialTree.windows.append(mainW);
+
+        wv::LocatorContext walkCtx;
+        walkCtx.display = &walkDrv;
+        walkCtx.windowId = 0x100;
+        walkCtx.windowGeometry = QRect(0, 0, 1280, 800);
+        walkCtx.controlTree = &initialTree;
+        walkCtx.liveProbeCallback = [&]() -> wv::ControlTreeSnapshot {
+            if (!walkDrv.menuOpened) return initialTree;
+            return tree; // reveals popWin with "新建(N)... (Ctrl+N)"!
+        };
+        wv::LocatorTarget tNamePath;
+        tNamePath.targetName = QStringLiteral("文件 > 新建"); // targetPath intentionally empty!
+        const wv::LocatorMatch mWalk = wv::LocatorChain::locate(tNamePath, walkCtx);
+        QVERIFY2(mWalk.ok, qPrintable(mWalk.detail));
+        QVERIFY(walkDrv.menuOpened);
+        QCOMPARE(mWalk.clickPoint, QRect(40, 26, 230, 22).center());
+    }
 };
 
 QTEST_MAIN(TestDarkOcrVisionAndPruning)

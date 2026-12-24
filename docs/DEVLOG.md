@@ -565,3 +565,18 @@
   - **「全量 3500 回测」启动默认不勾选**：`MainWindow::loadStartupAiConfig()` 启动加载本地配置时若 `max_exec_dynamic_cases >= 3500` 自动回落至日常抽样默认值 `30`，每次打开软件均默认未勾选，仅在当前会话由用户显式勾选并二次确认后生效；
   - **测试执行全过程实时跟随进度**：`RunProgressCallbacks` 新增 `onPlanUpdated` 与 `onCaseStarted`（接入 `TestRunner` Stage-2 计划融合与 `DeepUiCrawler` 动态执行），`CaseTreeModel` 新增 `appendPlannedCases` 与 `markCaseRunning`（实时高亮「执行中...」），`MainWindow` 实时滚动并高亮当前用例、刷新顶部汇总条实时计数，并将阶段日志与每条用例结果流式输出到底部详情面板（结束后自动选中首条异常/执行用例展示详情）；
   - **修复虚拟机休眠/锁屏唤醒后底部测试记录消失**：移除 `AppleCard` 的 `QGraphicsDropShadowEffect` 与 `AppleAnimatedStack` 的 `QGraphicsOpacityEffect` 离屏缓存（解决 Qt5 在 Linux X11 + VMware `New layout / No surface to present from` 唤醒后离屏 Pixmap 失效导致 `QTreeView`/`QPlainTextEdit` 白屏），改用原生自绘细边高光，并挂接 `ActivationChange`/`WindowStateChange`/`showEvent`/`QScreen::geometryChanged` 强制重绘与自愈刷新；新增 `test_gui_workbench::testManualAnalyzeTriggerLiveProgressAndWakePersistence`（25/25 PASS）。
+- **Win32 弹出菜单定位/发现大突破 + GUI 清空策略与二轮动态再测拆分（同日第三批）**：
+  - **根治菜单下拉项大量 `CLICK_TARGET_NOT_FOUND` 及动态用例数量偏少问题**：实机排查 Photoshop CS6 报告 `bf9416aa`（`TC-LC-04` / `TC-SEL-08` 截图可见 `文件`/`选择` 菜单已展开，但 `ControlProbe`/`LocatorChain` 仅截主窗口 `captureWindow(mainWindow)` 看不到独立 `#32768` 弹出菜单窗口，且 `ui_actions.cpp` 点击前 `activateWindow(mainWindow)` 反而导致菜单收起）：
+    - `src/probes/win32_probe/wv_win32_probe.c` 新增 `#32768` 弹出菜单 `MN_GETHMENU (0x01E1)` 递归读取与精确矩形回退估算，并重编双架构 `wv-win32-probe-{x86,x64}.exe`；
+    - `src/core/probe/control_probe.cpp` 在存在打开的 override-redirect 弹出菜单时不跳过 Win32 探针，支持 `captureScreen()` 与独立极性 `--psm 6` 弹窗 OCR，并对空/异常浮动子窗口自动回退主窗口与整屏裁切（根治 `DeepUiCrawler` `CONTROL_PROBE_FAILED`）；
+    - `src/core/probe/locator_chain.{h,cpp}` 为 `win32_control_tree` 补齐助记符/快捷键剥离、双语菜单别名匹配与屏幕外隐藏控件剔除（修复 Photoshop `y=10745` 隐藏按钮误命中）；在有打开弹出菜单时对离线 OCR 与 Vision SoM 切换为 `captureScreen()` 整屏画面；U4 多级菜单步进支持 `target_name`/`target_path` 双字段、`>` 三级子菜单步进、打开父菜单前先收拢残留弹出菜单、Vision SoM 父菜单兜底与打开后实机 `liveProbeCallback` 刷新；
+    - `src/core/engine/ui_actions.cpp` 在有打开弹出菜单时跳过 `activateWindow(mainWindow)`，防止点击前意外关闭菜单；`deep_ui_crawler.cpp` 过滤顶部角标 OCR 噪声、在展开经典下拉菜单后正确收拢并修复 `discovered_ui_tree.json` 的 `ok`/`executed_cases_count` 落盘时机；`workspace_bootstrap.cpp` 为 `PROFILE_MEDIA_GRAPHICS` 空画布启动增加空白画布引导。
+  - **两阶段测试工作流（首轮测试 + 独立「再测生成用例」按钮）**：
+    - `RunOptions` 新增 `executeGeneratedDynamicCases`（GUI 首轮设为 `false`，专注跑完固定+AI 规划用例并扫描界面保存全量 `authored_ui_cases.json`）与 `dynamicCatalogReplayMode` + `dynamicReplayCases`（二轮直接基于 `BASE-01/02/06` 实机回测首轮生成的动态用例，内置同前置 3 次未定位快剪与窗口尺寸复位）；
+    - `MainWindow` Row 2b 新增 `再测生成用例 (N)` 按钮，首轮结束或载入含 `authored_ui_cases.json` 报告后自动亮起，按「动态回测数量 / 全量 3500 回测」启动二轮测试。
+  - **重启清空与换包清空**：移除 `MainWindow` 启动自动恢复上次报告行为（历史报告仍保留于「打开报告... / 最近运行」）；选择新 `.deb` 或点击「开始分析」时立即清空旧包测试用例与报告视图。
+  - **实机与回归验证结果**：
+    - 单元与打包门禁：全量 **28/28 CTest PASS**（含 `test_gui_workbench` 25/25、`test_dark_ocr_vision_and_pruning` 8/8 新增 `#32768`/隐藏控件/`target_name` 路径步进回归）、`build/cli-noxcb` 通过、Debian 10 `.deb` 打包门禁通过（`max GLIBC 2.17 <= 2.28`）；
+    - 虚拟机 `exe-harbor-debian11` Adobe Photoshop CS6 实机 Phase-1 对比：
+      - 改造前（`510998ef` / 用户原报 `bf9416aa`）：执行 `67/129 (51.9%)`，有效验证通过 `28/129 (21.7%)`（`bf9416aa` 为 `36/110 = 32.7%`），实机爬行控件 `0`（`bf9416aa` 仅 `27`）；
+      - 改造后（`6fd7e5c5`）：执行 **`75/129 (58.1%)`**，执行通过率 **`55/75 (73.3%)`**，有效验证率 **`55/129 (42.6%)`**（跨过 40% 实机门禁；`FIXED 9/9 = 100%`，`AI_PLANNED 46/66 = 69.7%`），`DeepUiCrawler` 实机展开 4 层菜单发现 **`187`** 个控件/子项（10 个选项卡 + 18 个弹出菜单 + 182 个子项）并编录 **`3,500`** 条动态用例至 `replay_bundle/authored_ui_cases.json`（首轮 `executed_cases_count=0`，交由二轮按钮按需再测），同时真实捕获并完整记录了 `TC-NET-03` 的 Wine `conhost.exe` 崩溃回溯（`APP_CRASH`）。

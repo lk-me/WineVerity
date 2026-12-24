@@ -59,6 +59,8 @@ public:
     bool hasActiveOutcome() const { return m_hasOutcome; }
     QPushButton *clearResultsButton() const { return m_btnClearResults; }
     QPushButton *analyzeButton() const { return m_btnAnalyze; }
+    QPushButton *retestGeneratedButton() const { return m_btnRetestGenerated; }
+    int generatedCatalogCount() const { return m_generatedCatalogCases.size(); }
     QSpinBox *retestCountSpinBox() const { return m_spinRetestCount; }
     QCheckBox *full3500RetestCheckBox() const { return m_chkFull3500Retest; }
     QLabel *retestHintLabel() const { return m_lblRetestHint; }
@@ -140,6 +142,7 @@ private slots:
     void onClearResultsClicked();
     void onRetestCountChanged(int value);
     void onFull3500RetestToggled(bool checked);
+    void onRetestGeneratedCasesClicked();
     void onRecentRunSelected(int index);
     void onTreeSelectionChanged();
     void onShowHostEnvClicked();
@@ -182,6 +185,9 @@ private:
     void updateSummaryBanner();
     void updateStartButtonState();
     void updateClearResultsButtonState();
+    void clearDisplayedResultsSilently();
+    void loadGeneratedCatalogFromOutcome();
+    void updateRetestGeneratedButtonState();
     void syncRetestControlsFromConfig();
     void persistAiConfigIfAllowed();
     void persistLastDisplayedResult(const QString &reportDir, bool explicitlyCleared);
@@ -229,6 +235,9 @@ private:
     std::function<bool()> m_confirmClearCallback;
     std::function<bool()> m_confirmFull3500Callback;
     int m_nonFullRetestCountBackup = 30;
+    QList<TestCaseSpec> m_generatedCatalogCases;
+    QString m_generatedCatalogInputPath;
+    QString m_generatedCatalogEntryId;
 
     // Live execution tracking state (keeps tree view, summary banner & detail pane synced in real time)
     int m_liveTotalPlanned = 0;
@@ -295,6 +304,7 @@ private:
     QLabel *m_lblRetestCount = nullptr;
     QSpinBox *m_spinRetestCount = nullptr;
     QCheckBox *m_chkFull3500Retest = nullptr;
+    QPushButton *m_btnRetestGenerated = nullptr;
     QLabel *m_lblRetestHint = nullptr;
 
     QPushButton *m_btnStart = nullptr;

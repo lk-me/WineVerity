@@ -1167,6 +1167,11 @@ StepResult UiActions::click(const StepSpec &step,
         locCtx.capabilities = session.runtimeCapabilities;
         locCtx.aiGateway = session.aiGateway();
         locCtx.cancelFlag = session.options().cancelFlag;
+        if (probe && probe->isAvailable()) {
+            locCtx.liveProbeCallback = [probe, &session, timeoutMs]() {
+                return probe->probe(session, std::min(timeoutMs, 4000));
+            };
+        }
 
         const LocatorMatch lm = LocatorChain::locate(locTarget, locCtx);
         sr.locatorUsed = lm.strategyUsed;
@@ -1278,7 +1283,12 @@ StepResult UiActions::click(const StepSpec &step,
         return sr;
     }
 
-    if (!display->activateWindow(session.mainWindow.windowId)) {
+    // CRITICAL: When an override-redirect dropdown/popup menu (#32768) is currently open,
+    // calling activateWindow(mainWindow) sends _NET_ACTIVE_WINDOW / WM_CANCELMODE and closes the
+    // popup menu milliseconds before sendClick(x, y) lands! Only activate when no popup menu is open.
+    const bool hasOpenPopupBeforeClick = display->supportsPopupObservation()
+                                         && !display->listOverrideRedirectPopups().isEmpty();
+    if (!hasOpenPopupBeforeClick && !display->activateWindow(session.mainWindow.windowId)) {
         sr.durationMs = t.elapsed();
         sr.outcome = StepOutcome::Blocked;
         sr.reasonCode = QStringLiteral("WINDOW_ACTIVATE_FAILED");

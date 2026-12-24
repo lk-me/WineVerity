@@ -232,6 +232,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
     }
 
     const bool isFixedStressReplay = opts.fixedStressReplay || !opts.stressRecipePath.isEmpty();
+    const bool isDynamicCatalogReplay = !isFixedStressReplay && opts.dynamicCatalogReplayMode && !opts.dynamicReplayCases.isEmpty();
     res.traceEnabled = opts.traceWineApi;
     res.traceModules = opts.traceModules;
     res.intentionalChanges = opts.intentionalChanges;
@@ -240,6 +241,8 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         res.executionMode = QStringLiteral("fixed_stress_replay");
         res.intensity = Intensity::High;
         res.aiEnabled = false;
+    } else if (isDynamicCatalogReplay) {
+        res.executionMode = QStringLiteral("dynamic_catalog_retest");
     } else if (opts.traceWineApi) {
         res.executionMode = QStringLiteral("diagnostic_trace");
     } else {
@@ -305,6 +308,20 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         }
     }
 
+    if (isDynamicCatalogReplay) {
+        // Phase 2 dynamic catalog retest: keep ONLY lifecycle setup/teardown (BASE-01, BASE-02, BASE-06)
+        // in static plan so we immediately execute the user-approved generated dynamic UI cases!
+        QList<TestCaseSpec> lifecycleOnly;
+        for (const TestCaseSpec &c : res.plan.cases) {
+            if (c.caseId == QLatin1String("BASE-01")
+                || c.caseId == QLatin1String("BASE-02")
+                || c.caseId == QLatin1String("BASE-06")) {
+                lifecycleOnly.append(c);
+            }
+        }
+        res.plan.cases = lifecycleOnly;
+    }
+
     if (opts.verifySecondLaunch) {
         (void)GuiLifecycle::appendSecondLaunchCase(&res.plan);
     }
@@ -365,6 +382,13 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
     const int staticCaseCount = res.plan.cases.size();
     const QString staticPlanSha256 = PlanCompiler::computePlanSha256(res.plan);
     QList<TestCaseSpec> pendingDynamicCases;
+    if (isDynamicCatalogReplay) {
+        for (TestCaseSpec cand : opts.dynamicReplayCases) {
+            if (cand.caseId.startsWith(QLatin1String("BASE-"))) continue;
+            if (cand.caseOrigin.isEmpty()) cand.caseOrigin = QStringLiteral("dynamic_catalog");
+            pendingDynamicCases.append(cand);
+        }
+    }
 
     bool aiHealthy = false;
     bool deferGroundedAiAuthoring = false;
@@ -384,7 +408,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         QString healthDetail;
         aiHealthy = gw->checkHealth(&healthDetail, opts.cancelFlag);
         if (!aiHealthy) {
-            if (opts.intensity == Intensity::High) {
+            if (opts.intensity == Intensity::High && !isDynamicCatalogReplay) {
                 // Item #7: AI preflight failure (401 -> CONFIG, timeout/unreachable -> ENV) yields PREFLIGHT_BLOCKED
                 // without expanding into 11 BLOCKED cases!
                 const QString msg = healthDetail.isEmpty()
@@ -408,12 +432,14 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                                      QStringLiteral("[%1] %2").arg(toString(effAttr), msg));
                 return finalizer.finish(true);
             }
-            recorder.recordWarning(QStringLiteral("AI unavailable in LOW mode (%1); continuing with fixed plan only").arg(healthDetail));
+            recorder.recordWarning(QStringLiteral("AI unavailable (%1); continuing without remote vision/AI calls").arg(healthDetail));
         } else {
             // Collect pre-authored GUI cases into Stage-2 pending queue; when AI doc authoring is enabled
             // without pre-authored cases, defer authoring until AFTER BASE-02 + WorkspaceBootstrap + CapabilityProbe
             // so the AI grounds every case in the ACTUAL live workspace UI & probed runtime locators (U3)!
-            if (!opts.extraPlannedCases.isEmpty()) {
+            if (isDynamicCatalogReplay) {
+                // Phase 2 already loaded pendingDynamicCases from opts.dynamicReplayCases; skip Stage-1/2 authoring.
+            } else if (!opts.extraPlannedCases.isEmpty()) {
                 for (TestCaseSpec cand : opts.extraPlannedCases) {
                     if (cand.caseId.startsWith(QLatin1String("BASE-"))) continue;
                     if (res.plan.intensity == Intensity::Low && (cand.intensity == Intensity::High || cand.hasStressProfile)) {
@@ -449,7 +475,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
             }
             session.setAiGateway(std::move(gw));
         }
-    } else if (!isFixedStressReplay && !opts.extraPlannedCases.isEmpty()) {
+    } else if (!isFixedStressReplay && !isDynamicCatalogReplay && !opts.extraPlannedCases.isEmpty()) {
         for (TestCaseSpec cand : opts.extraPlannedCases) {
             if (cand.caseId.startsWith(QLatin1String("BASE-"))) continue;
             if (res.plan.intensity == Intensity::Low && (cand.intensity == Intensity::High || cand.hasStressProfile)) {
@@ -462,7 +488,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         if (!opts.precomputedAiAuthoringSummary.isEmpty()) {
             res.aiDocAuthoring = opts.precomputedAiAuthoringSummary;
         }
-    } else if (!isFixedStressReplay && opts.enableAiDocAuthoring && !opts.aiEnabled) {
+    } else if (!isFixedStressReplay && !isDynamicCatalogReplay && opts.enableAiDocAuthoring && !opts.aiEnabled) {
         const SoftwareRecognition rec = AppCaseAuthor::classifySoftware(res.manifest, selected, res.plan.appProfile);
         if (!rec.isKnownMajorApp) {
             auto uni = AppCaseAuthor::buildUniversalCasesForUnknownApp(
@@ -537,7 +563,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
 
     const StepExecutor stepExecutor = StepExecutor::createDefault();
     const CaseExecutor caseExecutor(stepExecutor);
-    const bool expectExplorePhase = !isFixedStressReplay
+    const bool expectExplorePhase = !isFixedStressReplay && !isDynamicCatalogReplay
         && ((opts.intensity == Intensity::High && opts.aiEnabled) || opts.deepUiCrawl);
     const int caseStartPct = 10;
     const int caseEndPct = expectExplorePhase ? 84 : 94;
@@ -672,7 +698,8 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                && !qEnvironmentVariableIsSet("WINEVERITY_DISABLE_WEB_TUTORIAL"));
 
         TutorialBundle activeTutorialBundle = opts.precomputedTutorialBundle;
-        const bool shouldRunTutorialIngest = !activeTutorialBundle.hasUsableContent()
+        const bool shouldRunTutorialIngest = !isDynamicCatalogReplay
+            && !activeTutorialBundle.hasUsableContent()
             && base02Status == CaseStatus::Pass
             && !session.loginGateDetected
             && (hasManualTutorialInputs || (deferGroundedAiAuthoring && effectiveWebSearch));
@@ -786,33 +813,56 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         }
 
         if (!pendingDynamicCases.isEmpty()) {
-            const DynamicPlanResolution dynRes = PlanCompiler::resolveDynamicPlan(
-                res.plan, pendingDynamicCases, caps, res.plan.keytipsMap, bootRes.visibleLabels);
-            res.planPhases = dynRes.toPlanPhasesJson(staticCaseCount);
-            if (!dynRes.rejectedDestructiveCases.isEmpty()) {
-                recorder.recordWarning(QStringLiteral("Rejected %1 unguarded session-destructive AI case(s) at Stage-2 planning")
-                                           .arg(dynRes.rejectedDestructiveCases.size()));
-            }
-            const int beforeMerge = res.plan.cases.size();
-            for (const TestCaseSpec &rc : dynRes.resolvedCases) {
-                res.plan.cases.append(rc);
-            }
-            QList<ValidationError> dynErrs;
-            if (!dynRes.resolvedCases.isEmpty() && !PlanCompiler::validatePlan(res.plan, &dynErrs)) {
-                while (res.plan.cases.size() > beforeMerge) res.plan.cases.removeLast();
-                recorder.recordWarning(QStringLiteral("Stage-2 dynamic cases failed merged plan validation; discarded"));
-            } else {
-                stage2DynamicSpecs = dynRes.resolvedCases;
-                if (opts.callbacks.onPlanUpdated && !stage2DynamicSpecs.isEmpty()) {
-                    opts.callbacks.onPlanUpdated(stage2DynamicSpecs);
+            if (isDynamicCatalogReplay) {
+                // Phase 2 dynamic catalog retest: cases were already validated against ActionRegistry during Phase 1!
+                const int beforeMerge = res.plan.cases.size();
+                for (const TestCaseSpec &rc : pendingDynamicCases) {
+                    res.plan.cases.append(rc);
                 }
-                recorder.recordEvent(QStringLiteral("plan"), {}, {}, QStringLiteral("DYNAMIC_FROZEN"), {},
-                                     QStringLiteral("Stage-2 resolved %1 case(s) (ai_parsed=%2, doc_derived=%3, not_supported=%4, sha256=%5)")
-                                         .arg(dynRes.resolvedCases.size())
-                                         .arg(dynRes.aiParsedCaseCount)
-                                         .arg(dynRes.docDerivedCaseCount)
-                                         .arg(dynRes.notSupportedFilteredCount)
-                                         .arg(dynRes.dynamicPlanSha256.left(12)));
+                QList<ValidationError> dynErrs;
+                if (!PlanCompiler::validatePlan(res.plan, &dynErrs)) {
+                    while (res.plan.cases.size() > beforeMerge) res.plan.cases.removeLast();
+                    recorder.recordWarning(QStringLiteral("Phase-2 dynamic replay cases failed plan validation; discarded"));
+                } else {
+                    stage2DynamicSpecs = pendingDynamicCases;
+                    if (opts.callbacks.onPlanUpdated && !stage2DynamicSpecs.isEmpty()) {
+                        opts.callbacks.onPlanUpdated(stage2DynamicSpecs);
+                    }
+                    res.planPhases.insert(QStringLiteral("dynamic_plan_sha256"), PlanCompiler::computePlanSha256(res.plan));
+                    res.planPhases.insert(QStringLiteral("dynamic_added_count"), stage2DynamicSpecs.size());
+                    recorder.recordEvent(QStringLiteral("plan"), {}, {}, QStringLiteral("DYNAMIC_REPLAY_LOADED"), {},
+                                         QStringLiteral("Phase-2 loaded %1 generated dynamic UI case(s) for live retest")
+                                             .arg(stage2DynamicSpecs.size()));
+                }
+            } else {
+                const DynamicPlanResolution dynRes = PlanCompiler::resolveDynamicPlan(
+                    res.plan, pendingDynamicCases, caps, res.plan.keytipsMap, bootRes.visibleLabels);
+                res.planPhases = dynRes.toPlanPhasesJson(staticCaseCount);
+                if (!dynRes.rejectedDestructiveCases.isEmpty()) {
+                    recorder.recordWarning(QStringLiteral("Rejected %1 unguarded session-destructive AI case(s) at Stage-2 planning")
+                                               .arg(dynRes.rejectedDestructiveCases.size()));
+                }
+                const int beforeMerge = res.plan.cases.size();
+                for (const TestCaseSpec &rc : dynRes.resolvedCases) {
+                    res.plan.cases.append(rc);
+                }
+                QList<ValidationError> dynErrs;
+                if (!dynRes.resolvedCases.isEmpty() && !PlanCompiler::validatePlan(res.plan, &dynErrs)) {
+                    while (res.plan.cases.size() > beforeMerge) res.plan.cases.removeLast();
+                    recorder.recordWarning(QStringLiteral("Stage-2 dynamic cases failed merged plan validation; discarded"));
+                } else {
+                    stage2DynamicSpecs = dynRes.resolvedCases;
+                    if (opts.callbacks.onPlanUpdated && !stage2DynamicSpecs.isEmpty()) {
+                        opts.callbacks.onPlanUpdated(stage2DynamicSpecs);
+                    }
+                    recorder.recordEvent(QStringLiteral("plan"), {}, {}, QStringLiteral("DYNAMIC_FROZEN"), {},
+                                         QStringLiteral("Stage-2 resolved %1 case(s) (ai_parsed=%2, doc_derived=%3, not_supported=%4, sha256=%5)")
+                                             .arg(dynRes.resolvedCases.size())
+                                             .arg(dynRes.aiParsedCaseCount)
+                                             .arg(dynRes.docDerivedCaseCount)
+                                             .arg(dynRes.notSupportedFilteredCount)
+                                             .arg(dynRes.dynamicPlanSha256.left(12)));
+                }
             }
         } else {
             res.planPhases.insert(QStringLiteral("dynamic_plan_sha256"), PlanCompiler::computePlanSha256(res.plan));
@@ -1206,9 +1256,60 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         }
     };
 
+    QHash<QString, int> replayConsecutiveRootMisses;
+    QHash<QString, QString> replayUnlocatableRootCause;
+    const QRect replayBaselineGeom = session.mainWindow.geometry;
+    auto replayFirstClickRootKey = [](const TestCaseSpec &tc) -> QString {
+        for (const StepSpec &st : tc.steps) {
+            if (st.action == QLatin1String("click")) {
+                const QString tn = st.params.value(QLatin1String("target_name")).toString().trimmed();
+                if (!tn.isEmpty()) return tn.toLower();
+                const QString tp = st.params.value(QLatin1String("target_path")).toString().trimmed();
+                if (!tp.isEmpty()) return tp.toLower();
+                return {};
+            }
+        }
+        return {};
+    };
+    auto replayHasResizeStep = [](const TestCaseSpec &tc) -> bool {
+        if (tc.caseId.startsWith(QLatin1String("TC-UI-RSZ-"))) return true;
+        for (const StepSpec &st : tc.steps) {
+            if (st.action == QLatin1String("resize_window")) return true;
+        }
+        return false;
+    };
+
     auto executeMiddleCaseWithGuards = [&](const TestCaseSpec &sp) {
-        reportCaseStart(sp);
         const bool isBusinessWorkloadCase = !sp.caseId.startsWith(QLatin1String("BASE-"));
+        // Phase-2 dynamic catalog replay: apply the same honest 3-miss Step-1 root-target fast-block
+        // pruning so broken root targets don't burn hours repeating identical misses.
+        const QString replayRootKey = (isDynamicCatalogReplay && isBusinessWorkloadCase)
+            ? replayFirstClickRootKey(sp)
+            : QString();
+        if (!replayRootKey.isEmpty() && replayUnlocatableRootCause.contains(replayRootKey)) {
+            reportCaseStart(sp);
+            CaseResult cr;
+            cr.caseId = sp.caseId;
+            cr.name = sp.name;
+            cr.category = sp.category;
+            cr.severity = sp.severity;
+            cr.required = sp.required;
+            cr.source = sp.source;
+            cr.status = CaseStatus::Blocked;
+            cr.dispatchStatus = DispatchStatus::NotRun;
+            cr.verificationStatus = VerificationStatus::NotApplicable;
+            cr.attribution = FailureAttribution::Framework;
+            cr.reasonCode = QStringLiteral("UPSTREAM_TARGET_UNLOCATABLE");
+            cr.rootCauseCase = replayUnlocatableRootCause.value(replayRootKey);
+            cr.detail = QStringLiteral("Skipped redundant retry: Step-1 target '%1' failed CLICK_TARGET_NOT_FOUND 3 consecutive times after recovery (root_cause=%2)")
+                            .arg(replayRootKey, cr.rootCauseCase);
+            cr.durationMs = 0;
+            recorder.recordCaseResult(cr);
+            reportCaseDone(sp);
+            return;
+        }
+
+        reportCaseStart(sp);
         if (!sp.planNotSupported) {
             ensureSessionHealthyOrRecover(sp.caseId);
         }
@@ -1217,6 +1318,13 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         }
         (void)caseExecutor.executeCase(sp, QStringLiteral("execute"), session, recorder);
         reportCaseDone(sp);
+        if (isDynamicCatalogReplay && replayHasResizeStep(sp) && session.display()
+            && session.mainWindow.windowId != 0 && replayBaselineGeom.isValid()
+            && replayBaselineGeom.width() >= 200 && replayBaselineGeom.height() >= 150) {
+            (void)session.display()->resizeWindow(
+                session.mainWindow.windowId, replayBaselineGeom.width(), replayBaselineGeom.height());
+            session.mainWindow.geometry.setSize(replayBaselineGeom.size());
+        }
         if (isBusinessWorkloadCase && !sp.planNotSupported) {
             sampleActiveOpPoint();
         }
@@ -1224,6 +1332,24 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         // A5 RunHealthMonitor circuit breaker check (excludes dependency chains, NOT_SUPPORTED, SKIP/CANCELLED)
         if (!res.cases.isEmpty() && res.cases.last().caseId == sp.caseId && !session.sessionLostUnrecoverable) {
             const CaseResult &lastCr = res.cases.last();
+            if (!replayRootKey.isEmpty()) {
+                if (lastCr.status == CaseStatus::Pass || lastCr.dispatchStatus == DispatchStatus::Dispatched) {
+                    replayConsecutiveRootMisses.insert(replayRootKey, 0);
+                } else if (lastCr.status == CaseStatus::Blocked
+                           && lastCr.reasonCode == QLatin1String("CLICK_TARGET_NOT_FOUND")) {
+                    const int misses = replayConsecutiveRootMisses.value(replayRootKey, 0) + 1;
+                    replayConsecutiveRootMisses.insert(replayRootKey, misses);
+                    if (misses >= 3) {
+                        replayUnlocatableRootCause.insert(replayRootKey, sp.caseId);
+                        recorder.recordEvent(
+                            QStringLiteral("dynamic_replay"), sp.caseId, {},
+                            QStringLiteral("ROOT_TARGET_PRUNED"),
+                            QStringLiteral("UPSTREAM_TARGET_UNLOCATABLE"),
+                            QStringLiteral("Step-1 target '%1' missed 3 consecutive times; fast-blocking remaining same-root cases")
+                                .arg(replayRootKey));
+                    }
+                }
+            }
             if (isBusinessWorkloadCase
                 && (lastCr.status == CaseStatus::Fail
                     || lastCr.status == CaseStatus::Blocked
@@ -1274,6 +1400,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
     const QList<const TestCaseSpec *> orderedMiddle = PlanCompiler::sortStageCasesTopologically(middlePtrs);
 
     const bool runHighExplore = !isFixedStressReplay
+                                && !isDynamicCatalogReplay
                                 && session.mainWindowReady
                                 && !session.isCancelled()
                                 && ((opts.intensity == Intensity::High && opts.aiEnabled && session.aiGateway())
