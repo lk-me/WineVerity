@@ -169,6 +169,20 @@ QString AppleTheme::buildStyleSheet(AppleAppearance mode) {
             font-weight: 600;
             color: %23;
         }
+        QFrame#ApplePhase2Banner {
+            background-color: %21;
+            border: 2px solid %14;
+            border-radius: 12px;
+        }
+        QLabel#ApplePhase2Title {
+            color: %23;
+            font-size: 13px;
+            font-weight: 700;
+        }
+        QLabel#ApplePhase2Sub {
+            color: %12;
+            font-size: 11px;
+        }
         QLabel#AppleConstraintHint {
             color: #FF9F0A;
             font-weight: 600;

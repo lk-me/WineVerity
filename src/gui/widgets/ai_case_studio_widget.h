@@ -40,6 +40,8 @@ public:
     void setAiTransportFactoryForTesting(RunOptions::AiTransportFactory factory);
     void setWebFetchTransportFactoryForTesting(RunOptions::WebFetchTransportFactory factory);
     void setPostLoginCatalogStats(int controlsDiscovered, int subitemsDiscovered, int authoredUiCases, const QStringList &samplePaths);
+    void setPostLoginReplayState(bool canReplay, int plannedExecCount, const QString &tooltip);
+    QPushButton *startPostLoginReplayButton() const { return m_btnStartPostLoginReplay; }
 
     // Hybrid getting-started tutorial attachments (uploaded docs/videos/folders/URLs + web search toggle)
     void addTutorialFiles(const QStringList &paths);
@@ -63,6 +65,7 @@ public:
 signals:
     void casesAppliedToPlan(const wv::AiAuthoringResult &result);
     void statusMessageRequested(const QString &msg);
+    void retestGeneratedRequested();
 
 public slots:
     void retranslateUi();
@@ -116,6 +119,9 @@ private:
     int m_postLoginSubitems = 0;
     int m_postLoginAuthoredCases = 0;
     QStringList m_postLoginSamplePaths;
+    bool m_postLoginCanReplay = false;
+    int m_postLoginPlannedExec = 0;
+    QString m_postLoginReplayTooltip;
 
     bool m_busy = false;
     bool m_closing = false;
@@ -125,7 +131,9 @@ private:
 
     QLabel *m_lblTitle = nullptr;
     QLabel *m_lblRecognitionBadge = nullptr;
+    QFrame *m_postLoginBanner = nullptr;
     QLabel *m_lblPostLoginStats = nullptr;
+    QPushButton *m_btnStartPostLoginReplay = nullptr;
     QPushButton *m_btnGenerate = nullptr;
     QPushButton *m_btnCancel = nullptr;
     QPushButton *m_btnApply = nullptr;

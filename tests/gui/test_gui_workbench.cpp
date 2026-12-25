@@ -48,6 +48,7 @@ private slots:
     void testPersistentResultsPreservedUntilClearOrNextRun();
     void testRetestCountControlsAndFull3500Toggle();
     void testManualAnalyzeTriggerLiveProgressAndWakePersistence();
+    void testProminentPhase2ReplayBannerAndCompactTriggers();
 };
 
 void TestGuiWorkbench::testBilingualHotSwitching() {
@@ -1797,6 +1798,151 @@ void TestGuiWorkbench::testManualAnalyzeTriggerLiveProgressAndWakePersistence() 
     QVERIFY(win.hasActiveOutcome());
     QVERIFY(win.caseTreeView()->isVisible());
     QVERIFY2(win.caseDetailText().contains(QStringLiteral("TC-LIVE-001")), qPrintable(win.caseDetailText()));
+
+    qunsetenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG");
+}
+
+void TestGuiWorkbench::testProminentPhase2ReplayBannerAndCompactTriggers() {
+    qputenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG", "1");
+    const QString sourceDir = QStringLiteral(WV_SOURCE_DIR);
+    const QString buildDir = QStringLiteral(WV_BUILD_DIR);
+    const QString profilesDir = sourceDir + QStringLiteral("/profiles");
+    const QString debPath = buildDir + QStringLiteral("/gui-debs/wv-fixture-gui_default_1.0.0_amd64.deb");
+    QVERIFY2(QFileInfo(debPath).isFile(), qPrintable(debPath));
+
+    QTemporaryDir td;
+    QVERIFY(td.isValid());
+    const QString aiCfgPath = td.filePath(QStringLiteral("ai_config.json"));
+
+    wv::I18n::instance().setLanguage(wv::UiLanguage::ZhCN);
+    wv::MainWindow win(profilesDir);
+    win.setAiConfigFilePathForTesting(aiCfgPath);
+    win.setConfirmFull3500CallbackForTesting([]() { return true; });
+    win.resize(1280, 800);
+    win.show();
+    QApplication::processEvents();
+
+    // 1. Fresh clean launch: Phase-2 banner & compact retest button MUST be hidden!
+    QVERIFY(win.phase2BannerWidget() != nullptr);
+    QVERIFY(win.bannerRetestButton() != nullptr);
+    QVERIFY(win.compactRetestButton() != nullptr);
+    QVERIFY(!win.phase2BannerWidget()->isVisible());
+    QVERIFY(!win.compactRetestButton()->isVisible());
+
+    // 2. Simulate Phase-1 completion with 3,500 generated dynamic UI cases (even with LOW default intensity!)
+    wv::RunOutcome out;
+    out.published = true;
+    out.reportDir = td.filePath(QStringLiteral("phase1_report"));
+    out.result.runId = QStringLiteral("adobe-photoshop-cs6_6_amd64_20261225T024530889Z_b8fa7ac3");
+    out.result.appName = QStringLiteral("Adobe Photoshop CS6");
+    out.result.manifest.inputPath = debPath;
+    out.result.entryId = QStringLiteral("entry-0");
+    out.result.aiExploration.insert(QStringLiteral("controls_discovered"), 187);
+    out.result.aiExploration.insert(QStringLiteral("subitems_discovered"), 182);
+    out.result.aiExploration.insert(QStringLiteral("authored_ui_cases_count"), 3500);
+    out.result.aiExploration.insert(QStringLiteral("sample_ui_paths"), QJsonArray{QStringLiteral("文件 > 新建"), QStringLiteral("图层 > 合并")});
+
+    wv::CaseResult cr;
+    cr.caseId = QStringLiteral("BASE-01");
+    cr.name = QStringLiteral("环境初始化与原入口可用性检查");
+    cr.category = wv::CategoryId::Lifecycle;
+    cr.severity = wv::Severity::P0;
+    cr.source = wv::CaseSource::Fixed;
+    cr.status = wv::CaseStatus::Pass;
+    cr.durationMs = 120;
+    cr.assertionsPassed = 1;
+    out.result.cases = {cr};
+    out.result.summary = wv::ResultAggregator::aggregate(out.result);
+
+    for (int i = 0; i < 3500; ++i) {
+        wv::TestCaseSpec tc;
+        tc.caseId = QStringLiteral("TC-UI-%1").arg(i + 1, 4, 10, QLatin1Char('0'));
+        tc.name = QStringLiteral("菜单项交互 %1").arg(i + 1);
+        tc.category = wv::CategoryId::Interaction;
+        tc.severity = (i < 200) ? wv::Severity::P1 : wv::Severity::P2;
+        tc.source = wv::CaseSource::AiRuntimeExpanded;
+        out.result.authoredUiCatalog.append(tc);
+    }
+
+    win.setAiModeEnabled(true);
+    // Intentionally leave intensity at LOW (reproducing reopening historical report right after startup!)
+    win.setSelectedIntensity(wv::Intensity::Low);
+    win.applyRunOutcome(out);
+    // Collapse config card (exact state during/after Phase-1 run on VM!)
+    win.setConfigExpanded(false);
+    QApplication::processEvents();
+
+    // 3. Prominent Phase-2 Banner AND Compact Bar Replay button MUST BOTH be visible, enabled & unclipped!
+    QVERIFY2(win.phase2BannerWidget()->isVisible(), "Phase-2 banner MUST be visible after Phase-1 finishes!");
+    QVERIFY2(win.phase2BannerTitleLabel()->text().contains(QStringLiteral("3500")),
+             qPrintable(win.phase2BannerTitleLabel()->text()));
+    QVERIFY(win.bannerRetestButton()->isVisible());
+    QVERIFY(win.bannerRetestButton()->isEnabled());
+    QVERIFY2(win.bannerRetestButton()->text().contains(QStringLiteral("30/3500")),
+             qPrintable(win.bannerRetestButton()->text()));
+    QVERIFY(win.bannerRetestCountSpinBox()->isEnabled());
+    QVERIFY(win.bannerFull3500CheckBox()->isEnabled());
+    QVERIFY(win.compactRetestButton()->isVisible());
+    QVERIFY(win.compactRetestButton()->isEnabled());
+
+    // Toggle "全量 3500" directly from the banner (without expanding config!) -> updates all buttons & spinboxes!
+    win.bannerFull3500CheckBox()->setChecked(true);
+    QApplication::processEvents();
+    QCOMPARE(win.bannerRetestCountSpinBox()->value(), 3500);
+    QCOMPARE(win.retestCountSpinBox()->value(), 3500);
+    QVERIFY(win.full3500RetestCheckBox()->isChecked());
+    QVERIFY2(win.bannerRetestButton()->text().contains(QStringLiteral("全量回放 (3500)")),
+             qPrintable(win.bannerRetestButton()->text()));
+    QVERIFY2(win.compactRetestButton()->text().contains(QStringLiteral("全量回放 (3500)")),
+             qPrintable(win.compactRetestButton()->text()));
+
+    // Verify ZERO viewport clipping at 1280x800 across both Collapsed & Expanded config + AI Studio page!
+    auto checkInsideViewport = [&](QWidget *w, const char *label) {
+        QVERIFY2(w && w->isVisible(), label);
+        const QPoint tl = w->mapTo(&win, QPoint(0, 0));
+        const QRect r(tl, w->size());
+        QVERIFY2(r.left() >= 0 && r.right() <= win.width() + 1 && r.bottom() <= win.height() + 1,
+                 qPrintable(QStringLiteral("%1 out of bounds: (%2,%3 %4x%5) vs win %6x%7")
+                                .arg(QLatin1String(label))
+                                .arg(r.left()).arg(r.top()).arg(r.width()).arg(r.height())
+                                .arg(win.width()).arg(win.height())));
+    };
+    checkInsideViewport(win.bannerRetestButton(), "bannerRetestButton(collapsed)");
+    checkInsideViewport(win.compactRetestButton(), "compactRetestButton(collapsed)");
+    checkInsideViewport(win.compactStartButton(), "compactStartButton(collapsed)");
+
+    // Optional screenshot dump for visual audit
+    const QString shotDir = qEnvironmentVariable("WV_PHASE2_SHOT_DIR");
+    if (!shotDir.isEmpty()) {
+        QDir().mkpath(shotDir);
+        win.grab().save(shotDir + QStringLiteral("/phase2_banner_1280x800_light_zh.png"));
+        wv::AppleTheme::instance().setAppearance(wv::AppleAppearance::Dark);
+        QApplication::processEvents();
+        win.grab().save(shotDir + QStringLiteral("/phase2_banner_1280x800_dark_zh.png"));
+        wv::I18n::instance().setLanguage(wv::UiLanguage::EnUS);
+        QApplication::processEvents();
+        checkInsideViewport(win.bannerRetestButton(), "bannerRetestButton(en)");
+        checkInsideViewport(win.compactRetestButton(), "compactRetestButton(en)");
+        win.grab().save(shotDir + QStringLiteral("/phase2_banner_1280x800_dark_en.png"));
+        wv::AppleTheme::instance().setAppearance(wv::AppleAppearance::Light);
+        wv::I18n::instance().setLanguage(wv::UiLanguage::ZhCN);
+        QApplication::processEvents();
+    }
+
+    // Check AI Case Studio Page 5 ALSO displays the prominent replay button!
+    win.selectWorkspacePage(5, false);
+    QApplication::processEvents();
+    QVERIFY(win.aiCaseStudioWidget()->startPostLoginReplayButton() != nullptr);
+    QVERIFY(win.aiCaseStudioWidget()->startPostLoginReplayButton()->isVisible());
+    QVERIFY(win.aiCaseStudioWidget()->startPostLoginReplayButton()->isEnabled());
+    checkInsideViewport(win.aiCaseStudioWidget()->startPostLoginReplayButton(), "aiStudioReplayButton");
+
+    // 4. Clearing results hides Phase-2 banner, compact retest button & AI Studio banner cleanly!
+    win.clearCurrentResults();
+    QApplication::processEvents();
+    QVERIFY(!win.phase2BannerWidget()->isVisible());
+    QVERIFY(!win.compactRetestButton()->isVisible());
+    QVERIFY(!win.aiCaseStudioWidget()->startPostLoginReplayButton()->isVisible());
 
     qunsetenv("WINEVERITY_IGNORE_SAVED_AI_CONFIG");
 }

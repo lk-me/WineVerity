@@ -106,6 +106,12 @@ public:
     QString analyzeButtonText() const { return m_btnAnalyze ? m_btnAnalyze->text() : QString(); }
     QPushButton *startButton() const { return m_btnStart; }
     QPushButton *compactStartButton() const { return m_btnCompactStart; }
+    QPushButton *compactRetestButton() const { return m_btnCompactRetest; }
+    QWidget *phase2BannerWidget() const { return m_phase2BannerCard; }
+    QLabel *phase2BannerTitleLabel() const { return m_lblPhase2Title; }
+    QPushButton *bannerRetestButton() const { return m_btnBannerRetest; }
+    QSpinBox *bannerRetestCountSpinBox() const { return m_spinBannerRetestCount; }
+    QCheckBox *bannerFull3500CheckBox() const { return m_chkBannerFull3500; }
     QLineEdit *inputLineEdit() const { return m_editInput; }
     int entryComboCount() const { return m_comboEntry ? m_comboEntry->count() : 0; }
     bool isRunningTask() const { return m_running; }
@@ -277,6 +283,7 @@ private:
     QLabel *m_lblCompactSummary = nullptr;
     QPushButton *m_btnToggleCfg = nullptr;
     QPushButton *m_btnCollapseCfg = nullptr;
+    QPushButton *m_btnCompactRetest = nullptr;
     QPushButton *m_btnCompactStart = nullptr;
     QPushButton *m_btnCompactCancel = nullptr;
 
@@ -331,8 +338,15 @@ private:
     QCheckBox *m_chkRequiredOnly = nullptr;
     QLineEdit *m_editSearch = nullptr;
 
-    // Immutable summary banner & animated workspace pages
+    // Immutable summary banner, prominent Phase-2 replay banner & animated workspace pages
     QLabel *m_summaryLabel = nullptr;
+    QFrame *m_phase2BannerCard = nullptr;
+    QLabel *m_lblPhase2Title = nullptr;
+    QLabel *m_lblPhase2Sub = nullptr;
+    QLabel *m_lblBannerRetestCount = nullptr;
+    QSpinBox *m_spinBannerRetestCount = nullptr;
+    QCheckBox *m_chkBannerFull3500 = nullptr;
+    QPushButton *m_btnBannerRetest = nullptr;
     AppleAnimatedStack *m_stack = nullptr;
     CaseTreeModel *m_treeModel = nullptr;
     CaseFilterProxyModel *m_filterProxy = nullptr;

@@ -580,6 +580,11 @@ void MainWindow::setupUi() {
     // Start Test / Cancel / Expand Config buttons off the right edge of the window!
     m_lblCompactSummary->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     m_lblCompactSummary->setMinimumWidth(100);
+    m_btnCompactRetest = new QPushButton(m_cfgCompactBar);
+    m_btnCompactRetest->setObjectName(QStringLiteral("ApplePrimaryButton"));
+    m_btnCompactRetest->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    m_btnCompactRetest->setCursor(Qt::PointingHandCursor);
+    m_btnCompactRetest->setVisible(false);
     m_btnCompactStart = new QPushButton(m_cfgCompactBar);
     m_btnCompactStart->setObjectName(QStringLiteral("ApplePrimaryButton"));
     m_btnCompactStart->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
@@ -592,6 +597,7 @@ void MainWindow::setupUi() {
     m_btnToggleCfg->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     m_btnToggleCfg->setCursor(Qt::PointingHandCursor);
     compactRow->addWidget(m_lblCompactSummary, 1);
+    compactRow->addWidget(m_btnCompactRetest);
     compactRow->addWidget(m_btnCompactStart);
     compactRow->addWidget(m_btnCompactCancel);
     compactRow->addWidget(m_btnToggleCfg);
@@ -757,6 +763,53 @@ void MainWindow::setupUi() {
     m_summaryLabel->setObjectName(QStringLiteral("AppleSummaryBanner"));
     m_summaryLabel->setWordWrap(true);
     root->addWidget(m_summaryLabel);
+
+    // 2b-2. Prominent Phase-2 Replay Action Banner (shown automatically whenever generated dynamic UI
+    // cases are ready after Phase 1 or when loading a report containing authored_ui_cases.json —
+    // stays visible even when the top config card is collapsed so users NEVER have to hunt for Phase 2!)
+    m_phase2BannerCard = new QFrame(contentPane);
+    m_phase2BannerCard->setObjectName(QStringLiteral("ApplePhase2Banner"));
+    auto *p2Row = new QHBoxLayout(m_phase2BannerCard);
+    p2Row->setContentsMargins(14, 8, 14, 8);
+    p2Row->setSpacing(10);
+    auto *p2TextCol = new QVBoxLayout();
+    p2TextCol->setContentsMargins(0, 0, 0, 0);
+    p2TextCol->setSpacing(2);
+    m_lblPhase2Title = new QLabel(m_phase2BannerCard);
+    m_lblPhase2Title->setObjectName(QStringLiteral("ApplePhase2Title"));
+    m_lblPhase2Title->setWordWrap(false);
+    m_lblPhase2Title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_lblPhase2Title->setMinimumWidth(160);
+    m_lblPhase2Sub = new QLabel(m_phase2BannerCard);
+    m_lblPhase2Sub->setObjectName(QStringLiteral("ApplePhase2Sub"));
+    m_lblPhase2Sub->setWordWrap(false);
+    m_lblPhase2Sub->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_lblPhase2Sub->setMinimumWidth(160);
+    p2TextCol->addWidget(m_lblPhase2Title);
+    p2TextCol->addWidget(m_lblPhase2Sub);
+
+    m_lblBannerRetestCount = new QLabel(m_phase2BannerCard);
+    m_lblBannerRetestCount->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    m_spinBannerRetestCount = new QSpinBox(m_phase2BannerCard);
+    m_spinBannerRetestCount->setRange(0, 5000);
+    m_spinBannerRetestCount->setSingleStep(50);
+    m_spinBannerRetestCount->setMinimumWidth(96);
+    m_spinBannerRetestCount->setMaximumWidth(106);
+    m_spinBannerRetestCount->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    m_chkBannerFull3500 = new QCheckBox(m_phase2BannerCard);
+    m_chkBannerFull3500->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    m_btnBannerRetest = new QPushButton(m_phase2BannerCard);
+    m_btnBannerRetest->setObjectName(QStringLiteral("ApplePrimaryButton"));
+    m_btnBannerRetest->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    m_btnBannerRetest->setCursor(Qt::PointingHandCursor);
+
+    p2Row->addLayout(p2TextCol, 1);
+    p2Row->addWidget(m_lblBannerRetestCount);
+    p2Row->addWidget(m_spinBannerRetestCount);
+    p2Row->addWidget(m_chkBannerFull3500);
+    p2Row->addWidget(m_btnBannerRetest);
+    m_phase2BannerCard->setVisible(false);
+    root->addWidget(m_phase2BannerCard);
 
     // 2c. Workspace Pages
     m_stack = new AppleAnimatedStack(contentPane);
@@ -969,8 +1022,12 @@ void MainWindow::setupUi() {
     connect(m_btnAiConfig, &QPushButton::clicked, this, &MainWindow::onConfigureAiClicked);
     connect(m_btnStart, &QPushButton::clicked, this, &MainWindow::onStartTestClicked);
     connect(m_btnCancel, &QPushButton::clicked, this, &MainWindow::onCancelTestClicked);
+    connect(m_btnCompactRetest, &QPushButton::clicked, this, &MainWindow::onRetestGeneratedCasesClicked);
     connect(m_btnCompactStart, &QPushButton::clicked, this, &MainWindow::onStartTestClicked);
     connect(m_btnCompactCancel, &QPushButton::clicked, this, &MainWindow::onCancelTestClicked);
+    connect(m_spinBannerRetestCount, QOverload<int>::of(&QSpinBox::valueChanged), this, &MainWindow::onRetestCountChanged);
+    connect(m_chkBannerFull3500, &QCheckBox::toggled, this, &MainWindow::onFull3500RetestToggled);
+    connect(m_btnBannerRetest, &QPushButton::clicked, this, &MainWindow::onRetestGeneratedCasesClicked);
     connect(m_btnToggleCfg, &QPushButton::clicked, this, [this]() {
         m_cfgUserOverride = true;
         setConfigExpanded(true);
@@ -989,6 +1046,8 @@ void MainWindow::setupUi() {
             this, &MainWindow::onReplayFixedStressRequested);
     connect(m_aiStudioWidget, &AiCaseStudioWidget::casesAppliedToPlan,
             this, &MainWindow::onAiStudioCasesApplied);
+    connect(m_aiStudioWidget, &AiCaseStudioWidget::retestGeneratedRequested,
+            this, &MainWindow::onRetestGeneratedCasesClicked);
     connect(m_aiStudioWidget, &AiCaseStudioWidget::statusMessageRequested, this, [this](const QString &msg) {
         m_lastStatusMessage = msg;
         statusBar()->showMessage(msg, 8000);
@@ -1042,10 +1101,14 @@ void MainWindow::updateCompactConfigSummary() {
                               ? QStringLiteral("AI:%1").arg(m_aiConfig.model.isEmpty() ? QStringLiteral("ON") : m_aiConfig.model)
                               : trBi("离线", "Offline");
     QString retestTxt;
-    if (aiOn && intensity == Intensity::High) {
-        retestTxt = (m_aiConfig.maxExecDynamicCases >= 3500)
-                        ? trBi("全量3500回测", "Full 3500")
-                        : trBi("回测:%1条", "Retest:%1").arg(std::max(0, m_aiConfig.maxExecDynamicCases));
+    if (aiOn && (intensity == Intensity::High || !m_generatedCatalogCases.isEmpty())) {
+        if (!m_generatedCatalogCases.isEmpty()) {
+            retestTxt = trBi("待回放:%1条", "Ready:%1").arg(m_generatedCatalogCases.size());
+        } else {
+            retestTxt = (m_aiConfig.maxExecDynamicCases >= 3500)
+                            ? trBi("全量3500回测", "Full 3500")
+                            : trBi("回测:%1条", "Retest:%1").arg(std::max(0, m_aiConfig.maxExecDynamicCases));
+        }
     } else {
         retestTxt = trBi("动态回测:需AI+HIGH", "Retest:AI+HIGH");
     }
@@ -1154,6 +1217,16 @@ void MainWindow::retranslateUi() {
         m_chkFull3500Retest->setText(trBi("全量 3500 回测", "Full 3500 Retest"));
         m_chkFull3500Retest->setToolTip(trBi("需先开启「启用 AI 网关」并切至「高强度 (HIGH)」才可用；勾选后需确认，将把动态实机回测与编排上限设为 3500 条",
                                              "Requires Enable AI + HIGH intensity; when checked (with confirmation), sets dynamic live retest & authoring cap to 3500 cases"));
+    }
+
+    if (m_lblBannerRetestCount) m_lblBannerRetestCount->setText(trBi("回放条数:", "Count:"));
+    if (m_spinBannerRetestCount) {
+        m_spinBannerRetestCount->setSuffix(QString());
+        m_spinBannerRetestCount->setToolTip(m_spinRetestCount ? m_spinRetestCount->toolTip() : QString());
+    }
+    if (m_chkBannerFull3500) {
+        m_chkBannerFull3500->setText(trBi("全量 3500", "Full 3500"));
+        m_chkBannerFull3500->setToolTip(m_chkFull3500Retest ? m_chkFull3500Retest->toolTip() : QString());
     }
 
     m_btnStart->setText(trBi("开始测试", "Start Test"));
@@ -2317,6 +2390,7 @@ void MainWindow::clearDisplayedResultsSilently() {
     m_lastOutcome = RunOutcome{};
     m_hasOutcome = false;
     if (m_hudWidget) m_hudWidget->clearAll();
+    if (m_aiStudioWidget) m_aiStudioWidget->setPostLoginCatalogStats(0, 0, 0, {});
     if (m_reportView) m_reportView->clear();
     if (m_reportHtmlView) m_reportHtmlView->clear();
     if (m_caseDetailView) m_caseDetailView->clear();
@@ -2364,13 +2438,7 @@ void MainWindow::loadGeneratedCatalogFromOutcome() {
 }
 
 void MainWindow::updateRetestGeneratedButtonState() {
-    if (!m_btnRetestGenerated) return;
     const int n = m_generatedCatalogCases.size();
-    if (n > 0) {
-        m_btnRetestGenerated->setText(trBi("再测生成用例 (%1)", "Retest Gen (%1)").arg(n));
-    } else {
-        m_btnRetestGenerated->setText(trBi("再测生成用例", "Retest Gen"));
-    }
     const bool busy = m_running || m_analyzing || m_closing;
     const bool aiOn = m_chkAiEnabled && m_chkAiEnabled->isChecked();
     const QString effInput = (m_editInput && !m_editInput->text().trimmed().isEmpty())
@@ -2378,25 +2446,93 @@ void MainWindow::updateRetestGeneratedButtonState() {
         : m_generatedCatalogInputPath;
     const bool hasInput = !effInput.isEmpty() && QFileInfo::exists(effInput);
     const bool canRun = !busy && aiOn && n > 0 && hasInput;
-    m_btnRetestGenerated->setEnabled(canRun);
+    const int plannedExec = (n > 0) ? std::min(n, std::max(1, m_aiConfig.maxExecDynamicCases)) : 0;
+
+    QString tip;
     if (n <= 0) {
-        m_btnRetestGenerated->setToolTip(
-            trBi("需先完成一轮 HIGH 高强度测试（自动扫描界面生成动态用例库）后，方可点击此按钮开始二轮实机再测。",
-                 "Run Phase-1 HIGH test first to discover & catalog dynamic UI cases, then click here to run Phase 2."));
+        tip = trBi("需先完成一轮 HIGH 高强度测试（自动扫描界面生成动态用例库）后，方可点击此按钮开始二轮实机再测。",
+                   "Run Phase-1 HIGH test first to discover & catalog dynamic UI cases, then click here to run Phase 2.");
     } else if (!aiOn) {
-        m_btnRetestGenerated->setToolTip(
-            trBi("已编录 %1 条动态用例，请先勾选「启用 AI 网关」后再开始二轮再测。",
-                 "%1 generated cases ready; enable AI Gateway first to start Phase-2 retest.").arg(n));
+        tip = trBi("已编录 %1 条动态用例，请先勾选「启用 AI 网关」后再开始二轮再测。",
+                   "%1 generated cases ready; enable AI Gateway first to start Phase-2 retest.").arg(n);
     } else if (!hasInput) {
-        m_btnRetestGenerated->setToolTip(
-            trBi("已编录 %1 条动态用例，但找不到原安装包路径，请在顶部重新选择安装包。",
-                 "%1 generated cases ready, but original package path not found; select it above.").arg(n));
+        tip = trBi("已编录 %1 条动态用例，但找不到原安装包路径，请在顶部重新选择安装包。",
+                   "%1 generated cases ready, but original package path not found; select it above.").arg(n);
     } else {
-        const int cap = std::min(n, std::max(1, m_aiConfig.maxExecDynamicCases));
-        m_btnRetestGenerated->setToolTip(
-            trBi("点击开始二轮测试：将从首轮生成的 %1 条动态界面用例中实机执行 %2 条（受「动态回测数量」与「全量 3500 回测」控制）。",
-                 "Start Phase-2 retest: executes %2 of %1 Phase-1 generated dynamic UI cases (controlled by Retest Count / Full 3500).")
-                .arg(n).arg(cap));
+        tip = trBi("点击开始第二阶段回放：将从首轮生成的 %1 条动态界面用例中实机执行 %2 条（受「动态回测数量」与「全量 3500 回测」控制）。",
+                   "Start Phase-2 replay: executes %2 of %1 Phase-1 generated dynamic UI cases (controlled by Retest Count / Full 3500).")
+                  .arg(n).arg(plannedExec);
+    }
+
+    if (m_btnRetestGenerated) {
+        m_btnRetestGenerated->setText(
+            n > 0
+                ? trBi("▶ 开始回放生成用例 (%1)", "▶ Replay Gen (%1)").arg(n)
+                : trBi("再测生成用例", "Retest Gen"));
+        const QString desiredObj = canRun ? QStringLiteral("ApplePrimaryButton") : QString();
+        if (m_btnRetestGenerated->objectName() != desiredObj) {
+            m_btnRetestGenerated->setObjectName(desiredObj);
+            m_btnRetestGenerated->style()->unpolish(m_btnRetestGenerated);
+            m_btnRetestGenerated->style()->polish(m_btnRetestGenerated);
+        }
+        m_btnRetestGenerated->setEnabled(canRun);
+        m_btnRetestGenerated->setToolTip(tip);
+    }
+
+    if (m_btnCompactRetest) {
+        m_btnCompactRetest->setVisible(n > 0 && !busy);
+        m_btnCompactRetest->setText(
+            plannedExec >= n && n > 0
+                ? trBi("▶ 全量回放 (%1)", "▶ Full Replay (%1)").arg(n)
+                : trBi("▶ 回放用例 (%1/%2)", "▶ Replay (%1/%2)").arg(plannedExec).arg(n));
+        m_btnCompactRetest->setEnabled(canRun);
+        m_btnCompactRetest->setToolTip(tip);
+    }
+
+    if (m_phase2BannerCard) {
+        const bool showBanner = (n > 0 && !busy);
+        m_phase2BannerCard->setVisible(showBanner);
+        if (showBanner) {
+            if (m_lblPhase2Title) {
+                const QString titleText = trBi("第二阶段就绪：已生成 %1 条待回放用例",
+                                               "Phase 2 Ready: %1 Cases Ready to Replay")
+                                              .arg(n);
+                m_lblPhase2Title->setText(titleText);
+                m_lblPhase2Title->setToolTip(titleText);
+            }
+            if (m_lblPhase2Sub) {
+                QString subText;
+                if (!aiOn) {
+                    subText = trBi("请展开配置勾选「启用 AI 网关」即可点击右侧按钮启动二轮回放",
+                                   "Enable AI Gateway in config to start Phase-2 replay");
+                } else if (!hasInput) {
+                    subText = trBi("未找到原安装包路径，请在顶部配置重新选择对应安装包后回放",
+                                   "Re-select original package path in top config to start replay");
+                } else if (plannedExec >= n) {
+                    subText = trBi("已选全量回放：点右侧蓝色按钮直接回放全部 %1 条（无需再点“开始测试”）",
+                                   "Full replay (%1) ready: click the blue button (do not re-run Start Test)")
+                                  .arg(n);
+                } else {
+                    subText = trBi("将回放前 %1/%2 条；勾选右侧「全量 3500」再点蓝色按钮可全量回放",
+                                   "Will replay %1/%2 cases; check 'Full 3500' to replay all, then click the blue button")
+                                  .arg(plannedExec).arg(n);
+                }
+                m_lblPhase2Sub->setText(subText);
+                m_lblPhase2Sub->setToolTip(subText);
+            }
+            if (m_btnBannerRetest) {
+                m_btnBannerRetest->setText(
+                    plannedExec >= n
+                        ? trBi("▶ 开始全量回放 (%1)", "▶ Start Full Replay (%1)").arg(n)
+                        : trBi("▶ 开始回放 (%1/%2)", "▶ Start Replay (%1/%2)").arg(plannedExec).arg(n));
+                m_btnBannerRetest->setEnabled(canRun);
+                m_btnBannerRetest->setToolTip(tip);
+            }
+        }
+    }
+
+    if (m_aiStudioWidget) {
+        m_aiStudioWidget->setPostLoginReplayState(canRun, plannedExec, tip);
     }
 }
 
@@ -2565,7 +2701,10 @@ void MainWindow::syncRetestControlsFromConfig() {
         : Intensity::Low;
     const bool isHigh = (intensity == Intensity::High);
     const bool busy = m_running || m_analyzing || m_closing;
-    const bool canUseRetest = !busy && aiOn && isHigh;
+    const int catCount = m_generatedCatalogCases.size();
+    // Enforce strict AI + HIGH gate before Phase 1, and also unlock count / Full 3500 whenever
+    // a Phase-1 generated catalog is already loaded (e.g., reopened historical report) with AI enabled.
+    const bool canUseRetest = !busy && aiOn && (isHigh || catCount > 0);
 
     if (m_spinRetestCount) {
         const QSignalBlocker blocker(m_spinRetestCount);
@@ -2574,10 +2713,19 @@ void MainWindow::syncRetestControlsFromConfig() {
     }
     if (m_chkFull3500Retest) {
         const QSignalBlocker blocker(m_chkFull3500Retest);
-        m_chkFull3500Retest->setChecked(aiOn && isHigh && cur >= 3500);
+        m_chkFull3500Retest->setChecked(canUseRetest && cur >= 3500);
         m_chkFull3500Retest->setEnabled(canUseRetest);
     }
-    const int catCount = m_generatedCatalogCases.size();
+    if (m_spinBannerRetestCount) {
+        const QSignalBlocker blocker(m_spinBannerRetestCount);
+        m_spinBannerRetestCount->setValue(cur);
+        m_spinBannerRetestCount->setEnabled(canUseRetest);
+    }
+    if (m_chkBannerFull3500) {
+        const QSignalBlocker blocker(m_chkBannerFull3500);
+        m_chkBannerFull3500->setChecked(canUseRetest && cur >= 3500);
+        m_chkBannerFull3500->setEnabled(canUseRetest);
+    }
     if (m_lblRetestHint) {
         if (!aiOn) {
             m_lblRetestHint->setText(
@@ -2616,7 +2764,8 @@ void MainWindow::onRetestCountChanged(int value) {
     const bool aiOn = m_chkAiEnabled && m_chkAiEnabled->isChecked();
     const bool isHigh = m_comboIntensity
         && static_cast<Intensity>(m_comboIntensity->currentData().toInt()) == Intensity::High;
-    if (m_running || m_analyzing || m_closing || !aiOn || !isHigh) {
+    const bool hasCatalog = !m_generatedCatalogCases.isEmpty();
+    if (m_running || m_analyzing || m_closing || !aiOn || (!isHigh && !hasCatalog)) {
         syncRetestControlsFromConfig();
         return;
     }
@@ -2636,7 +2785,8 @@ void MainWindow::onFull3500RetestToggled(bool checked) {
     const bool aiOn = m_chkAiEnabled && m_chkAiEnabled->isChecked();
     const bool isHigh = m_comboIntensity
         && static_cast<Intensity>(m_comboIntensity->currentData().toInt()) == Intensity::High;
-    if (m_running || m_analyzing || m_closing || !aiOn || !isHigh) {
+    const bool hasCatalog = !m_generatedCatalogCases.isEmpty();
+    if (m_running || m_analyzing || m_closing || !aiOn || (!isHigh && !hasCatalog)) {
         syncRetestControlsFromConfig();
         return;
     }
@@ -2662,8 +2812,7 @@ void MainWindow::onFull3500RetestToggled(bool checked) {
             confirmed = (box.clickedButton() == btnYes);
         }
         if (!confirmed) {
-            const QSignalBlocker blocker(m_chkFull3500Retest);
-            m_chkFull3500Retest->setChecked(false);
+            syncRetestControlsFromConfig();
             m_lastStatusMessage = trBi("已取消全量 3500 回测，保持当前 %1 条抽样设置。",
                                        "Cancelled full 3500 retest; keeping %1 sample cases.")
                                       .arg(m_aiConfig.maxExecDynamicCases);
@@ -2764,8 +2913,11 @@ void MainWindow::renderActiveRunDocument() {
         m_treeModel->clear();
     }
     m_treeModel->applyResults(m_lastOutcome.result.cases);
-    if (!m_lastOutcome.result.authoredUiCatalog.isEmpty()) {
-        m_treeModel->appendCatalogCases(m_lastOutcome.result.authoredUiCatalog);
+    const QList<TestCaseSpec> &catalogCases = !m_lastOutcome.result.authoredUiCatalog.isEmpty()
+        ? m_lastOutcome.result.authoredUiCatalog
+        : m_generatedCatalogCases;
+    if (!catalogCases.isEmpty()) {
+        m_treeModel->appendCatalogCases(catalogCases);
     }
     if (m_treeModel->totalCaseCount() <= 400) {
         m_treeView->expandAll();
@@ -2774,17 +2926,17 @@ void MainWindow::renderActiveRunDocument() {
             m_treeView->expand(m_filterProxy->index(r, 0));
         }
     }
-    if (m_aiStudioWidget && !m_lastOutcome.result.aiExploration.isEmpty()) {
+    if (m_aiStudioWidget) {
         const QJsonObject ex = m_lastOutcome.result.aiExploration;
         QStringList samples;
         for (const QJsonValue &v : ex.value(QLatin1String("sample_ui_paths")).toArray()) {
             samples.append(v.toString());
         }
-        m_aiStudioWidget->setPostLoginCatalogStats(
-            ex.value(QLatin1String("controls_discovered")).toInt(),
-            ex.value(QLatin1String("subitems_discovered")).toInt(),
-            ex.value(QLatin1String("authored_ui_cases_count")).toInt(),
-            samples);
+        const int controlsDisc = ex.value(QLatin1String("controls_discovered")).toInt();
+        const int subitemsDisc = ex.value(QLatin1String("subitems_discovered")).toInt();
+        const int authoredCnt = std::max(ex.value(QLatin1String("authored_ui_cases_count")).toInt(),
+                                         catalogCases.size());
+        m_aiStudioWidget->setPostLoginCatalogStats(controlsDisc, subitemsDisc, authoredCnt, samples);
     }
 
     if (m_runDoc.isHistorical) {

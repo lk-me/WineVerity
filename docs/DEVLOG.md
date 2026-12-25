@@ -580,3 +580,13 @@
     - 虚拟机 `exe-harbor-debian11` Adobe Photoshop CS6 实机 Phase-1 对比：
       - 改造前（`510998ef` / 用户原报 `bf9416aa`）：执行 `67/129 (51.9%)`，有效验证通过 `28/129 (21.7%)`（`bf9416aa` 为 `36/110 = 32.7%`），实机爬行控件 `0`（`bf9416aa` 仅 `27`）；
       - 改造后（`6fd7e5c5`）：执行 **`75/129 (58.1%)`**，执行通过率 **`55/75 (73.3%)`**，有效验证率 **`55/129 (42.6%)`**（跨过 40% 实机门禁；`FIXED 9/9 = 100%`，`AI_PLANNED 46/66 = 69.7%`），`DeepUiCrawler` 实机展开 4 层菜单发现 **`187`** 个控件/子项（10 个选项卡 + 18 个弹出菜单 + 182 个子项）并编录 **`3,500`** 条动态用例至 `replay_bundle/authored_ui_cases.json`（首轮 `executed_cases_count=0`，交由二轮按钮按需再测），同时真实捕获并完整记录了 `TC-NET-03` 的 Wine `conhost.exe` 崩溃回溯（`APP_CRASH`）。
+
+---
+
+### 2026-12-25（第二阶段待回放 3,500 用例醒目操作横幅与全工作区直达入口）
+
+针对首轮高强度测试结束或收起配置栏后，用户难以直接找到 3,500 条已生成待回放用例启动入口的问题，完成多入口醒目化升级：
+
+- **全工作区置顶蓝边操作横幅（`#ApplePhase2Banner`）**：在 [main_window.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/gui/main_window.cpp) 顶部摘要条正下方（独立于可折叠配置卡）新增 `m_phase2BannerCard`，当首轮生成动态用例库或加载包含 `replay_bundle/authored_ui_cases.json` 的历史报告后自动亮出，清晰展示 **「第二阶段就绪：已生成 N 条待回放用例」**、内联「回放条数」微调框、「全量 3500」勾选框与醒目蓝色主按钮 **`▶ 开始回放 / ▶ 开始全量回放 (3500)`**，与配置卡双向同步，且在加载已有历史报告时即刻可用（无需手动展开配置切换强度）；清空结果或空启动时自动隐藏。
+- **紧凑配置栏 & AI 用例工作室同步直达**：在收起态顶部紧凑栏新增 `m_btnCompactRetest` 高亮主按钮，在 [ai_case_studio_widget.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/gui/widgets/ai_case_studio_widget.cpp) 顶部卡片同步展示发现统计与 `▶ 开始回放生成用例` 主按钮，并修复重开历史报告时树表同步显示编录用例与清空结果同步清理统计状态；配套 [apple_theme.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/gui/theme/apple_theme.cpp) 浅色/深色双主题样式。
+- **回归与视觉核验**：在 [test_gui_workbench.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/tests/gui/test_gui_workbench.cpp) 新增 `testProminentPhase2ReplayBannerAndCompactTriggers`（26/26 PASS），并在 `1280×800` 浅色/深色 × 中/英文截图下逐张肉眼核验零裁切、零越界。

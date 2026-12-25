@@ -144,10 +144,23 @@ void AiCaseStudioWidget::setupUi() {
     m_progressWrap->setVisible(false);
     topLay->addWidget(m_progressWrap);
 
-    m_lblPostLoginStats = new QLabel(topCard);
+    m_postLoginBanner = new QFrame(topCard);
+    m_postLoginBanner->setObjectName(QStringLiteral("ApplePhase2Banner"));
+    auto *plRow = new QHBoxLayout(m_postLoginBanner);
+    plRow->setContentsMargins(12, 8, 12, 8);
+    plRow->setSpacing(10);
+    m_lblPostLoginStats = new QLabel(m_postLoginBanner);
+    m_lblPostLoginStats->setObjectName(QStringLiteral("ApplePhase2Title"));
     m_lblPostLoginStats->setWordWrap(true);
-    m_lblPostLoginStats->setVisible(false);
-    topLay->addWidget(m_lblPostLoginStats);
+    m_btnStartPostLoginReplay = new QPushButton(m_postLoginBanner);
+    m_btnStartPostLoginReplay->setObjectName(QStringLiteral("ApplePrimaryButton"));
+    m_btnStartPostLoginReplay->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    m_btnStartPostLoginReplay->setCursor(Qt::PointingHandCursor);
+    m_btnStartPostLoginReplay->setEnabled(false);
+    plRow->addWidget(m_lblPostLoginStats, 1);
+    plRow->addWidget(m_btnStartPostLoginReplay);
+    m_postLoginBanner->setVisible(false);
+    topLay->addWidget(m_postLoginBanner);
 
     root->addWidget(topCard);
 
@@ -208,6 +221,7 @@ void AiCaseStudioWidget::setupUi() {
     connect(m_chkWebTutorial, &QCheckBox::toggled, this, [this](bool) { refreshTutorialSummary(); });
     connect(m_btnSendFollowUp, &QPushButton::clicked, this, &AiCaseStudioWidget::onSendFollowUpClicked);
     connect(m_editFollowUp, &QLineEdit::returnPressed, this, &AiCaseStudioWidget::onSendFollowUpClicked);
+    connect(m_btnStartPostLoginReplay, &QPushButton::clicked, this, &AiCaseStudioWidget::retestGeneratedRequested);
 }
 
 void AiCaseStudioWidget::retranslateUi() {
@@ -451,6 +465,26 @@ void AiCaseStudioWidget::setPostLoginCatalogStats(int controlsDiscovered,
     refreshViews();
 }
 
+void AiCaseStudioWidget::setPostLoginReplayState(bool canReplay, int plannedExecCount, const QString &tooltip) {
+    m_postLoginCanReplay = canReplay;
+    m_postLoginPlannedExec = plannedExecCount;
+    m_postLoginReplayTooltip = tooltip;
+    if (m_btnStartPostLoginReplay) {
+        const int total = m_postLoginAuthoredCases;
+        if (total > 0) {
+            const int eff = plannedExecCount > 0 ? std::min(total, plannedExecCount) : total;
+            m_btnStartPostLoginReplay->setText(
+                eff >= total
+                    ? trBi("▶ 开始全量回放 (%1)", "▶ Start Full Replay (%1)").arg(total)
+                    : trBi("▶ 开始回放生成用例 (%1/%2)", "▶ Start Replay (%1/%2)").arg(eff).arg(total));
+        } else {
+            m_btnStartPostLoginReplay->setText(trBi("▶ 开始回放生成用例", "▶ Start Replay"));
+        }
+        m_btnStartPostLoginReplay->setEnabled(canReplay && total > 0 && !m_busy);
+        m_btnStartPostLoginReplay->setToolTip(tooltip);
+    }
+}
+
 bool AiCaseStudioWidget::hasAuthoredCasesForCurrentTarget() const {
     return m_hasTarget && m_hasResult && m_result.ok && !m_result.authoredCases.isEmpty()
         && m_resultEntryKey == entryKeyFor(m_manifest, m_entry);
@@ -477,6 +511,27 @@ void AiCaseStudioWidget::setBusy(bool busy) {
 
 void AiCaseStudioWidget::refreshViews() {
     refreshTutorialSummary();
+    auto updatePostLoginBanner = [this]() {
+        if (!m_postLoginBanner || !m_lblPostLoginStats) return;
+        if (m_postLoginAuthoredCases > 0 || m_postLoginControls > 0) {
+            m_postLoginBanner->setVisible(true);
+            const QString sampleTxt = m_postLoginSamplePaths.isEmpty()
+                ? QString()
+                : trBi(" · 示例路径：%1", " · Samples: %1").arg(m_postLoginSamplePaths.mid(0, 4).join(QStringLiteral(" | ")));
+            m_lblPostLoginStats->setText(
+                trBi("第二阶段待回放用例已就绪：已发现 %1 个控件（含 %2 个子项/菜单），编录 %3 条动态用例%4",
+                     "Phase 2 Ready: %1 controls (%2 nested sub-items) discovered, %3 generated cases ready to replay%4")
+                    .arg(m_postLoginControls)
+                    .arg(m_postLoginSubitems)
+                    .arg(m_postLoginAuthoredCases)
+                    .arg(sampleTxt));
+            setPostLoginReplayState(m_postLoginCanReplay, m_postLoginPlannedExec, m_postLoginReplayTooltip);
+        } else {
+            m_postLoginBanner->setVisible(false);
+        }
+    };
+    updatePostLoginBanner();
+
     if (!m_hasTarget) {
         m_lblRecognitionBadge->setText(trBi("尚未静态分析安装包：请先在顶部导入并静态分析 .deb 或程序入口。",
                                             "No target analyzed yet: import and analyze a .deb or entry first."));
@@ -508,22 +563,6 @@ void AiCaseStudioWidget::refreshViews() {
                  "Unknown Software: %1 · Universal generic test framework (%2 dimensions, AI-enhanced when enabled)")
                 .arg(rec.canonicalName)
                 .arg(rec.defaultModules.size()));
-    }
-
-    if (m_postLoginAuthoredCases > 0 || m_postLoginControls > 0) {
-        m_lblPostLoginStats->setVisible(true);
-        const QString sampleTxt = m_postLoginSamplePaths.isEmpty()
-            ? QString()
-            : trBi(" · 示例路径：%1", " · Samples: %1").arg(m_postLoginSamplePaths.mid(0, 6).join(QStringLiteral(" | ")));
-        m_lblPostLoginStats->setText(
-            trBi("最近一次登录后深度 UI 发现：共发现 %1 个控件（含 %2 个多级子项/菜单），已自动编写 %3 条可回放用例（已载入“测试用例树”）%4",
-                 "Latest Post-Login Deep UI Discovery: %1 controls (%2 nested sub-items), %3 authored cases loaded into Case Tree%4")
-                .arg(m_postLoginControls)
-                .arg(m_postLoginSubitems)
-                .arg(m_postLoginAuthoredCases)
-                .arg(sampleTxt));
-    } else {
-        m_lblPostLoginStats->setVisible(false);
     }
 
     if (!m_busy) {
