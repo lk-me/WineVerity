@@ -620,3 +620,8 @@
     - **总实际执行率：`194/203 (95.6%)`**（动态用例 **`191/200 = 95.5%`**，对比改造前 `22.4%` 提升 +73.2 个百分点）；
     - **总有效通过率：`185/203 (91.1%)`**（动态用例 **`182/200 = 91.0%`**，`DISPATCHED_UNVERIFIED = 0`）；
     - 200 条全程仅消耗 **14 次**视觉 API（`memo_patch_verified=236`、`recorded_anchor_geometry=45`、`recorded_anchor_ocr=41`、`offline_ocr=33`、`vision_som=14`），耗时约 21 分钟，并完整触发 `BLANK_CANVAS_OPENED` 与 `EXTERNAL_HELPER_WINDOW_CLOSED`。
+  - **虚拟机 Photoshop CS6 全量 1,486 条实机回放验收（`fd64b74f`，已发布至 `~/.local/share/WineVerity/reports/`）**：
+    - **总实际执行率：`1,423/1,489 (95.6%)`**（动态用例 **`1,420/1,486 = 95.6%`**）；
+    - **总有效通过率：`1,406/1,489 (94.4%)`**（动态用例 **`1,404/1,486 = 94.5%`**，执行通过率 **`1,404/1,420 = 98.9%`**）；
+    - 8 大动态维度全部超过 91% 通过（`UND 97.1%` / `CMB 96.0%` / `DAT 94.3%` / `KEY 93.6%` / `REP 93.6%` / `RND 92.9%` / `RSZ 92.9%` / `INV 91.4%`）；
+    - 全量 1,486 条仅消耗 **62/400 次**视觉 API（`memo_patch_verified=3,985`、`recorded_anchor_geometry=139`、`recorded_anchor_ocr=57`、`offline_ocr=52`、`vision_som=62`、`win32_control_tree=3`），耗时约 90 分钟，`run_status=COMPLETED`、`cleanup_status=OK`（`BASE-06` 退出超时，无僵尸进程，资源回收正常）。
