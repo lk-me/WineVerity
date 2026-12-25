@@ -1120,7 +1120,13 @@ StepResult UiActions::click(const StepSpec &step,
     const QString targetName = step.params.value(QLatin1String("target_name")).toString().trimmed();
     const QString targetRole = step.params.value(QLatin1String("target_role")).toString().trimmed();
     const QString targetClass = step.params.value(QLatin1String("target_class")).toString().trimmed();
-    const QString targetPath = step.params.value(QLatin1String("target_path")).toString().trimmed();
+    // Strip crawler-internal synthetic container segments ("顶部选项卡 > 编辑 > 弹出菜单 > 拷贝" -> "编辑 > 拷贝")
+    // so neither path walking nor vision grounding is asked to find labels that never exist on screen.
+    QString targetPath = LocatorChain::sanitizeSyntheticPath(
+        step.params.value(QLatin1String("target_path")).toString().trimmed());
+    if (!targetPath.contains(QLatin1Char('>')) && targetPath.compare(targetName, Qt::CaseInsensitive) == 0) {
+        targetPath.clear();
+    }
     const bool hasSemanticTarget = !targetName.isEmpty() || !targetRole.isEmpty() || !targetClass.isEmpty() || !targetPath.isEmpty();
     bool relocatedViaProbe = false;
     ControlNode relocatedCtrl;
@@ -1144,9 +1150,6 @@ StepResult UiActions::click(const StepSpec &step,
         const int timeoutMs = step.params.value(QLatin1String("timeout_ms")).toInt(5000);
         ControlTreeSnapshot liveTree;
         IControlProbe *probe = session.controlProbe();
-        if (probe && probe->isAvailable()) {
-            liveTree = probe->probe(session, timeoutMs);
-        }
 
         LocatorTarget locTarget;
         locTarget.targetName = targetName;
@@ -1162,7 +1165,7 @@ StepResult UiActions::click(const StepSpec &step,
         locCtx.windowId = session.mainWindow.windowId;
         locCtx.windowGeometry = session.mainWindow.geometry;
         locCtx.windowTitle = session.mainWindow.title;
-        locCtx.controlTree = liveTree.valid ? &liveTree : nullptr;
+        locCtx.controlTree = nullptr;
         locCtx.keytipsMap = session.result().plan.keytipsMap;
         locCtx.capabilities = session.runtimeCapabilities;
         locCtx.aiGateway = session.aiGateway();
@@ -1173,7 +1176,61 @@ StepResult UiActions::click(const StepSpec &step,
             };
         }
 
-        const LocatorMatch lm = LocatorChain::locate(locTarget, locCtx);
+        // Run-scoped verified memo: reuse a previously located position only if the live pixels of that
+        // exact region still match what we saw when it was located (same window geometry). Otherwise fall
+        // through to the full LocatorChain — never click a stale coordinate blindly.
+        const QString memoKey = QStringLiteral("%1|%2|%3").arg(targetPath, targetName, targetRole).toLower();
+        LocatorMatch lm;
+        bool memoHit = false;
+        auto memoIt = session.locatorMemo.find(memoKey);
+        if (memoIt != session.locatorMemo.end()
+            && memoIt->windowGeometry == session.mainWindow.geometry
+            && !memoIt->patch.isNull() && memoIt->bounds.isValid()) {
+            const QImage screenNow = display->captureScreen();
+            if (!screenNow.isNull() && screenNow.rect().contains(memoIt->bounds)) {
+                const QImage patchNow = screenNow.copy(memoIt->bounds);
+                const ImageDiffResult pd = ImageDiff::compare(memoIt->patch, patchNow, QRect(), 18);
+                if (pd.comparable && pd.pixelDiffRatio <= 0.03) {
+                    memoHit = true;
+                    memoIt->hits += 1;
+                    lm.ok = true;
+                    lm.verified = true;
+                    lm.strategyUsed = QStringLiteral("memo_patch_verified");
+                    lm.confidence = 0.88;
+                    lm.clickPoint = memoIt->clickPoint;
+                    lm.bounds = memoIt->bounds;
+                    lm.matchedControl.name = memoIt->matchedName;
+                    lm.matchedControl.rect = memoIt->bounds;
+                    lm.triedStrategies = QStringList{QStringLiteral("memo_patch_verified")};
+                    lm.detail = QStringLiteral("Reused run-scoped location of '%1' (originally via %2) at (%3,%4); live pixel patch matched (diff=%5)")
+                                    .arg(memoIt->matchedName.isEmpty() ? targetName : memoIt->matchedName,
+                                         memoIt->strategy)
+                                    .arg(lm.clickPoint.x()).arg(lm.clickPoint.y())
+                                    .arg(pd.pixelDiffRatio, 0, 'f', 4);
+                }
+            }
+        }
+        if (!memoHit) {
+            if (probe && probe->isAvailable()) {
+                liveTree = probe->probe(session, timeoutMs);
+            }
+            locCtx.controlTree = liveTree.valid ? &liveTree : nullptr;
+            lm = LocatorChain::locate(locTarget, locCtx);
+            if (lm.ok && !lm.executedDirectly && !lm.destructive && !lm.ambiguous
+                && lm.bounds.isValid() && lm.bounds.width() >= 4 && lm.bounds.height() >= 4) {
+                const QImage screenAtLocate = display->captureScreen();
+                if (!screenAtLocate.isNull() && screenAtLocate.rect().contains(lm.bounds)) {
+                    RunSession::LocatorMemoEntry me;
+                    me.clickPoint = lm.clickPoint;
+                    me.bounds = lm.bounds;
+                    me.windowGeometry = session.mainWindow.geometry;
+                    me.patch = screenAtLocate.copy(lm.bounds);
+                    me.strategy = lm.strategyUsed;
+                    me.matchedName = lm.matchedControl.name;
+                    session.locatorMemo.insert(memoKey, me);
+                }
+            }
+        }
         sr.locatorUsed = lm.strategyUsed;
         sr.locatorConfidence = lm.confidence;
         if (!lm.strategyUsed.isEmpty()) {

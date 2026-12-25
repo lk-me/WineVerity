@@ -113,6 +113,20 @@ public:
     QJsonArray stressStepResults;
     QJsonArray executedDynamicCases; // R9: persisted to replay_bundle/dynamic_cases.json for parity contract comparison
 
+    // Run-scoped verified locator memo: once a semantic target has been located & clicked successfully,
+    // later cases reuse its screen position ONLY when a fresh pixel patch of that exact region still matches
+    // (otherwise the full LocatorChain runs again). Avoids re-spending OCR/vision calls on identical menus.
+    struct LocatorMemoEntry {
+        QPoint clickPoint;
+        QRect bounds;
+        QRect windowGeometry;
+        QImage patch;
+        QString strategy;
+        QString matchedName;
+        int hits = 0;
+    };
+    QHash<QString, LocatorMemoEntry> locatorMemo;
+
     bool reportTreeReady = false;
     bool isolationPreflightPassed = false;
     bool sandboxPrepared = false;

@@ -7,6 +7,7 @@
 #include "engine/vnc_takeover.h"
 #include "i18n/i18n.h"
 #include "plan/plan_compiler.h"
+#include "probe/locator_chain.h"
 #include "report/report_writer.h"
 #include "theme/app_icon.h"
 #include "theme/apple_theme.h"
@@ -2566,8 +2567,29 @@ void MainWindow::onRetestGeneratedCasesClicked() {
         return;
     }
 
-    // Prioritize clean multi-char control labels first (matching DeepUiCrawler sampling quality)
-    const int budget = std::min(m_generatedCatalogCases.size(), std::max(1, m_aiConfig.maxExecDynamicCases));
+    // Prioritize clean multi-char control labels first (matching DeepUiCrawler sampling quality).
+    // Cases whose click targets are OCR noise fragments (shortcut column text like "CtrhC", single glyphs,
+    // pure digits) are NOT real controls: exclude them at plan time and report the count honestly.
+    auto hasNoiseClickTarget = [](const TestCaseSpec &c) -> bool {
+        for (const StepSpec &st : c.steps) {
+            if (st.action != QLatin1String("click")) continue;
+            if (LocatorChain::isLikelyOcrNoiseLabel(st.params.value(QLatin1String("target_name")).toString())) {
+                return true;
+            }
+        }
+        return false;
+    };
+    QList<TestCaseSpec> replayable;
+    replayable.reserve(m_generatedCatalogCases.size());
+    int noiseExcluded = 0;
+    for (const TestCaseSpec &tc : m_generatedCatalogCases) {
+        if (hasNoiseClickTarget(tc)) {
+            ++noiseExcluded;
+        } else {
+            replayable.append(tc);
+        }
+    }
+    const int budget = std::min(replayable.size(), std::max(1, m_aiConfig.maxExecDynamicCases));
     auto isCleanLabel = [](const TestCaseSpec &c) -> bool {
         if (c.steps.isEmpty()) return false;
         const QString tn = c.steps.last().action == QLatin1String("click")
@@ -2578,7 +2600,7 @@ void MainWindow::onRetestGeneratedCasesClicked() {
     QList<TestCaseSpec> chosen;
     chosen.reserve(budget);
     for (int pass = 0; pass < 3 && chosen.size() < budget; ++pass) {
-        for (const TestCaseSpec &tc : m_generatedCatalogCases) {
+        for (const TestCaseSpec &tc : replayable) {
             if (chosen.size() >= budget) break;
             const bool clean = isCleanLabel(tc);
             const bool match = (pass == 0 && clean && tc.severity == Severity::P1)
@@ -2624,6 +2646,12 @@ void MainWindow::onRetestGeneratedCasesClicked() {
     }
     selectWorkspacePage(0, false);
     launchRunWithOptions(std::move(opts));
+    if (noiseExcluded > 0) {
+        m_lastStatusMessage = trBi("第二阶段回放已启动：执行 %1 条；已排除 %2 条 OCR 噪声标签用例（如快捷键列文字/单字碎片，非真实控件）。",
+                                   "Phase-2 replay started: %1 case(s); excluded %2 OCR-noise label case(s) (shortcut text / glyph fragments, not real controls).")
+                                  .arg(chosen.size()).arg(noiseExcluded);
+        statusBar()->showMessage(m_lastStatusMessage, 12000);
+    }
 }
 
 void MainWindow::clearCurrentResults() {

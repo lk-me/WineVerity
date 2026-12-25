@@ -3,6 +3,7 @@
 #include "ai/privacy_guard.h"
 #include "engine/state_keeper.h"
 #include "parity/image_diff.h"
+#include "probe/locator_chain.h"
 #include "util/qt_compat.h"
 
 #include <QCryptographicHash>
@@ -145,7 +146,14 @@ StepSpec makeClickStep(const QString &id, const UiNavStep &nav, bool requireObse
     };
     if (!nav.role.trimmed().isEmpty()) p.insert(QStringLiteral("target_role"), nav.role);
     if (!nav.className.trimmed().isEmpty()) p.insert(QStringLiteral("target_class"), nav.className);
-    if (!nav.fullPath.trimmed().isEmpty()) p.insert(QStringLiteral("target_path"), nav.fullPath);
+    {
+        // Persist only real on-screen labels in target_path (strip synthetic "顶部选项卡"/"弹出菜单" containers)
+        const QString cleanPath = LocatorChain::sanitizeSyntheticPath(nav.fullPath);
+        if (cleanPath.contains(QLatin1Char('>'))
+            || (!cleanPath.isEmpty() && cleanPath.compare(nav.name.trimmed(), Qt::CaseInsensitive) != 0)) {
+            p.insert(QStringLiteral("target_path"), cleanPath);
+        }
+    }
     if (requireObservableEffect) p.insert(QStringLiteral("require_observable_effect"), true);
     s.params = p;
     return s;
@@ -816,6 +824,11 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
         for (const auto &w : snap.windows) {
             for (const auto &c : w.controls) {
                 if (!c.isCatalogableUiNode()) continue;
+                // Drop OCR fragments that are not real controls (shortcut column text like "CtrhC",
+                // single glyphs, pure digits/punctuation) so generated cases target genuine items only.
+                if (c.sourceLayer == QLatin1String("ocr") && LocatorChain::isLikelyOcrNoiseLabel(c.name)) {
+                    continue;
+                }
                 // Drop tiny top-left corner app logo OCR noise (e.g. Photoshop "Ps"/"PSs" icon at x<38,y<24)
                 if (c.sourceLayer == QLatin1String("ocr")
                     && c.rect.isValid() && c.rect.left() < 38 && c.rect.top() < 24 && c.rect.width() < 34) {
@@ -1347,6 +1360,7 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
 
         QHash<QString, int> consecutiveRootMisses;
         QHash<QString, QString> unlocatableRootCauseCase;
+        QSet<QString> rootEverLocated;
 
         for (int k = 0; k < selectedIdx.size(); ++k) {
             if (session.isCancelled()) {
@@ -1385,7 +1399,7 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
                 cr.attribution = FailureAttribution::Framework;
                 cr.reasonCode = QStringLiteral("UPSTREAM_TARGET_UNLOCATABLE");
                 cr.rootCauseCase = unlocatableRootCauseCase.value(rootKey);
-                cr.detail = QStringLiteral("Skipped redundant retry: Step-1 target '%1' failed CLICK_TARGET_NOT_FOUND 3 consecutive times after recovery (root_cause=%2)")
+                cr.detail = QStringLiteral("Skipped redundant retry: Step-1 target '%1' genuinely failed CLICK_TARGET_NOT_FOUND repeatedly after recovery (root_cause=%2)")
                                 .arg(rootKey, cr.rootCauseCase);
                 cr.durationMs = 0;
                 recorder.recordCaseResult(cr);
@@ -1413,6 +1427,7 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
             if (st == CaseStatus::Pass) {
                 if (!rootKey.isEmpty()) {
                     consecutiveRootMisses.insert(rootKey, 0);
+                    rootEverLocated.insert(rootKey);
                 }
                 const QImage afterFrame = display->captureWindow(session.mainWindow.windowId);
                 QString afterTitle = beforeTitle;
@@ -1444,11 +1459,14 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
                 if (!rootKey.isEmpty()) {
                     if (lastCr.dispatchStatus == DispatchStatus::Dispatched) {
                         consecutiveRootMisses.insert(rootKey, 0);
+                        rootEverLocated.insert(rootKey);
                     } else if (lastCr.status == CaseStatus::Blocked
-                               && lastCr.reasonCode == QLatin1String("CLICK_TARGET_NOT_FOUND")) {
+                               && lastCr.reasonCode == QLatin1String("CLICK_TARGET_NOT_FOUND")
+                               && !LocatorChain::isTransientLocatorResourceFailure(lastCr.detail)) {
+                        const int threshold = rootEverLocated.contains(rootKey) ? 10 : 3;
                         const int misses = consecutiveRootMisses.value(rootKey, 0) + 1;
                         consecutiveRootMisses.insert(rootKey, misses);
-                        if (misses < 3) {
+                        if (misses < threshold) {
                             dismissTransientPopups(2);
                             restoreBaselineGeometryIfDrifted();
                         } else {
@@ -1457,8 +1475,8 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
                                 QStringLiteral("deep_crawl"), tc.caseId, {},
                                 QStringLiteral("ROOT_TARGET_PRUNED"),
                                 QStringLiteral("UPSTREAM_TARGET_UNLOCATABLE"),
-                                QStringLiteral("Step-1 target '%1' missed 3 consecutive times after recovery; fast-blocking remaining same-root dynamic cases")
-                                    .arg(rootKey));
+                                QStringLiteral("Step-1 target '%1' genuinely missed %2 consecutive times after recovery; fast-blocking remaining same-root dynamic cases")
+                                    .arg(rootKey).arg(misses));
                         }
                     }
                 }

@@ -18,6 +18,7 @@
 #include "plan/action_registry.h"
 #include "plan/plan_compiler.h"
 #include "probe/capability_probe.h"
+#include "probe/locator_chain.h"
 #include "regression/regression_pack.h"
 #include "sandbox/l1_sandbox.h"
 #include "sandbox/prepared_package.h"
@@ -1258,6 +1259,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
 
     QHash<QString, int> replayConsecutiveRootMisses;
     QHash<QString, QString> replayUnlocatableRootCause;
+    QSet<QString> replayRootEverLocated;
     const QRect replayBaselineGeom = session.mainWindow.geometry;
     auto replayFirstClickRootKey = [](const TestCaseSpec &tc) -> QString {
         for (const StepSpec &st : tc.steps) {
@@ -1301,7 +1303,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
             cr.attribution = FailureAttribution::Framework;
             cr.reasonCode = QStringLiteral("UPSTREAM_TARGET_UNLOCATABLE");
             cr.rootCauseCase = replayUnlocatableRootCause.value(replayRootKey);
-            cr.detail = QStringLiteral("Skipped redundant retry: Step-1 target '%1' failed CLICK_TARGET_NOT_FOUND 3 consecutive times after recovery (root_cause=%2)")
+            cr.detail = QStringLiteral("Skipped redundant retry: Step-1 target '%1' genuinely failed CLICK_TARGET_NOT_FOUND repeatedly after recovery (root_cause=%2)")
                             .arg(replayRootKey, cr.rootCauseCase);
             cr.durationMs = 0;
             recorder.recordCaseResult(cr);
@@ -1335,18 +1337,25 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
             if (!replayRootKey.isEmpty()) {
                 if (lastCr.status == CaseStatus::Pass || lastCr.dispatchStatus == DispatchStatus::Dispatched) {
                     replayConsecutiveRootMisses.insert(replayRootKey, 0);
+                    replayRootEverLocated.insert(replayRootKey);
                 } else if (lastCr.status == CaseStatus::Blocked
-                           && lastCr.reasonCode == QLatin1String("CLICK_TARGET_NOT_FOUND")) {
+                           && lastCr.reasonCode == QLatin1String("CLICK_TARGET_NOT_FOUND")
+                           && !LocatorChain::isTransientLocatorResourceFailure(lastCr.detail)) {
+                    // Only genuine "target absent on screen" misses count. Vision/AI budget exhaustion or AI
+                    // timeouts are framework resource limits and MUST NOT condemn a whole root family.
+                    // A root that was already located successfully in this run needs far more evidence.
+                    const int threshold = replayRootEverLocated.contains(replayRootKey) ? 10 : 3;
                     const int misses = replayConsecutiveRootMisses.value(replayRootKey, 0) + 1;
                     replayConsecutiveRootMisses.insert(replayRootKey, misses);
-                    if (misses >= 3) {
+                    if (misses >= threshold) {
                         replayUnlocatableRootCause.insert(replayRootKey, sp.caseId);
                         recorder.recordEvent(
                             QStringLiteral("dynamic_replay"), sp.caseId, {},
                             QStringLiteral("ROOT_TARGET_PRUNED"),
                             QStringLiteral("UPSTREAM_TARGET_UNLOCATABLE"),
-                            QStringLiteral("Step-1 target '%1' missed 3 consecutive times; fast-blocking remaining same-root cases")
-                                .arg(replayRootKey));
+                            QStringLiteral("Step-1 target '%1' genuinely missed %2 consecutive times (ever_located=%3); fast-blocking remaining same-root cases")
+                                .arg(replayRootKey).arg(misses)
+                                .arg(replayRootEverLocated.contains(replayRootKey) ? QStringLiteral("true") : QStringLiteral("false")));
                     }
                 }
             }

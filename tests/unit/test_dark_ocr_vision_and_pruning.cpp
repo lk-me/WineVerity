@@ -765,6 +765,42 @@ private slots:
         QVERIFY(walkDrv.menuOpened);
         QCOMPARE(mWalk.clickPoint, QRect(40, 26, 230, 22).center());
     }
+
+    void test9_SyntheticPathSanitizeTransientFailureAndOcrNoise() {
+        // 1. Crawler-internal container segments never reach the locator
+        QCOMPARE(wv::LocatorChain::sanitizeSyntheticPath(QStringLiteral("顶部选项卡 > 编辑")), QStringLiteral("编辑"));
+        QCOMPARE(wv::LocatorChain::sanitizeSyntheticPath(QStringLiteral("顶部选项卡 > 编辑 > 弹出菜单 > 拷贝")),
+                 QStringLiteral("编辑 > 拷贝"));
+        QCOMPARE(wv::LocatorChain::sanitizeSyntheticPath(QStringLiteral("顶部选项卡 > 滤镜 > 弹出菜单 > 模糊 > 弹出菜单 > 高斯模糊")),
+                 QStringLiteral("滤镜 > 模糊 > 高斯模糊"));
+        QCOMPARE(wv::LocatorChain::sanitizeSyntheticPath(QStringLiteral("功能区 > 插入 > 表格")), QStringLiteral("插入 > 表格"));
+        QCOMPARE(wv::LocatorChain::sanitizeSyntheticPath(QStringLiteral("顶部选项卡")), QString());
+        // Real labels are preserved untouched
+        QCOMPARE(wv::LocatorChain::sanitizeSyntheticPath(QStringLiteral("图层 > 图层样式 > 投影")),
+                 QStringLiteral("图层 > 图层样式 > 投影"));
+
+        // 2. Framework resource limits are distinguished from genuine "target absent" misses
+        QVERIFY(wv::LocatorChain::isTransientLocatorResourceFailure(
+            QStringLiteral("Step s1 (click) blocked: Vision call budget exhausted (80/80) (tried=[...])")));
+        QVERIFY(wv::LocatorChain::isTransientLocatorResourceFailure(
+            QStringLiteral("Step s2 (click) blocked: AI request timed out after 45000 ms")));
+        QVERIFY(!wv::LocatorChain::isTransientLocatorResourceFailure(
+            QStringLiteral("Step s1 (click) blocked: Offline OCR did not find exact label '像素' among 12 OCR item(s)")));
+        QVERIFY(!wv::LocatorChain::isTransientLocatorResourceFailure(
+            QStringLiteral("Vision SoM could not resolve target '编辑'")));
+
+        // 3. OCR noise fragments (shortcut column / single glyph / digits) vs real menu items
+        for (const QString &noise : {QStringLiteral("CtrhC"), QStringLiteral("Ctrl+O"), QStringLiteral("Shift+Ctrl+S"),
+                                     QStringLiteral("Alt+F4"), QStringLiteral("F5"), QStringLiteral("出"),
+                                     QStringLiteral("图"), QStringLiteral("32"), QStringLiteral("..."), QString()}) {
+            QVERIFY2(wv::LocatorChain::isLikelyOcrNoiseLabel(noise), qPrintable(noise));
+        }
+        for (const QString &real : {QStringLiteral("拷贝"), QStringLiteral("3D"), QStringLiteral("文件"),
+                                    QStringLiteral("高斯模糊"), QStringLiteral("Open..."), QStringLiteral("Save As"),
+                                    QStringLiteral("图层样式"), QStringLiteral("合并拷贝")}) {
+            QVERIFY2(!wv::LocatorChain::isLikelyOcrNoiseLabel(real), qPrintable(real));
+        }
+    }
 };
 
 QTEST_MAIN(TestDarkOcrVisionAndPruning)

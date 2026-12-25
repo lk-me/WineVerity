@@ -1169,4 +1169,58 @@ LocatorMatch LocatorChain::locate(const LocatorTarget &target, const LocatorCont
     return first;
 }
 
+bool LocatorChain::isSyntheticContainerSegment(const QString &segment) {
+    static const QSet<QString> kSynthetic = {
+        QStringLiteral("顶部选项卡"), QStringLiteral("弹出菜单"), QStringLiteral("功能区"),
+        QStringLiteral("下拉菜单"), QStringLiteral("子菜单"),
+        QStringLiteral("top tabs"), QStringLiteral("popup menu"), QStringLiteral("ribbon"),
+        QStringLiteral("dropdown"), QStringLiteral("submenu"),
+    };
+    return kSynthetic.contains(segment.trimmed().toLower());
+}
+
+QString LocatorChain::sanitizeSyntheticPath(const QString &path) {
+    if (!path.contains(QLatin1Char('>'))) {
+        return isSyntheticContainerSegment(path) ? QString() : path.trimmed();
+    }
+    QStringList kept;
+    for (const QString &raw : path.split(QLatin1Char('>'))) {
+        const QString seg = raw.trimmed();
+        if (seg.isEmpty() || isSyntheticContainerSegment(seg)) continue;
+        if (!kept.isEmpty() && kept.last().compare(seg, Qt::CaseInsensitive) == 0) continue;
+        kept.append(seg);
+    }
+    return kept.join(QStringLiteral(" > "));
+}
+
+bool LocatorChain::isTransientLocatorResourceFailure(const QString &detail) {
+    return detail.contains(QLatin1String("Vision call budget exhausted"), Qt::CaseInsensitive)
+        || detail.contains(QLatin1String("Text call budget exhausted"), Qt::CaseInsensitive)
+        || detail.contains(QLatin1String("AI request timed out"), Qt::CaseInsensitive)
+        || detail.contains(QLatin1String("AI_TRANSPORT"), Qt::CaseInsensitive)
+        || detail.contains(QLatin1String("AI_BUDGET_EXHAUSTED"), Qt::CaseInsensitive);
+}
+
+bool LocatorChain::isLikelyOcrNoiseLabel(const QString &label) {
+    const QString t = label.trimmed();
+    if (t.isEmpty()) return true;
+    // Single glyph (e.g. "出", "图", "上", "长") — OCR fragments of larger items or icons
+    if (t.size() <= 1) return true;
+    // Pure digits / punctuation / whitespace
+    static const QRegularExpression kNoLetters(QStringLiteral("^[\\d\\s\\p{P}\\p{S}]+$"));
+    if (kNoLetters.match(t).hasMatch()) return true;
+    // Keyboard shortcut column text misread as an item (e.g. "CtrhC", "Ctrl+O", "Shift+Ctrl+S", "Alt+F4", "F5")
+    static const QRegularExpression kShortcut(
+        QStringLiteral("^(ctr[lh1i]|shift|alt|cmd|strg)\\s*[+\\-]\\s*\\S{1,14}$"
+                       "|^ctr[lh1i]\\s*[a-z0-9]{1,2}$"
+                       "|^f\\d{1,2}$"),
+        QRegularExpression::CaseInsensitiveOption);
+    if (kShortcut.match(t).hasMatch()) return true;
+    if (t.contains(QLatin1Char('+'))
+        && QRegularExpression(QStringLiteral("(?i)(ctrl|shift|alt)")).match(t).hasMatch()) {
+        return true;
+    }
+    return false;
+}
+
 } // namespace wv

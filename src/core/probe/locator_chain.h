@@ -92,6 +92,19 @@ public:
                                        const QString &officeVersionHint,
                                        const QString &uiLanguageHint,
                                        QString *mismatchReasonOut = nullptr);
+
+    // Removes crawler-internal synthetic container segments ("顶部选项卡", "弹出菜单", "功能区", ...)
+    // from a '>' path so only real on-screen labels remain (e.g. "顶部选项卡 > 编辑 > 弹出菜单 > 拷贝" -> "编辑 > 拷贝").
+    static QString sanitizeSyntheticPath(const QString &path);
+    static bool isSyntheticContainerSegment(const QString &segment);
+
+    // True when a locator failure was caused by AI/vision budget exhaustion or AI transport timeout
+    // (framework resource limits), NOT by the target genuinely being absent from the screen.
+    static bool isTransientLocatorResourceFailure(const QString &detail);
+
+    // Heuristic for OCR fragments that are not real controls (shortcut columns like "CtrhC"/"Ctrl+O",
+    // single glyphs, pure digits/punctuation). Only applied to OCR-sourced labels.
+    static bool isLikelyOcrNoiseLabel(const QString &label);
 };
 
 } // namespace wv

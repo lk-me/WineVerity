@@ -590,3 +590,13 @@
 - **全工作区置顶蓝边操作横幅（`#ApplePhase2Banner`）**：在 [main_window.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/gui/main_window.cpp) 顶部摘要条正下方（独立于可折叠配置卡）新增 `m_phase2BannerCard`，当首轮生成动态用例库或加载包含 `replay_bundle/authored_ui_cases.json` 的历史报告后自动亮出，清晰展示 **「第二阶段就绪：已生成 N 条待回放用例」**、内联「回放条数」微调框、「全量 3500」勾选框与醒目蓝色主按钮 **`▶ 开始回放 / ▶ 开始全量回放 (3500)`**，与配置卡双向同步，且在加载已有历史报告时即刻可用（无需手动展开配置切换强度）；清空结果或空启动时自动隐藏。
 - **紧凑配置栏 & AI 用例工作室同步直达**：在收起态顶部紧凑栏新增 `m_btnCompactRetest` 高亮主按钮，在 [ai_case_studio_widget.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/gui/widgets/ai_case_studio_widget.cpp) 顶部卡片同步展示发现统计与 `▶ 开始回放生成用例` 主按钮，并修复重开历史报告时树表同步显示编录用例与清空结果同步清理统计状态；配套 [apple_theme.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/gui/theme/apple_theme.cpp) 浅色/深色双主题样式。
 - **回归与视觉核验**：在 [test_gui_workbench.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/tests/gui/test_gui_workbench.cpp) 新增 `testProminentPhase2ReplayBannerAndCompactTriggers`（26/26 PASS），并在 `1280×800` 浅色/深色 × 中/英文截图下逐张肉眼核验零裁切、零越界。
+
+### 2026-12-25（二轮 3500 回放仅执行 106 条的根因修复）
+
+实机报告 `f7c55d1a`（Photoshop CS6，3500 条回放）：执行 `106/3503`，其中 `3190` 条被 `UPSTREAM_TARGET_UNLOCATABLE` 同前置剪枝快判。根因与修复：
+
+- **剪枝误把资源耗尽当成目标不存在**：视觉调用额度 `80/80` 用完后，所有依赖视觉定位的步骤都报 `Vision call budget exhausted`，旧规则连续 3 次即封禁整个顶层菜单分支（`窗口` 952 条、`视图` 851 条……，且这些菜单前面均已成功点过）。新增 `LocatorChain::isTransientLocatorResourceFailure`，视觉/文本额度耗尽与 AI 超时不再计入未命中；本轮已成功定位过的根目标需连续 10 次真实未命中才剪枝（未成功过的仍为 3 次）。同时作用于 [test_runner.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/test_runner.cpp) 二轮回放与 [deep_ui_crawler.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/deep_ui_crawler.cpp) 首轮抽样。
+- **路径中的爬虫内部分组名**：`顶部选项卡 > 编辑 > 弹出菜单 > 拷贝` 中的“顶部选项卡/弹出菜单”屏幕上不存在，导致 U4 逐级定位失败并退化为视觉定位。新增 `LocatorChain::sanitizeSyntheticPath`，执行时清洗（兼容旧用例库），新用例库在 `makeClickStep` 源头写入干净路径。
+- **同一目标重复消耗定位资源**：[ui_actions.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/ui_actions.cpp) 新增运行期位置记忆 `RunSession::locatorMemo`：首次定位成功后记录位置与该区域像素块，后续仅当窗口几何一致且实时像素块差异 `≤ 3%` 时复用（`memo_patch_verified`），否则回到完整 LocatorChain，绝不盲点旧坐标；命中时跳过 Win32 探针调用。
+- **OCR 噪声伪控件**：新增 `LocatorChain::isLikelyOcrNoiseLabel`（快捷键列如 `CtrhC`/`Ctrl+O`、单字碎片、纯数字标点），首轮爬取不再收录；GUI 二轮回放在计划阶段排除旧用例库中的噪声用例并在状态栏报告排除条数。
+- **验证**：新增 `test9_SyntheticPathSanitizeTransientFailureAndOcrNoise`；全量 **28/28 CTest PASS**、`build/cli-noxcb` 通过、Debian 10 `.deb` 门禁通过（`max GLIBC 2.17 <= 2.28`），已安装至 `exe-harbor-debian11`。修复后的 3500 条实机全量回放尚待运行验证。
