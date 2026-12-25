@@ -599,4 +599,24 @@
 - **路径中的爬虫内部分组名**：`顶部选项卡 > 编辑 > 弹出菜单 > 拷贝` 中的“顶部选项卡/弹出菜单”屏幕上不存在，导致 U4 逐级定位失败并退化为视觉定位。新增 `LocatorChain::sanitizeSyntheticPath`，执行时清洗（兼容旧用例库），新用例库在 `makeClickStep` 源头写入干净路径。
 - **同一目标重复消耗定位资源**：[ui_actions.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/ui_actions.cpp) 新增运行期位置记忆 `RunSession::locatorMemo`：首次定位成功后记录位置与该区域像素块，后续仅当窗口几何一致且实时像素块差异 `≤ 3%` 时复用（`memo_patch_verified`），否则回到完整 LocatorChain，绝不盲点旧坐标；命中时跳过 Win32 探针调用。
 - **OCR 噪声伪控件**：新增 `LocatorChain::isLikelyOcrNoiseLabel`（快捷键列如 `CtrhC`/`Ctrl+O`、单字碎片、纯数字标点），首轮爬取不再收录；GUI 二轮回放在计划阶段排除旧用例库中的噪声用例并在状态栏报告排除条数。
-- **验证**：新增 `test9_SyntheticPathSanitizeTransientFailureAndOcrNoise`；全量 **28/28 CTest PASS**、`build/cli-noxcb` 通过、Debian 10 `.deb` 门禁通过（`max GLIBC 2.17 <= 2.28`），已安装至 `exe-harbor-debian11`。修复后的 3500 条实机全量回放尚待运行验证。
+- **验证**：新增 `test9_SyntheticPathSanitizeTransientFailureAndOcrNoise`；全量 **28/28 CTest PASS**、`build/cli-noxcb` 通过、Debian 10 `.deb` 门禁通过（`max GLIBC 2.17 <= 2.28`），已安装至 `exe-harbor-debian11`。
+
+### 2026-12-25（二轮动态回放执行率从 22.4% 提升至 95.6%，达成 ≥90% 目标）
+
+针对实测报告 `9c1577b5`（执行率 `353/1575 = 22.4%`，`400/400` 视觉额度耗尽、`603` 条阻塞）及后续 200 条实机逐轮排查暴露的深色菜单 OCR/视觉漂移、外部浏览器遮挡与空白画布未创建问题，完成全链路改造：
+
+- **首轮记录坐标锚点 + 几何兜底（[locator_chain.h](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/probe/locator_chain.h)、[locator_chain.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/probe/locator_chain.cpp)、[ui_actions.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/ui_actions.cpp)、[deep_ui_crawler.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/deep_ui_crawler.cpp)、[action_registry.json](file:///home/mecry/文档/问题记录/自动化测试验证/profiles/action_registry.json)）**：
+  - `makeClickStep` 持久化 `recorded_rect`，并在回放计划期自动从 `discovered_ui_tree.json` 回填旧目录坐标（11,938 个步骤）；
+  - 定位链新增 `recorded_anchor_ocr`（仅对锚点小区域做单行 OCR 模糊核验，零视觉调用）与 `recorded_anchor_geometry`（当深色小字 OCR 无法识别时，在满足可见非空白 `lumaStdDev >= 10`、子菜单项有弹出窗口覆盖、且严守 R9 破坏性拦截的前提下作为确定性定位，同时交叉校验视觉模型输出防止跨菜单误点）；
+  - `RunSession::locatorMemo` 增加结构相似度（`SSIM >= 0.85 && hamming <= 8`）容忍菜单悬停高亮，`test_runner.cpp` 用例间自动 Escape 收拢残留弹出菜单。
+- **共享二轮回放计划器与 CLI 入口（[dynamic_replay_planner.h](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/dynamic_replay_planner.h)、[dynamic_replay_planner.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/dynamic_replay_planner.cpp)、[main.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/cli/main.cpp)、[main_window.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/gui/main_window.cpp)、[control_probe.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/probe/control_probe.cpp)）**：
+  - GUI 与 CLI 共用 `DynamicReplayPlanner`（新增 CLI `--replay-catalog` / `--replay-count`），如实汇报质量门禁排除数（OCR 噪声 / 左侧纯图标栏误认 / 状态栏数字文本 / 屏幕外隐藏控件）与坐标回填数；同步在 `control_probe.cpp` 源头抑制左侧纯图标栏与低置信 2 字图标误认。
+- **外部辅助浏览器遮挡自动清理与空白画布引导修复（[test_runner.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/test_runner.cpp)、[workspace_bootstrap.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/workspace_bootstrap.cpp)）**：
+  - 修复点击 `帮助 > 资源` 弹出全屏 Mozilla Firefox 遮挡非合成 Xvfb 主窗口导致后续用例误判 `SESSION_UNOBSERVABLE` 短路的根因：对非被测应用、非崩溃框的外部浏览器/阅读器窗口（Firefox/Chromium/winebrowser/Evince 等）自动关闭并记录 `EXTERNAL_HELPER_WINDOW_CLOSED`，被遮挡时尝试安全提权恢复；
+  - 修复 `WorkspaceBootstrap` 发送小写 `"n"` 被 `keyNameToKeySym` 拒发导致 `PROFILE_MEDIA_GRAPHICS` 未能自动新建画布的 bug，改为大写 `"N"` 并支持 MDI 稳定重试，`BLANK_CANVAS_OPENED` 第 1 次即生效。
+- **实机与回归验证**：
+  - [test_dark_ocr_vision_and_pruning.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/tests/unit/test_dark_ocr_vision_and_pruning.cpp) 新增 `test10`（坐标锚点 OCR/几何验证与计划器门禁）与 `test11`（Firefox 遮挡自动关闭恢复），13/13 PASS；全量 **28/28 CTest PASS**、`test_gui_workbench` 26/26 PASS、`build/cli-noxcb` 通过、Debian 10 `.deb` 打包门禁通过（`max GLIBC 2.17 <= 2.28`）并已安装至 `exe-harbor-debian11`；
+  - 虚拟机 Photoshop CS6 200 条实机回放验证（`bceb8b34`）：
+    - **总实际执行率：`194/203 (95.6%)`**（动态用例 **`191/200 = 95.5%`**，对比改造前 `22.4%` 提升 +73.2 个百分点）；
+    - **总有效通过率：`185/203 (91.1%)`**（动态用例 **`182/200 = 91.0%`**，`DISPATCHED_UNVERIFIED = 0`）；
+    - 200 条全程仅消耗 **14 次**视觉 API（`memo_patch_verified=236`、`recorded_anchor_geometry=45`、`recorded_anchor_ocr=41`、`offline_ocr=33`、`vision_som=14`），耗时约 21 分钟，并完整触发 `BLANK_CANVAS_OPENED` 与 `EXTERNAL_HELPER_WINDOW_CLOSED`。

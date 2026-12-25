@@ -976,6 +976,53 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         }
         bool frameNonBlank = false;
         if (winMapped && session.mainWindow.windowId != 0) {
+            // 0) External helper window cleanup (non-masking): Help/About/Online-Resource menu items in
+            //    Windows apps (Photoshop/Office/WPS) often invoke winebrowser -> Linux Firefox/Chromium/Evince,
+            //    which maps fullscreen on top of mainWindow and causes non-composited Xvfb captureWindow(mainWindow)
+            //    to return blank (false SESSION_UNOBSERVABLE). Close only confirmed external helper windows
+            //    (different class & pid, never the target app, never Wine crash dialogs, never when testing a browser).
+            if (!upcomingCaseId.startsWith(QLatin1String("BASE-"))
+                && res.plan.appProfile != QLatin1String("PROFILE_BROWSER_NET")) {
+                auto isExternalHelperWindow = [&](const WindowInfo &w) -> bool {
+                    if (w.windowId == 0 || w.windowId == session.mainWindow.windowId) return false;
+                    if (StateKeeper::isWineCrashDialogWindow(w)) return false;
+                    const bool sameClass = !session.mainWindow.wmClass.isEmpty()
+                        && w.wmClass.compare(session.mainWindow.wmClass, Qt::CaseInsensitive) == 0;
+                    const bool samePid = (session.mainWindow.pid > 0 && w.pid > 0 && w.pid == session.mainWindow.pid);
+                    if (sameClass || samePid) return false;
+                    const QString hay = (w.wmClass + QLatin1Char(' ') + w.title).toLower();
+                    static const QStringList kExternalHelpers = {
+                        QStringLiteral("firefox"), QStringLiteral("mozilla"), QStringLiteral("navigator"),
+                        QStringLiteral("chromium"), QStringLiteral("google-chrome"), QStringLiteral("chrome"),
+                        QStringLiteral("winebrowser"), QStringLiteral("iexplore"), QStringLiteral("msedge"),
+                        QStringLiteral("epiphany"), QStringLiteral("evince"), QStringLiteral("okular"),
+                    };
+                    for (const QString &tok : kExternalHelpers) {
+                        if (hay.contains(tok)) return true;
+                    }
+                    return false;
+                };
+                QStringList closedHelpers;
+                for (const WindowInfo &w : session.display()->listWindows()) {
+                    if (isExternalHelperWindow(w)) {
+                        closedHelpers.append(QStringLiteral("'%1'[%2](0x%3)")
+                                                 .arg(w.title, w.wmClass)
+                                                 .arg(w.windowId, 0, 16));
+                        (void)session.display()->closeWindow(w.windowId);
+                    }
+                }
+                if (!closedHelpers.isEmpty()) {
+                    QThread::msleep(260);
+                    (void)session.display()->activateWindow(session.mainWindow.windowId);
+                    QThread::msleep(220);
+                    recorder.recordEvent(
+                        QStringLiteral("lifecycle"), upcomingCaseId, {},
+                        QStringLiteral("EXTERNAL_HELPER_WINDOW_CLOSED"), {},
+                        QStringLiteral("Closed app-spawned external helper window(s) [%1] occluding main window before %2")
+                            .arg(closedHelpers.join(QStringLiteral(", ")), upcomingCaseId));
+                }
+            }
+
             const QImage curFrame = session.display()->captureWindow(session.mainWindow.windowId);
             const FrameBlankAnalysis ba = IDisplayDriver::analyzeBlankness(curFrame);
             frameNonBlank = (ba.valid && !ba.isBlank);
@@ -1018,6 +1065,31 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                                     .arg(w.title)
                                     .arg(w.windowId, 0, 16));
                             break;
+                        }
+                    }
+                }
+                // Under non-composited Xvfb, any temporary overlapping non-crash window makes captureWindow(mainWindow)
+                // return blank until mainWindow is raised back to front; attempt one safe raise & re-capture.
+                if (!frameNonBlank) {
+                    bool anyCrashDialog = false;
+                    for (const WindowInfo &w : allWins) {
+                        if (StateKeeper::isWineCrashDialogWindow(w)) {
+                            anyCrashDialog = true;
+                            break;
+                        }
+                    }
+                    if (!anyCrashDialog && session.display()->activateWindow(session.mainWindow.windowId)) {
+                        QThread::msleep(240);
+                        const QImage raisedFrame = session.display()->captureWindow(session.mainWindow.windowId);
+                        const FrameBlankAnalysis rba = IDisplayDriver::analyzeBlankness(raisedFrame);
+                        if (rba.valid && !rba.isBlank) {
+                            frameNonBlank = true;
+                            recorder.recordEvent(
+                                QStringLiteral("lifecycle"), upcomingCaseId, {},
+                                QStringLiteral("WINDOW_RECOVERED_FROM_OCCLUSION"), {},
+                                QStringLiteral("Raised occluded main window 0x%1 back to front before %2")
+                                    .arg(session.mainWindow.windowId, 0, 16)
+                                    .arg(upcomingCaseId));
                         }
                     }
                 }
@@ -1314,6 +1386,16 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         reportCaseStart(sp);
         if (!sp.planNotSupported) {
             ensureSessionHealthyOrRecover(sp.caseId);
+        }
+        // Dynamic replay cases are independent: close any menu/popup left open by the previous case so a
+        // top-level menu click opens it instead of toggling an already-open menu closed.
+        if (isDynamicCatalogReplay && isBusinessWorkloadCase && session.display()
+            && session.display()->supportsPopupObservation() && session.mainWindow.windowId != 0) {
+            for (int esc = 0; esc < 3 && !session.display()->listOverrideRedirectPopups().isEmpty(); ++esc) {
+                (void)session.display()->sendKeyCombo({QStringLiteral("Escape")}, session.mainWindow.windowId,
+                                                      session.options().cancelFlag);
+                QThread::msleep(120);
+            }
         }
         if (isBusinessWorkloadCase && !sp.planNotSupported) {
             sampleActiveOpPoint();

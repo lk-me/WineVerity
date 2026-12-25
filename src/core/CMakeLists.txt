@@ -72,6 +72,8 @@ add_library(wineverity-core STATIC
     engine/high_explorer.cpp
     engine/deep_ui_crawler.h
     engine/deep_ui_crawler.cpp
+    engine/dynamic_replay_planner.h
+    engine/dynamic_replay_planner.cpp
     engine/vnc_takeover.h
     engine/vnc_takeover.cpp
     engine/workspace_bootstrap.h

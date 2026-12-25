@@ -219,6 +219,7 @@
         "require_observable_effect": { "type": "bool", "required": false },
         "min_visual_diff_ratio": { "type": "double", "required": false, "min": 0, "max": 1 },
         "preferred_locator": { "type": "string", "required": false, "enum": ["win32_control_tree", "keytips_accelerator", "offline_ocr", "vision_som"] },
+        "recorded_rect": { "type": "int_array", "required": false, "non_empty": true },
         "ui_language": { "type": "string", "required": false, "non_empty": true },
         "timeout_ms": { "type": "int", "required": false, "min": 100, "max": 60000 }
       }

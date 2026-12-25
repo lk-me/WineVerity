@@ -4,6 +4,7 @@
 #include "arch/arch_probe.h"
 #include "display/xephyr_display_driver.h"
 #include "display/xvfb_display_driver.h"
+#include "engine/dynamic_replay_planner.h"
 #include "engine/test_runner.h"
 #include "engine/vnc_takeover.h"
 #include "parity/parity_comparator.h"
@@ -100,6 +101,8 @@ void printUsage() {
         "    --deep-ui-crawl             Post-login deep recursive UI/submenu crawler & 3,000+ case authoring\n"
         "    --max-authored-cases <N>    Max post-login authored UI cases (default: 3500)\n"
         "    --max-exec-dynamic-cases <N> Live execution sample cap for discovered UI cases (default: 30)\n"
+        "    --replay-catalog <REPORT_DIR> Phase-2: replay generated UI cases from a previous report (requires --ai)\n"
+        "    --replay-count <N>          Number of catalog cases to replay (default: --max-exec-dynamic-cases)\n"
         "    --export-dynamic-profile <path>  Save AI-discovered cases as LOW replay profile\n"
         "    --login <skip|manual_takeover|interactive>  Login gate strategy\n"
         "    --vnc-timeout-ms <N>        Manual VNC login takeover timeout (default: 180000)\n"
@@ -1451,6 +1454,8 @@ int main(int argc, char **argv) {
         bool jsonMode = false;
         QString displayBackend = QStringLiteral("xvfb");
         CliAiOverrides aiOv;
+        QString replayCatalogDir;
+        int replayCount = 0;
 
         for (int i = 3; i < args.size(); ++i) {
             const QString &a = args[i];
@@ -1576,6 +1581,12 @@ int main(int argc, char **argv) {
                 aiOv.maxExecDynamicCases = std::max(0, v.toInt());
             } else if (a == QLatin1String("--export-dynamic-profile")) {
                 if (!nextVal(&opts.exportDynamicProfilePath)) return 2;
+            } else if (a == QLatin1String("--replay-catalog")) {
+                if (!nextVal(&replayCatalogDir)) return 2;
+            } else if (a == QLatin1String("--replay-count")) {
+                QString v;
+                if (!nextVal(&v)) return 2;
+                replayCount = std::max(1, v.toInt());
             } else if (a == QLatin1String("--login")) {
                 if (!nextVal(&opts.loginStrategy)) return 2;
             } else if (a == QLatin1String("--vnc-timeout-ms")) {
@@ -1644,6 +1655,32 @@ int main(int argc, char **argv) {
             if (opts.aiEnabled) {
                 opts.aiModel = opts.aiConfig.model;
             }
+        }
+
+        if (!replayCatalogDir.isEmpty()) {
+            // Phase-2: replay a previous run's generated dynamic UI catalog (same planner as the GUI button)
+            QList<wv::TestCaseSpec> catalog;
+            QString catErr;
+            if (!wv::DynamicReplayPlanner::loadCatalogFromReportDir(replayCatalogDir, &catalog, &catErr) || catalog.isEmpty()) {
+                std::fprintf(stderr, "ERROR: cannot load replay catalog: %s\n", qPrintable(catErr.isEmpty() ? QStringLiteral("empty catalog") : catErr));
+                return 2;
+            }
+            if (!opts.aiEnabled) {
+                std::fprintf(stderr, "ERROR: --replay-catalog requires --ai (Phase-2 replay runs in HIGH + AI mode)\n");
+                return 2;
+            }
+            wv::DynamicReplayPlanStats ps;
+            ps.recordedRectsBackfilled = wv::DynamicReplayPlanner::backfillRecordedRects(
+                catalog, replayCatalogDir + QStringLiteral("/replay_bundle/discovered_ui_tree.json"));
+            const int cap = replayCount > 0 ? replayCount : std::max(1, opts.aiConfig.maxExecDynamicCases);
+            const QList<wv::TestCaseSpec> chosen = wv::DynamicReplayPlanner::selectForReplay(catalog, cap, &ps);
+            std::fprintf(stderr, "Replay plan   : %s\n", qPrintable(ps.summaryEn()));
+            opts.intensity = wv::Intensity::High;
+            opts.enableAiDocAuthoring = false;
+            opts.deepUiCrawl = false;
+            opts.executeGeneratedDynamicCases = false;
+            opts.dynamicCatalogReplayMode = true;
+            opts.dynamicReplayCases = chosen;
         }
 
         if (opts.loginStrategy == QLatin1String("manual_takeover")

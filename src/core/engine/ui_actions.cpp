@@ -1159,6 +1159,13 @@ StepResult UiActions::click(const StepSpec &step,
         locTarget.preferredLocator = step.params.value(QLatin1String("preferred_locator")).toString().trimmed();
         locTarget.officeVersionHint = QStringLiteral("%1 %2").arg(session.result().appName, session.result().appVersion).trimmed();
         locTarget.uiLanguageHint = step.params.value(QLatin1String("ui_language")).toString().trimmed();
+        {
+            const QJsonArray rr = step.params.value(QLatin1String("recorded_rect")).toArray();
+            if (rr.size() == 4) {
+                const QRect rec(rr.at(0).toInt(), rr.at(1).toInt(), rr.at(2).toInt(), rr.at(3).toInt());
+                if (rec.width() >= 4 && rec.height() >= 4) locTarget.recordedRect = rec;
+            }
+        }
 
         LocatorContext locCtx;
         locCtx.display = display;
@@ -1179,7 +1186,7 @@ StepResult UiActions::click(const StepSpec &step,
         // Run-scoped verified memo: reuse a previously located position only if the live pixels of that
         // exact region still match what we saw when it was located (same window geometry). Otherwise fall
         // through to the full LocatorChain — never click a stale coordinate blindly.
-        const QString memoKey = QStringLiteral("%1|%2|%3").arg(targetPath, targetName, targetRole).toLower();
+        const QString memoKey = QStringLiteral("%1|%2").arg(targetPath, targetName).toLower();
         LocatorMatch lm;
         bool memoHit = false;
         auto memoIt = session.locatorMemo.find(memoKey);
@@ -1190,7 +1197,9 @@ StepResult UiActions::click(const StepSpec &step,
             if (!screenNow.isNull() && screenNow.rect().contains(memoIt->bounds)) {
                 const QImage patchNow = screenNow.copy(memoIt->bounds);
                 const ImageDiffResult pd = ImageDiff::compare(memoIt->patch, patchNow, QRect(), 18);
-                if (pd.comparable && pd.pixelDiffRatio <= 0.03) {
+                // Tolerate hover/pressed highlight on the same label (structure unchanged) but reject real changes
+                const bool sameStructure = pd.ssim >= 0.85 && pd.hammingDistance >= 0 && pd.hammingDistance <= 8;
+                if (pd.comparable && (pd.pixelDiffRatio <= 0.03 || sameStructure)) {
                     memoHit = true;
                     memoIt->hits += 1;
                     lm.ok = true;

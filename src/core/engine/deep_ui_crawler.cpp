@@ -155,6 +155,11 @@ StepSpec makeClickStep(const QString &id, const UiNavStep &nav, bool requireObse
         }
     }
     if (requireObservableEffect) p.insert(QStringLiteral("require_observable_effect"), true);
+    if (nav.lastRect.isValid() && nav.lastRect.width() >= 4 && nav.lastRect.height() >= 4) {
+        // Phase-1 observed screen geometry; Phase-2 replay verifies it via OCR before clicking
+        p.insert(QStringLiteral("recorded_rect"),
+                 QJsonArray{nav.lastRect.x(), nav.lastRect.y(), nav.lastRect.width(), nav.lastRect.height()});
+    }
     s.params = p;
     return s;
 }

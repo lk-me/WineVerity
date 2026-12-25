@@ -646,6 +646,17 @@ QList<ControlNode> ControlTreeSnapshot::parseTesseractTsv(const QByteArray &tsvB
         if (localRect.width() < 8 || localRect.height() < 8) continue;
 
         const int unscaledTop = static_cast<int>(localRect.top() * invScale) + regionTopUnscaled;
+        const int unscaledLeft = static_cast<int>(localRect.left() * invScale);
+        const int unscaledW = static_cast<int>(localRect.width() * invScale);
+        const int unscaledH = static_cast<int>(localRect.height() * invScale);
+        // Drop icon-only vertical tool-strip OCR hallucinations (e.g. Photoshop left toolbox at x<36,y>50 -> "下二")
+        // and low-confidence 2-char CJK noise on right-side icon panels (e.g. "因四", "回国", "国医").
+        if (unscaledLeft < 36 && unscaledTop > 50 && unscaledW <= 30 && unscaledH <= 20) {
+            continue;
+        }
+        if (unscaledTop > 84 && containsCjk(name) && name.size() <= 2 && ph.conf < 55.0) {
+            continue;
+        }
         // Skip window title-bar text (e.g. "工作簿1 - Excel") while keeping menus/tabs
         if (unscaledTop < 24 && (name.contains(QLatin1String("Excel"), Qt::CaseInsensitive)
                                  || name.contains(QLatin1String("Word"), Qt::CaseInsensitive)

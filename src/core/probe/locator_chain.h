@@ -29,6 +29,7 @@ struct LocatorTarget {
     QString preferredLocator;   // Optional replay hint: prefer same strategy first
     QString officeVersionHint;  // Optional version check for KeyTips map
     QString uiLanguageHint;     // Optional UI language check for KeyTips map (e.g. "zh_CN", "en_US")
+    QRect recordedRect;         // Optional screen rect where Phase-1 crawl observed this control (verified by OCR before use)
 };
 
 struct LocatorMatch {
@@ -86,6 +87,16 @@ public:
     static LocatorMatch locateViaKeyTips(const LocatorTarget &target, const LocatorContext &ctx);
     static LocatorMatch locateViaOfflineOcr(const LocatorTarget &target, const LocatorContext &ctx);
     static LocatorMatch locateViaVisionSom(const LocatorTarget &target, const LocatorContext &ctx);
+    // Phase-1 recorded geometry anchor: OCR-reads ONLY the recorded rect region and clicks it when the
+    // live text fuzzily matches the target label (never clicks the recorded coordinate unverified).
+    static LocatorMatch locateViaRecordedAnchor(const LocatorTarget &target, const LocatorContext &ctx);
+    // Last-resort deterministic fallback (after vision) for targets with Phase-1 recorded geometry when OCR on the
+    // app's rendering is too weak: requires visible non-blank content at the recorded rect and, for sub-menu items,
+    // an open popup covering that point. Marked verified=false (low confidence) so reports show it is geometry-based.
+    static LocatorMatch locateViaRecordedGeometry(const LocatorTarget &target, const LocatorContext &ctx);
+
+    // Normalized label similarity in [0,1] (mnemonic/shortcut stripped; containment counts as 1.0).
+    static double labelSimilarity(const QString &expected, const QString &observed);
 
     // Helper: validates whether keytips_map matches requested office version / UI language
     static bool isKeyTipsMapCompatible(const QJsonObject &keytipsMap,

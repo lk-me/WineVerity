@@ -13,6 +13,7 @@
 #include <QSet>
 #include <QStandardPaths>
 #include <QThread>
+#include <QVector>
 
 #include <algorithm>
 #include <memory>
@@ -317,6 +318,91 @@ public:
         return LocatorChain::locateViaVisionSom(target, ctx);
     }
 };
+
+class RecordedAnchorStrategy final : public ILocatorStrategy {
+public:
+    QString name() const override { return QStringLiteral("recorded_anchor_ocr"); }
+    LocatorMatch locate(const LocatorTarget &target, const LocatorContext &ctx) override {
+        return LocatorChain::locateViaRecordedAnchor(target, ctx);
+    }
+};
+
+class RecordedGeometryStrategy final : public ILocatorStrategy {
+public:
+    QString name() const override { return QStringLiteral("recorded_anchor_geometry"); }
+    LocatorMatch locate(const LocatorTarget &target, const LocatorContext &ctx) override {
+        return LocatorChain::locateViaRecordedGeometry(target, ctx);
+    }
+};
+
+bool isSessionLosingLabel(const QString &normLabel) {
+    static const QStringList kDestructive = {
+        QStringLiteral("退出"), QStringLiteral("关闭"), QStringLiteral("注销"), QStringLiteral("切换账户"),
+        QStringLiteral("exit"), QStringLiteral("quit"), QStringLiteral("close"),
+        QStringLiteral("log out"), QStringLiteral("sign out"), QStringLiteral("logout"),
+    };
+    const QString low = normLabel.trimmed().toLower();
+    for (const QString &k : kDestructive) {
+        if (low == k || low.startsWith(k + QLatin1Char(' ')) || low == k + QStringLiteral("全部")) return true;
+    }
+    return false;
+}
+
+int levenshteinDistance(const QString &a, const QString &b) {
+    const int n = a.size();
+    const int m = b.size();
+    if (n == 0) return m;
+    if (m == 0) return n;
+    QVector<int> prev(m + 1), cur(m + 1);
+    for (int j = 0; j <= m; ++j) prev[j] = j;
+    for (int i = 1; i <= n; ++i) {
+        cur[0] = i;
+        for (int j = 1; j <= m; ++j) {
+            const int cost = (a.at(i - 1) == b.at(j - 1)) ? 0 : 1;
+            cur[j] = std::min({prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost});
+        }
+        std::swap(prev, cur);
+    }
+    return prev[m];
+}
+
+// Plain single-line OCR of a small crop (upscaled, dark-theme aware). Returns raw text or empty.
+QString ocrPlainTextOfCrop(const QImage &crop) {
+    if (crop.isNull() || crop.width() < 6 || crop.height() < 6) return {};
+    const QString tessBin = QStandardPaths::findExecutable(QStringLiteral("tesseract"));
+    if (tessBin.isEmpty()) return {};
+    static int s_hasChi = -1;
+    if (s_hasChi < 0) {
+        QProcess lp;
+        lp.start(tessBin, {QStringLiteral("--list-langs")});
+        s_hasChi = 0;
+        if (lp.waitForStarted(2000) && lp.waitForFinished(3000)) {
+            const QString out = QString::fromUtf8(lp.readAllStandardOutput() + lp.readAllStandardError());
+            s_hasChi = out.contains(QLatin1String("chi_sim")) ? 1 : 0;
+        }
+    }
+    const double scale = crop.height() < 40 ? 3.0 : 2.0;
+    const QImage up = crop.scaled(static_cast<int>(crop.width() * scale), static_cast<int>(crop.height() * scale),
+                                  Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    const QImage ocrInput = ControlTreeSnapshot::preprocessImageForOcr(up);
+    QByteArray png;
+    QBuffer buf(&png);
+    buf.open(QIODevice::WriteOnly);
+    if (!ocrInput.save(&buf, "PNG") || png.isEmpty()) return {};
+    QProcess tp;
+    tp.start(tessBin, {QStringLiteral("stdin"), QStringLiteral("stdout"),
+                       QStringLiteral("-l"), s_hasChi == 1 ? QStringLiteral("chi_sim+eng") : QStringLiteral("eng"),
+                       QStringLiteral("--psm"), QStringLiteral("7")});
+    if (!tp.waitForStarted(2000)) return {};
+    tp.write(png);
+    tp.closeWriteChannel();
+    if (!tp.waitForFinished(4000) || tp.exitCode() != 0) {
+        tp.kill();
+        tp.waitForFinished(500);
+        return {};
+    }
+    return QString::fromUtf8(tp.readAllStandardOutput()).simplified();
+}
 
 } // namespace
 
@@ -943,8 +1029,17 @@ LocatorMatch LocatorChain::locateViaVisionSom(const LocatorTarget &target, const
 LocatorMatch LocatorChain::locate(const LocatorTarget &target, const LocatorContext &ctx) {
     QList<std::shared_ptr<ILocatorStrategy>> strategies;
     strategies.append(std::make_shared<ControlTreeStrategy>());
+    if (target.recordedRect.isValid()) {
+        // Cheap deterministic anchor from Phase-1 crawl (OCR-verified) before KeyTips/OCR/vision
+        strategies.append(std::make_shared<RecordedAnchorStrategy>());
+    }
     strategies.append(std::make_shared<KeyTipsStrategy>());
     strategies.append(std::make_shared<OfflineOcrStrategy>());
+    if (target.recordedRect.isValid()) {
+        // Deterministic Phase-1 geometry before VLM grounding: on dark/custom-drawn UIs the crawl's recorded
+        // position proved more accurate than VLM points, and it costs no vision budget.
+        strategies.append(std::make_shared<RecordedGeometryStrategy>());
+    }
     strategies.append(std::make_shared<VisionSomStrategy>());
 
     // Replay hint: move preferred strategy to front when specified
@@ -999,6 +1094,23 @@ LocatorMatch LocatorChain::locate(const LocatorTarget &target, const LocatorCont
                 return res;
             }
             if (res.ok) {
+                // Cross-check vision grounding against Phase-1 recorded geometry: a VLM point far away from where
+                // the crawl actually read this label is treated as a mis-grounding (observed on dark menu bars).
+                if (strat->name() == QLatin1String("vision_som") && tgt.recordedRect.isValid()) {
+                    const QPoint rc = tgt.recordedRect.center();
+                    const int dist = std::abs(res.clickPoint.x() - rc.x()) + std::abs(res.clickPoint.y() - rc.y());
+                    if (dist > 80) {
+                        LocatorMatch geo = LocatorChain::locateViaRecordedGeometry(tgt, passCtx);
+                        if (geo.ok || geo.destructive) {
+                            geo.detail = QStringLiteral("Vision point (%1,%2) conflicts with recorded geometry by %3px; %4")
+                                             .arg(res.clickPoint.x()).arg(res.clickPoint.y()).arg(dist).arg(geo.detail);
+                            tried.append(geo.strategyUsed);
+                            geo.triedStrategies = tried;
+                            if (triedOut) *triedOut = tried;
+                            return geo;
+                        }
+                    }
+                }
                 if (triedOut) *triedOut = tried;
                 return res;
             }
@@ -1167,6 +1279,157 @@ LocatorMatch LocatorChain::locate(const LocatorTarget &target, const LocatorCont
     }
 
     return first;
+}
+
+double LocatorChain::labelSimilarity(const QString &expected, const QString &observed) {
+    static const QRegularExpression kStripRx(QStringLiteral("[\\s\\p{P}\\p{S}]"));
+    auto norm = [](const QString &s) {
+        QString t = normalizeUiLabelForMatch(s).toLower();
+        t.remove(kStripRx);
+        return t;
+    };
+    const QString e = norm(expected);
+    const QString o = norm(observed);
+    if (e.isEmpty() || o.isEmpty()) return 0.0;
+    if (e == o) return 1.0;
+    // Crop text that contains the full expected label (e.g. "编辑E" / "拷贝C" with mnemonic residue)
+    if (o.contains(e) && o.size() <= e.size() * 2 + 2) return 1.0;
+    const int d = levenshteinDistance(e, o);
+    return std::max(0.0, 1.0 - static_cast<double>(d) / static_cast<double>(std::max(e.size(), o.size())));
+}
+
+LocatorMatch LocatorChain::locateViaRecordedAnchor(const LocatorTarget &target, const LocatorContext &ctx) {
+    LocatorMatch m;
+    m.strategyUsed = QStringLiteral("recorded_anchor_ocr");
+    QString wanted = target.targetName.trimmed();
+    if (wanted.isEmpty()) {
+        wanted = sanitizeSyntheticPath(target.targetPath).section(QLatin1Char('>'), -1).trimmed();
+    }
+    if (!target.recordedRect.isValid() || !ctx.display || wanted.isEmpty()) {
+        m.reasonCode = QStringLiteral("RECORDED_ANCHOR_UNAVAILABLE");
+        m.detail = QStringLiteral("No recorded Phase-1 geometry for '%1'").arg(wanted);
+        return m;
+    }
+    const QImage screen = ctx.display->captureScreen();
+    if (screen.isNull()) {
+        m.reasonCode = QStringLiteral("RECORDED_ANCHOR_UNAVAILABLE");
+        m.detail = QStringLiteral("Screen capture unavailable for recorded anchor verification");
+        return m;
+    }
+    const QRect region = target.recordedRect.adjusted(-6, -3, 6, 3).intersected(screen.rect());
+    if (region.width() < 8 || region.height() < 8
+        || !screen.rect().contains(target.recordedRect.center())) {
+        m.reasonCode = QStringLiteral("CLICK_TARGET_NOT_FOUND");
+        m.detail = QStringLiteral("Recorded rect (%1,%2 %3x%4) for '%5' lies outside the live screen")
+                       .arg(target.recordedRect.x()).arg(target.recordedRect.y())
+                       .arg(target.recordedRect.width()).arg(target.recordedRect.height()).arg(wanted);
+        return m;
+    }
+    const QImage crop = screen.copy(region);
+    QString observed;
+    if (ctx.ocrOverride) {
+        QStringList parts;
+        for (const ControlNode &n : ctx.ocrOverride(crop, region.topLeft())) parts.append(n.name);
+        observed = parts.join(QLatin1Char(' '));
+    } else if (ctx.capabilities.offlineOcrAvailable) {
+        observed = ocrPlainTextOfCrop(crop);
+    } else {
+        m.reasonCode = QStringLiteral("OFFLINE_OCR_UNAVAILABLE");
+        m.detail = QStringLiteral("Recorded anchor for '%1' cannot be verified without offline OCR; not clicking blindly").arg(wanted);
+        return m;
+    }
+
+    const QString normWanted = normalizeUiLabelForMatch(wanted);
+    const double sim = labelSimilarity(wanted, observed);
+    // Short labels (<= 2 glyphs, e.g. "编辑", "3D") require an exact/contained match; longer labels tolerate OCR slips.
+    const double threshold = (normWanted.size() <= 2) ? 0.99 : 0.6;
+    if (sim < threshold) {
+        m.reasonCode = QStringLiteral("CLICK_TARGET_NOT_FOUND");
+        m.detail = QStringLiteral("Recorded anchor OCR read '%1' at (%2,%3) which does not match '%4' (similarity=%5 < %6)")
+                       .arg(observed.left(40)).arg(region.x()).arg(region.y()).arg(wanted)
+                       .arg(sim, 0, 'f', 2).arg(threshold, 0, 'f', 2);
+        return m;
+    }
+
+    // Session-losing actions stay blocked even when geometry is known (R9 destructive rule)
+    if (isSessionLosingLabel(normWanted)) {
+        m.destructive = true;
+        m.reasonCode = QStringLiteral("CLICK_TARGET_DESTRUCTIVE");
+        m.detail = QStringLiteral("Recorded anchor target '%1' is a session-losing action; click blocked").arg(wanted);
+        return m;
+    }
+
+    m.ok = true;
+    m.verified = true;
+    m.confidence = std::min(0.9, 0.6 + 0.3 * sim);
+    m.bounds = target.recordedRect;
+    m.clickPoint = target.recordedRect.center();
+    m.matchedControl.name = wanted;
+    m.matchedControl.rect = target.recordedRect;
+    m.detail = QStringLiteral("Located via Phase-1 recorded anchor at (%1,%2); live OCR '%3' matches '%4' (similarity=%5)")
+                   .arg(m.clickPoint.x()).arg(m.clickPoint.y()).arg(observed.left(40), wanted)
+                   .arg(sim, 0, 'f', 2);
+    return m;
+}
+
+LocatorMatch LocatorChain::locateViaRecordedGeometry(const LocatorTarget &target, const LocatorContext &ctx) {
+    LocatorMatch m;
+    m.strategyUsed = QStringLiteral("recorded_anchor_geometry");
+    QString wanted = target.targetName.trimmed();
+    const QString cleanPath = sanitizeSyntheticPath(target.targetPath);
+    if (wanted.isEmpty()) wanted = cleanPath.section(QLatin1Char('>'), -1).trimmed();
+    if (!target.recordedRect.isValid() || !ctx.display || wanted.isEmpty()) {
+        m.reasonCode = QStringLiteral("RECORDED_ANCHOR_UNAVAILABLE");
+        m.detail = QStringLiteral("No recorded Phase-1 geometry for '%1'").arg(wanted);
+        return m;
+    }
+    if (isSessionLosingLabel(normalizeUiLabelForMatch(wanted))) {
+        m.destructive = true;
+        m.reasonCode = QStringLiteral("CLICK_TARGET_DESTRUCTIVE");
+        m.detail = QStringLiteral("Recorded geometry target '%1' is a session-losing action; click blocked").arg(wanted);
+        return m;
+    }
+    const QImage screen = ctx.display->captureScreen();
+    const QPoint center = target.recordedRect.center();
+    if (screen.isNull() || !screen.rect().contains(center)) {
+        m.reasonCode = QStringLiteral("CLICK_TARGET_NOT_FOUND");
+        m.detail = QStringLiteral("Recorded rect for '%1' lies outside the live screen").arg(wanted);
+        return m;
+    }
+    // The recorded region must show visible content (text/icon), not an empty background.
+    const QRect region = target.recordedRect.intersected(screen.rect());
+    const FrameBlankAnalysis blank = IDisplayDriver::analyzeBlankness(screen.copy(region));
+    if (blank.lumaStdDev < 10.0) {
+        m.reasonCode = QStringLiteral("CLICK_TARGET_NOT_FOUND");
+        m.detail = QStringLiteral("Recorded rect for '%1' shows no visible content now (lumaStdDev=%2)")
+                       .arg(wanted).arg(blank.lumaStdDev, 0, 'f', 1);
+        return m;
+    }
+    // Sub-menu items are only valid while their parent popup is open on screen.
+    const bool isChildItem = cleanPath.contains(QLatin1Char('>'));
+    if (isChildItem && ctx.display->supportsPopupObservation()) {
+        bool covered = false;
+        for (const PopupWindowInfo &p : ctx.display->listOverrideRedirectPopups()) {
+            if (p.geometry.contains(center)) { covered = true; break; }
+        }
+        if (!covered) {
+            m.reasonCode = QStringLiteral("CLICK_TARGET_NOT_FOUND");
+            m.detail = QStringLiteral("Parent menu of '%1' is not open: no popup covers recorded point (%2,%3)")
+                           .arg(cleanPath).arg(center.x()).arg(center.y());
+            return m;
+        }
+    }
+    m.ok = true;
+    m.verified = false; // geometry-based, not text-verified: reported with low confidence
+    m.confidence = 0.55;
+    m.bounds = target.recordedRect;
+    m.clickPoint = center;
+    m.matchedControl.name = wanted;
+    m.matchedControl.rect = target.recordedRect;
+    m.detail = QStringLiteral("Located via Phase-1 recorded geometry at (%1,%2) (content present, lumaStdDev=%3%4); text not OCR-verified")
+                   .arg(center.x()).arg(center.y()).arg(blank.lumaStdDev, 0, 'f', 1)
+                   .arg(isChildItem ? QStringLiteral(", parent popup open") : QString());
+    return m;
 }
 
 bool LocatorChain::isSyntheticContainerSegment(const QString &segment) {

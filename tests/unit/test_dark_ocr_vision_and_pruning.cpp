@@ -5,6 +5,7 @@
 #include "display/display_driver.h"
 #include "engine/case_executor.h"
 #include "engine/deep_ui_crawler.h"
+#include "engine/dynamic_replay_planner.h"
 #include "engine/failure_attributor.h"
 #include "engine/gui_lifecycle.h"
 #include "engine/run_recorder.h"
@@ -800,6 +801,352 @@ private slots:
                                     QStringLiteral("图层样式"), QStringLiteral("合并拷贝")}) {
             QVERIFY2(!wv::LocatorChain::isLikelyOcrNoiseLabel(real), qPrintable(real));
         }
+    }
+
+    void test10_RecordedAnchorOcrVerifiedAndReplayPlannerQualityGate() {
+        // 1. Label similarity: mnemonic residue / single OCR slip tolerated, different labels rejected
+        QCOMPARE(wv::LocatorChain::labelSimilarity(QStringLiteral("编辑"), QStringLiteral("编辑(E)")), 1.0);
+        QVERIFY(wv::LocatorChain::labelSimilarity(QStringLiteral("合并拷贝人"), QStringLiteral("合并拷贝(Y)")) >= 0.6);
+        QVERIFY(wv::LocatorChain::labelSimilarity(QStringLiteral("视图"), QStringLiteral("帮助")) < 0.5);
+        QVERIFY(wv::LocatorChain::labelSimilarity(QStringLiteral("高斯模糊"), QStringLiteral("动感模糊")) < 0.6);
+
+        // 2. Recorded anchor: clicks the recorded rect ONLY when live OCR of that region matches
+        class AnchorDriver final : public wv::IDisplayDriver {
+        public:
+            bool drawContent = false;
+            bool popupOpen = false;
+            QString driverName() const override { return QStringLiteral("anchor_mock"); }
+            QStringList capabilities() const override { return {QStringLiteral("display_capture")}; }
+            QString displayName() const override { return QStringLiteral(":98"); }
+            QString xauthFile() const override { return {}; }
+            bool start(int, int, QString *) override { return true; }
+            void stop() override {}
+            bool isRunning() const override { return true; }
+            QList<wv::WindowInfo> listWindows() override { return {}; }
+            bool activateWindow(quint64) override { return true; }
+            bool pingWindow(quint64, int, int *) override { return true; }
+            bool closeWindow(quint64) override { return true; }
+            bool sendKeySym(quint32) override { return true; }
+            bool sendClick(int, int, int) override { return true; }
+            void releaseAllKeys() override {}
+            QImage captureWindow(quint64) override { return captureScreen(); }
+            QImage captureScreen() override {
+                QImage i(1280, 800, QImage::Format_RGB32);
+                i.fill(qRgb(60, 60, 60));
+                if (drawContent) {
+                    for (int y = 0; y < 120; ++y)
+                        for (int x = 0; x < 700; ++x)
+                            if ((x / 3 + y / 2) % 3 == 0) i.setPixel(x, y, qRgb(220, 220, 220));
+                }
+                return i;
+            }
+            bool supportsPopupObservation() const override { return true; }
+            QList<wv::PopupWindowInfo> listOverrideRedirectPopups() override {
+                if (!popupOpen) return {};
+                wv::PopupWindowInfo p;
+                p.windowId = 0x55;
+                p.geometry = QRect(60, 20, 260, 400);
+                return {p};
+            }
+        };
+        AnchorDriver drv;
+        QString liveText = QStringLiteral("视图(V)");
+        wv::LocatorContext ctx;
+        ctx.display = &drv;
+        ctx.windowId = 0x10;
+        ctx.windowGeometry = QRect(0, 0, 1280, 800);
+        ctx.ocrOverride = [&](const QImage &, const QPoint &origin) {
+            wv::ControlNode n;
+            n.name = liveText;
+            n.rect = QRect(origin, QSize(40, 18));
+            return QList<wv::ControlNode>{n};
+        };
+        wv::LocatorTarget t;
+        t.targetName = QStringLiteral("视图");
+        t.targetPath = QStringLiteral("顶部选项卡 > 视图");
+        t.recordedRect = QRect(530, 4, 32, 18);
+        const wv::LocatorMatch ok = wv::LocatorChain::locateViaRecordedAnchor(t, ctx);
+        QVERIFY2(ok.ok && ok.verified, qPrintable(ok.detail));
+        QCOMPARE(ok.clickPoint, QRect(530, 4, 32, 18).center());
+        QCOMPARE(ok.strategyUsed, QStringLiteral("recorded_anchor_ocr"));
+
+        // Different live text at the recorded rect (layout changed) -> NEVER click blindly
+        liveText = QStringLiteral("帮助(H)");
+        const wv::LocatorMatch miss = wv::LocatorChain::locateViaRecordedAnchor(t, ctx);
+        QVERIFY(!miss.ok);
+        QCOMPARE(miss.reasonCode, QStringLiteral("CLICK_TARGET_NOT_FOUND"));
+
+        // Off-screen recorded rect (e.g. hidden '创建视频时间轴' at y=10745) is rejected
+        wv::LocatorTarget off = t;
+        off.recordedRect = QRect(480, 10735, 110, 22);
+        QVERIFY(!wv::LocatorChain::locateViaRecordedAnchor(off, ctx).ok);
+
+        // No OCR available and no override -> refuses to click the recorded coordinate unverified
+        wv::LocatorContext noOcr = ctx;
+        noOcr.ocrOverride = nullptr;
+        noOcr.capabilities.offlineOcrAvailable = false;
+        liveText = QStringLiteral("视图(V)");
+        const wv::LocatorMatch unv = wv::LocatorChain::locateViaRecordedAnchor(t, noOcr);
+        QVERIFY(!unv.ok);
+        QCOMPARE(unv.reasonCode, QStringLiteral("OFFLINE_OCR_UNAVAILABLE"));
+
+        // Session-losing target stays blocked even with matching recorded geometry (R9)
+        wv::LocatorTarget quit;
+        quit.targetName = QStringLiteral("退出");
+        quit.recordedRect = QRect(40, 446, 230, 22);
+        liveText = QStringLiteral("退出(X)");
+        const wv::LocatorMatch dq = wv::LocatorChain::locateViaRecordedAnchor(quit, ctx);
+        QVERIFY(!dq.ok && dq.destructive);
+
+        // 2b. Recorded geometry fallback: needs visible content; child items need their parent popup open
+        wv::LocatorTarget top;
+        top.targetName = QStringLiteral("选择");
+        top.targetPath = QStringLiteral("顶部选项卡 > 选择");
+        top.recordedRect = QRect(323, 3, 41, 18);
+        drv.drawContent = false;
+        QVERIFY(!wv::LocatorChain::locateViaRecordedGeometry(top, ctx).ok); // blank background -> refuse
+        drv.drawContent = true;
+        const wv::LocatorMatch geoTop = wv::LocatorChain::locateViaRecordedGeometry(top, ctx);
+        QVERIFY2(geoTop.ok && !geoTop.verified, qPrintable(geoTop.detail));
+        QCOMPARE(geoTop.clickPoint, QRect(323, 3, 41, 18).center());
+        QVERIFY(geoTop.confidence < 0.7);
+        wv::LocatorTarget child;
+        child.targetName = QStringLiteral("拷贝");
+        child.targetPath = QStringLiteral("顶部选项卡 > 编辑 > 弹出菜单 > 拷贝");
+        child.recordedRect = QRect(70, 60, 120, 20);
+        drv.popupOpen = false;
+        QVERIFY(!wv::LocatorChain::locateViaRecordedGeometry(child, ctx).ok); // parent menu closed -> refuse
+        drv.popupOpen = true;
+        QVERIFY(wv::LocatorChain::locateViaRecordedGeometry(child, ctx).ok);
+        quit.targetPath = QStringLiteral("文件 > 退出");
+        QVERIFY(wv::LocatorChain::locateViaRecordedGeometry(quit, ctx).destructive);
+
+        // 3. Replay planner: backfill recorded geometry from discovered_ui_tree.json + honest quality gate
+        QTemporaryDir td;
+        QVERIFY(td.isValid());
+        QDir().mkpath(td.filePath(QStringLiteral("replay_bundle")));
+        {
+            QJsonArray chain{
+                QJsonObject{{"name", "编辑"}, {"full_path", "顶部选项卡 > 编辑"}, {"rect", QJsonArray{60, 4, 30, 18}}},
+                QJsonObject{{"name", "拷贝"}, {"full_path", "顶部选项卡 > 编辑 > 弹出菜单 > 拷贝"}, {"rect", QJsonArray{70, 60, 120, 20}}},
+            };
+            QJsonObject el{{"name", "拷贝"}, {"full_path", "顶部选项卡 > 编辑 > 弹出菜单 > 拷贝"},
+                           {"rect", QJsonArray{70, 60, 120, 20}}, {"navigation_chain", chain}};
+            QJsonObject hidden{{"name", "创建视频时间轴"}, {"full_path", "顶部选项卡 > 文字 > 创建视频时间轴"},
+                               {"rect", QJsonArray{480, 10735, 110, 22}}};
+            QFile tf(td.filePath(QStringLiteral("replay_bundle/discovered_ui_tree.json")));
+            QVERIFY(tf.open(QIODevice::WriteOnly));
+            tf.write(QJsonDocument(QJsonObject{{"elements", QJsonArray{el, hidden}}}).toJson());
+        }
+        auto mkCase = [](const QString &id, const QList<QPair<QString, QString>> &clicks) {
+            wv::TestCaseSpec tc;
+            tc.caseId = id;
+            tc.name = id;
+            tc.severity = wv::Severity::P1;
+            int sid = 1;
+            for (const auto &c : clicks) {
+                wv::StepSpec s;
+                s.id = QStringLiteral("s%1").arg(sid++);
+                s.action = QStringLiteral("click");
+                s.params = QJsonObject{{"target_name", c.first}, {"target_path", c.second}};
+                tc.steps.append(s);
+            }
+            return tc;
+        };
+        QList<wv::TestCaseSpec> cat{
+            mkCase(QStringLiteral("TC-UI-OK-1"), {{QStringLiteral("编辑"), QStringLiteral("顶部选项卡 > 编辑")},
+                                                  {QStringLiteral("拷贝"), QStringLiteral("顶部选项卡 > 编辑 > 弹出菜单 > 拷贝")}}),
+            mkCase(QStringLiteral("TC-UI-NOISE"), {{QStringLiteral("CtrhC"), QStringLiteral("顶部选项卡 > 编辑 > 弹出菜单 > CtrhC")}}),
+            mkCase(QStringLiteral("TC-UI-STATUS"), {{QStringLiteral("452.2k/0 字节"), QStringLiteral("452.2k/0 字节")}}),
+            mkCase(QStringLiteral("TC-UI-HIDDEN"), {{QStringLiteral("创建视频时间轴"), QStringLiteral("顶部选项卡 > 文字 > 创建视频时间轴")}}),
+        };
+        const int filled = wv::DynamicReplayPlanner::backfillRecordedRects(
+            cat, td.filePath(QStringLiteral("replay_bundle/discovered_ui_tree.json")));
+        QCOMPARE(filled, 3); // 编辑, 拷贝, 创建视频时间轴
+        QCOMPARE(cat[0].steps[1].params.value(QLatin1String("recorded_rect")).toArray(), (QJsonArray{70, 60, 120, 20}));
+        wv::DynamicReplayPlanStats ps;
+        ps.recordedRectsBackfilled = filled;
+        const QList<wv::TestCaseSpec> chosen = wv::DynamicReplayPlanner::selectForReplay(cat, 3500, &ps);
+        QCOMPARE(chosen.size(), 1);
+        QCOMPARE(chosen.first().caseId, QStringLiteral("TC-UI-OK-1"));
+        QCOMPARE(ps.catalogTotal, 4);
+        QCOMPARE(ps.excludedOcrNoise, 1);
+        QCOMPARE(ps.excludedStatusText, 1);
+        QCOMPARE(ps.excludedOffscreen, 1);
+        QCOMPARE(ps.recordedRectsBackfilled, 3);
+        QCOMPARE(ps.stepsWithRecordedRect, 2);
+        QVERIFY(wv::DynamicReplayPlanner::isNonActionableStatusText(QStringLiteral("66.67%")));
+        QVERIFY(!wv::DynamicReplayPlanner::isNonActionableStatusText(QStringLiteral("8 位/通道")));
+        QVERIFY(!wv::DynamicReplayPlanner::isNonActionableStatusText(QStringLiteral("3D")));
+    }
+
+    void test11_ExternalBrowserOcclusionClosedAndMainWindowRecovered() {
+        // Reproduces real Photoshop CS6 Help -> Resource launching Mozilla Firefox fullscreen on top
+        // of mainWindow under non-composited Xvfb: TestRunner must close the external Firefox window,
+        // re-activate mainWindow, record EXTERNAL_HELPER_WINDOW_CLOSED, and continue executing later cases!
+        QTemporaryDir td;
+        QVERIFY(td.isValid());
+        const QString scriptPath = td.filePath(QStringLiteral("mock_ps.sh"));
+        {
+            QFile sf(scriptPath);
+            QVERIFY(sf.open(QIODevice::WriteOnly));
+            sf.write("#!/bin/sh\nsleep 30\n");
+            sf.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        }
+
+        class BrowserOccludeDisplay final : public wv::IDisplayDriver {
+        public:
+            bool firefoxOpen = false;
+            int firefoxClosedCount = 0;
+            int clickSeq = 0;
+            quint64 mainId = 0xe00006;
+            quint64 ffId = 0xf00001;
+
+            QString driverName() const override { return QStringLiteral("mock_browser_occlude"); }
+            QStringList capabilities() const override {
+                return {QStringLiteral("display_capture"), QStringLiteral("window_match"),
+                        QStringLiteral("window_control"), QStringLiteral("window_ping"),
+                        QStringLiteral("pointer"), QStringLiteral("keyboard")};
+            }
+            bool start(int, int, QString *) override { return true; }
+            void stop() override {}
+            bool isRunning() const override { return true; }
+            QString displayName() const override { return QStringLiteral(":97"); }
+            QString xauthFile() const override { return {}; }
+            QList<wv::WindowInfo> listWindows() override {
+                QList<wv::WindowInfo> out;
+                wv::WindowInfo ps;
+                ps.windowId = mainId;
+                ps.pid = 0;
+                ps.title = QStringLiteral("Adobe Photoshop CS6 Extended");
+                ps.wmClass = QStringLiteral("photoshop.exe");
+                ps.geometry = QRect(0, 0, 1280, 800);
+                ps.supportsPing = true;
+                out.append(ps);
+                if (firefoxOpen) {
+                    wv::WindowInfo ff;
+                    ff.windowId = ffId;
+                    ff.pid = 9999;
+                    ff.title = QStringLiteral("Adobe Creative Cloud计划 — Mozilla Firefox");
+                    ff.wmClass = QStringLiteral("Navigator.firefox-esr");
+                    ff.geometry = QRect(0, 0, 1280, 800);
+                    ff.supportsPing = true;
+                    out.append(ff);
+                }
+                return out;
+            }
+            quint64 activeWindow() override { return firefoxOpen ? ffId : mainId; }
+            bool activateWindow(quint64) override { return true; }
+            bool closeWindow(quint64 wid) override {
+                if (wid == ffId) {
+                    firefoxOpen = false;
+                    ++firefoxClosedCount;
+                    return true;
+                }
+                return true;
+            }
+            bool pingWindow(quint64, int, int *ms) override { if (ms) *ms = 2; return true; }
+            QImage captureScreen() override { return captureWindow(firefoxOpen ? ffId : mainId); }
+            QImage captureWindow(quint64 wid) override {
+                QImage img(1280, 800, QImage::Format_RGB32);
+                if (wid == mainId && firefoxOpen) {
+                    // Under non-composited Xvfb, occluded main window captures pure black!
+                    img.fill(qRgb(0, 0, 0));
+                    return img;
+                }
+                img.fill(qRgb(58, 58, 58));
+                for (int y = 0; y < 80; ++y) {
+                    for (int x = 0; x < 240; ++x) {
+                        img.setPixel(x, y, qRgb((40 + clickSeq * 41 + x) % 255, (80 + y) % 255, 200));
+                    }
+                }
+                return img;
+            }
+            bool sendClick(int, int, int = 1) override {
+                ++clickSeq;
+                if (clickSeq == 1) {
+                    // Case 1 (Help -> Resource) spawns fullscreen Firefox!
+                    firefoxOpen = true;
+                }
+                return true;
+            }
+            bool sendKeySym(quint32) override { return true; }
+            void releaseAllKeys() override {}
+        };
+
+        BrowserOccludeDisplay *dispPtr = nullptr;
+        wv::TestRunner runner([&](const QString &) -> wv::IDisplayDriver * {
+            dispPtr = new BrowserOccludeDisplay();
+            return dispPtr;
+        });
+
+        auto mkSimpleClickCase = [](const QString &cid, const QString &nm) {
+            wv::TestCaseSpec tc;
+            tc.caseId = cid;
+            tc.name = nm;
+            tc.category = wv::CategoryId::Interaction;
+            tc.severity = wv::Severity::P1;
+            tc.source = wv::CaseSource::AiRuntimeExpanded;
+            tc.dependsOn = QStringList{QStringLiteral("BASE-02")};
+            tc.platforms = QStringList{QStringLiteral("WINE")};
+            tc.requiresCaps = QStringList{QStringLiteral("pointer"), QStringLiteral("display_capture")};
+            wv::StepSpec s1;
+            s1.id = QStringLiteral("s1");
+            s1.action = QStringLiteral("click");
+            s1.params = QJsonObject{{"id", "s1"}, {"action", "click"}, {"x", 100}, {"y", 15}, {"button", 1}};
+            wv::StepSpec s2;
+            s2.id = QStringLiteral("s2");
+            s2.action = QStringLiteral("assert_frame_not_blank");
+            s2.params = QJsonObject{{"id", "s2"}, {"action", "assert_frame_not_blank"}};
+            tc.steps = {s1, s2};
+            return tc;
+        };
+
+        wv::RunOptions opts;
+        opts.inputPath = scriptPath;
+        opts.profilesDir = QStringLiteral(WV_SOURCE_DIR "/profiles");
+        opts.reportBaseDir = td.filePath(QStringLiteral("rep"));
+        opts.explicitProfileId = QStringLiteral("PROFILE_MEDIA_GRAPHICS");
+        opts.intensity = wv::Intensity::High;
+        opts.aiEnabled = true;
+        opts.aiConfig.enabled = true;
+        opts.aiConfig.apiKey = QStringLiteral("sk-test");
+        opts.aiConfig.allowVisionInput = false;
+        opts.aiTransportFactory = []() { return std::make_shared<VisionRetryMockTransport>(); };
+        opts.enableAiDocAuthoring = false;
+        opts.deepUiCrawl = false;
+        opts.executeGeneratedDynamicCases = false;
+        opts.dynamicCatalogReplayMode = true;
+        opts.dynamicReplayCases = {
+            mkSimpleClickCase(QStringLiteral("TC-UI-HELP-1"), QStringLiteral("触发帮助打开外部浏览器")),
+            mkSimpleClickCase(QStringLiteral("TC-UI-NEXT-2"), QStringLiteral("后续用例应自动关闭浏览器并继续通过")),
+            mkSimpleClickCase(QStringLiteral("TC-UI-NEXT-3"), QStringLiteral("第三条用例同样通过")),
+        };
+        opts.stableWindowMsOverride = 100;
+        opts.readyTimeoutMsOverride = 5000;
+        opts.steadySampleMsOverride = 100;
+        opts.gracefulExitTimeoutMsOverride = 1000;
+        opts.disableProcessTelemetry = true;
+
+        const wv::RunOutcome out = runner.run(opts);
+        QVERIFY(dispPtr != nullptr);
+        QStringList dbg;
+        for (const auto &c : out.result.cases) {
+            dbg.append(QStringLiteral("%1:%2:%3(%4)").arg(c.caseId, wv::toString(c.status), c.reasonCode, c.detail.left(80)));
+        }
+        QVERIFY2(dispPtr->firefoxClosedCount >= 1,
+                 qPrintable(QStringLiteral("External Firefox window not closed! verdict=%1 (%2) cases=%3")
+                                .arg(wv::toString(out.result.summary.verdict), out.result.summary.verdictReason,
+                                     dbg.join(QStringLiteral(" | ")))));
+        QHash<QString, wv::CaseResult> byId;
+        for (const auto &c : out.result.cases) byId.insert(c.caseId, c);
+        QVERIFY2(byId.contains(QStringLiteral("TC-UI-NEXT-2")), "TC-UI-NEXT-2 missing");
+        QCOMPARE(wv::toString(byId[QStringLiteral("TC-UI-NEXT-2")].status), QStringLiteral("PASS"));
+        QCOMPARE(wv::toString(byId[QStringLiteral("TC-UI-NEXT-3")].status), QStringLiteral("PASS"));
+        QFile evf(out.reportDir + QStringLiteral("/events.jsonl"));
+        QVERIFY(evf.open(QIODevice::ReadOnly));
+        QVERIFY2(QString::fromUtf8(evf.readAll()).contains(QStringLiteral("EXTERNAL_HELPER_WINDOW_CLOSED")),
+                 "Expected EXTERNAL_HELPER_WINDOW_CLOSED audit event");
     }
 };
 
