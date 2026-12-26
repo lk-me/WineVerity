@@ -17,6 +17,10 @@ public:
     static bool isLoadingSplashFrame(const QImage &frame, const QString &ocrTextOverride = QString());
     static bool isLoginDialogWindow(const WindowInfo &w);
     static bool isOfficeRecoveryDialog(const WindowInfo &w);
+    // Distinguishes transient/modal/tool/export dialogs (e.g. "输出为OFD", "输出为PDF", "AI校对", "打印")
+    // from genuine full-size SDI sibling document windows (e.g. "工作簿2 - Excel", "文字文稿2 - WPS Office")
+    // so modal dialogs are cleanly dismissed rather than hijacking session.mainWindow!
+    static bool isLikelyModalOrUtilityDialog(const WindowInfo &candidate, const WindowInfo &primaryMain);
 
     // Ensures session.mainWindow still exists in display->listWindows(). If the initial
     // splash/launcher shell window was closed and replaced by a live successor main window

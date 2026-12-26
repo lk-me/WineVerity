@@ -19,6 +19,8 @@ struct WindowInfo {
     QRect geometry;
     bool supportsPing = false;
     bool supportsDelete = false;
+    quint64 transientFor = 0;
+    QString windowType; // e.g. "normal", "dialog", "utility", "splash", "toolbar"
 };
 
 struct PopupWindowInfo {

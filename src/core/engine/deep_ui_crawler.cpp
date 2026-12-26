@@ -428,13 +428,78 @@ QList<TestCaseSpec> DeepUiCrawler::authorCasesFromElements(const QList<Discovere
         siblingGroups[grpKey].append(i);
     }
 
+    // For persistent Ribbon/tabbed UIs (tabs that reveal in-window buttons rather than transient #32768 popups),
+    // clicking an ALREADY-ACTIVE top-level tab produces diff=0.0000. Prepend a different non-Backstage sibling tab
+    // ON THE SAME HORIZONTAL TAB ROW (never mixing document title-bar tabs 30px above the Ribbon!) so every
+    // top-level Ribbon tab test genuinely switches into that tab and yields an observable Ribbon redraw!
+    QList<UiNavStep> allTopTabs;
+    int inWindowRibbonChildren = 0;
+    for (const DiscoveredUiElement &e : elements) {
+        if (e.role == QLatin1String("tab_item") && e.depth == 1 && !isBackstageTabName(e.name)) {
+            const QList<UiNavStep> ch = ensureNavChain(e);
+            if (ch.size() == 1) allTopTabs.append(ch.first());
+        } else if (e.depth >= 2 && e.role != QLatin1String("menu_item")
+                   && !e.parentPath.contains(QStringLiteral("弹出菜单"))) {
+            ++inWindowRibbonChildren;
+        }
+    }
+    // Cluster top tabs by Y coordinate (|y1 - y2| <= 14px) and pick the dominant horizontal Ribbon tab row
+    QList<UiNavStep> topRibbonTabs;
+    for (const UiNavStep &cand : allTopTabs) {
+        QList<UiNavStep> cluster;
+        for (const UiNavStep &other : allTopTabs) {
+            if (!cand.lastRect.isValid() || !other.lastRect.isValid()
+                || std::abs(cand.lastRect.center().y() - other.lastRect.center().y()) <= 14) {
+                cluster.append(other);
+            }
+        }
+        if (cluster.size() > topRibbonTabs.size()) {
+            topRibbonTabs = cluster;
+        }
+    }
+    const bool isPersistentRibbonUi = (topRibbonTabs.size() >= 3 && inWindowRibbonChildren >= 3);
+    auto isCleanSwitchTabName = [](const QString &nm) -> bool {
+        const QString t = nm.trimmed();
+        if (t.size() < 2) return false;
+        // Prefer standard named tabs (any CJK char or standard English tab words) over OCR icon garble like "DAP"
+        for (const QChar &ch : t) {
+            if (ch.unicode() >= 0x4E00 && ch.unicode() <= 0x9FFF) return true;
+        }
+        return t.compare(QLatin1String("Home"), Qt::CaseInsensitive) == 0
+            || t.compare(QLatin1String("Insert"), Qt::CaseInsensitive) == 0
+            || t.compare(QLatin1String("View"), Qt::CaseInsensitive) == 0
+            || t.compare(QLatin1String("Review"), Qt::CaseInsensitive) == 0
+            || t.compare(QLatin1String("Layout"), Qt::CaseInsensitive) == 0
+            || t.compare(QLatin1String("Data"), Qt::CaseInsensitive) == 0;
+    };
+    auto ensureNavChainForCase = [&](const DiscoveredUiElement &el) -> QList<UiNavStep> {
+        QList<UiNavStep> ch = ensureNavChain(el);
+        if (isPersistentRibbonUi && ch.size() == 1 && el.role == QLatin1String("tab_item")
+            && !isBackstageTabName(el.name)) {
+            const int elCy = el.rect.isValid() ? el.rect.center().y() : -1;
+            const UiNavStep *bestSib = nullptr;
+            for (const UiNavStep &sib : topRibbonTabs) {
+                if (sib.name.trimmed().compare(el.name.trimmed(), Qt::CaseInsensitive) == 0) continue;
+                if (elCy >= 0 && sib.lastRect.isValid() && std::abs(sib.lastRect.center().y() - elCy) > 14) continue;
+                if (!bestSib || (isCleanSwitchTabName(sib.name) && !isCleanSwitchTabName(bestSib->name))) {
+                    bestSib = &sib;
+                    if (isCleanSwitchTabName(sib.name)) break;
+                }
+            }
+            if (bestSib) {
+                ch.prepend(*bestSib);
+            }
+        }
+        return ch;
+    };
+
     // Pass 1: Direct functional invocation for EVERY discovered visible button, tab, menu, and nested sub-item
     for (const DiscoveredUiElement &el : elements) {
         if (out.size() >= cap) break;
         const QString mod = moduleNameForElement(el);
         const CategoryId cat = categoryForElement(el);
         const QString dispPath = el.fullPath.isEmpty() ? el.name : el.fullPath;
-        const QList<UiNavStep> chain = ensureNavChain(el);
+        const QList<UiNavStep> chain = ensureNavChainForCase(el);
 
         QList<StepSpec> steps;
         int sid = 1;
@@ -465,7 +530,7 @@ QList<TestCaseSpec> DeepUiCrawler::authorCasesFromElements(const QList<Discovere
         if (out.size() >= cap) break;
         const QString mod = moduleNameForElement(el);
         const QString dispPath = el.fullPath.isEmpty() ? el.name : el.fullPath;
-        const QList<UiNavStep> chain = ensureNavChain(el);
+        const QList<UiNavStep> chain = ensureNavChainForCase(el);
 
         // 2a. Expand/dismiss or focus/restore roundtrip
         {
@@ -526,7 +591,7 @@ QList<TestCaseSpec> DeepUiCrawler::authorCasesFromElements(const QList<Discovere
         if (out.size() >= cap) break;
         const QString mod = moduleNameForElement(el);
         const QString dispPath = el.fullPath.isEmpty() ? el.name : el.fullPath;
-        const QList<UiNavStep> chain = ensureNavChain(el);
+        const QList<UiNavStep> chain = ensureNavChainForCase(el);
 
         // 3a. Repeated double-invoke stability & zero-ANR boundary
         {
@@ -589,7 +654,7 @@ QList<TestCaseSpec> DeepUiCrawler::authorCasesFromElements(const QList<Discovere
         if (out.size() >= cap) break;
         const QString mod = moduleNameForElement(el);
         const QString dispPath = el.fullPath.isEmpty() ? el.name : el.fullPath;
-        const QList<UiNavStep> chain = ensureNavChain(el);
+        const QList<UiNavStep> chain = ensureNavChainForCase(el);
 
         QList<StepSpec> steps;
         int sid = 1;
@@ -620,7 +685,7 @@ QList<TestCaseSpec> DeepUiCrawler::authorCasesFromElements(const QList<Discovere
         if (out.size() >= cap) break;
         const QString mod = moduleNameForElement(el);
         const QString dispPath = el.fullPath.isEmpty() ? el.name : el.fullPath;
-        const QList<UiNavStep> chain = ensureNavChain(el);
+        const QList<UiNavStep> chain = ensureNavChainForCase(el);
 
         QList<StepSpec> steps;
         int sid = 1;
@@ -820,12 +885,106 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
     QQueue<int> backstageTabQueue;
     QSet<QString> rootBaselineSigs;
 
+    // Detect if the initial root workspace is a multi-tab Ribbon UI (e.g. WPS / Microsoft Office) so
+    // depth-1 Ribbon-band buttons discovered on the initial tab automatically record their parent tab
+    // (e.g. "开始 > 样式") instead of becoming orphaned 1-step paths that break once another tab is active!
+    const QRect mainWinGeom = session.mainWindow.geometry;
+    UiNavStep defaultActiveRibbonTab;
+    bool hasDefaultRibbonTab = false;
+    int defaultTabBarBottom = 0;
+    int dominantTabRowY = -1;
+    {
+        QList<ControlNode> rootTopTabs;
+        for (const auto &w : rootTree.windows) {
+            for (const auto &c : w.controls) {
+                if (!c.isCatalogableUiNode()) continue;
+                if (c.role == QLatin1String("tab_item") && c.rect.isValid()) {
+                    const int relTop = mainWinGeom.isValid() ? (c.rect.top() - mainWinGeom.top()) : c.rect.top();
+                    if (relTop <= 150) {
+                        rootTopTabs.append(c);
+                    }
+                }
+            }
+        }
+        // Cluster top tabs by Y coordinate (|y1 - y2| <= 14px) to separate the true Ribbon tab bar
+        // from window title-bar document tabs sitting 30-40px above it (e.g. WPS "文字文稿 1" at y=90 vs tabs at y=130).
+        QList<ControlNode> bestRow;
+        for (const auto &cand : rootTopTabs) {
+            QList<ControlNode> cluster;
+            for (const auto &other : rootTopTabs) {
+                if (std::abs(cand.rect.center().y() - other.rect.center().y()) <= 14) {
+                    cluster.append(other);
+                }
+            }
+            if (cluster.size() > bestRow.size()) {
+                bestRow = cluster;
+            }
+        }
+        if (bestRow.size() >= 4) {
+            int ySum = 0;
+            for (const auto &t : bestRow) ySum += t.rect.center().y();
+            dominantTabRowY = ySum / bestRow.size();
+            rootTopTabs = bestRow;
+        }
+        // Only treat as persistent Ribbon UI when >= 3 top tabs exist AND there are Ribbon commands directly below them
+        int ribbonCommandsBelowTabs = 0;
+        int tabBottom = 0;
+        for (const auto &t : rootTopTabs) tabBottom = std::max(tabBottom, t.rect.bottom());
+        if (rootTopTabs.size() >= 3) {
+            for (const auto &w : rootTree.windows) {
+                for (const auto &c : w.controls) {
+                    if (!c.isCatalogableUiNode() || !c.rect.isValid()) continue;
+                    if (c.role == QLatin1String("tab_item") || c.role == QLatin1String("menu")) continue;
+                    const int relCy = mainWinGeom.isValid() ? (c.rect.center().y() - mainWinGeom.top()) : c.rect.center().y();
+                    if (c.rect.top() >= tabBottom - 4 && relCy <= 152) {
+                        ++ribbonCommandsBelowTabs;
+                    }
+                }
+            }
+        }
+        if (rootTopTabs.size() >= 3 && ribbonCommandsBelowTabs >= 3) {
+            const ControlNode *chosen = nullptr;
+            for (const auto &t : rootTopTabs) {
+                const QString nm = t.name.trimmed();
+                if (nm == QStringLiteral("开始") || nm.compare(QLatin1String("Home"), Qt::CaseInsensitive) == 0) {
+                    chosen = &t;
+                    break;
+                }
+            }
+            if (!chosen) {
+                for (const auto &t : rootTopTabs) {
+                    if (!isBackstageTabName(t.name)) {
+                        chosen = &t;
+                        break;
+                    }
+                }
+            }
+            if (chosen) {
+                defaultActiveRibbonTab.name = chosen->name.trimmed();
+                defaultActiveRibbonTab.role = chosen->role;
+                defaultActiveRibbonTab.className = chosen->className;
+                defaultActiveRibbonTab.fullPath = chosen->fullUiPath();
+                defaultActiveRibbonTab.lastRect = chosen->rect;
+                defaultTabBarBottom = tabBottom;
+                hasDefaultRibbonTab = true;
+            }
+        }
+    }
+
     auto registerSnapshotNodes = [&](const ControlTreeSnapshot &snap,
                                      const QString &parentPrefix,
                                      const QList<UiNavStep> &parentChain,
                                      int baseDepth,
                                      bool onlyNewlyRevealed) -> int {
         int addedCount = 0;
+        QList<PopupWindowInfo> genuinePopups;
+        if (display && display->supportsPopupObservation()) {
+            for (const PopupWindowInfo &pw : display->listOverrideRedirectPopups()) {
+                if (ControlTreeSnapshot::isLikelyPopupMenuWindow(pw, mainWinGeom)) {
+                    genuinePopups.append(pw);
+                }
+            }
+        }
         for (const auto &w : snap.windows) {
             for (const auto &c : w.controls) {
                 if (!c.isCatalogableUiNode()) continue;
@@ -839,6 +998,27 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
                     && c.rect.isValid() && c.rect.left() < 38 && c.rect.top() < 24 && c.rect.width() < 34) {
                     continue;
                 }
+                // Drop OCR text read from window title/document-tab bar well ABOVE the dominant Ribbon tab row
+                // (e.g. WPS "文字文稿 1" / "模板" at y=90 vs real Ribbon tabs at y=130).
+                if (c.sourceLayer == QLatin1String("ocr") && dominantTabRowY > 0
+                    && c.rect.isValid() && c.rect.center().y() < dominantTabRowY - 20) {
+                    continue;
+                }
+                // Drop OCR text read from passive guest/info banners or document canvas below the top Ribbon
+                // (y - winTop > 152) unless it belongs to a genuine open popup menu!
+                if (c.sourceLayer == QLatin1String("ocr") && c.rect.isValid() && mainWinGeom.isValid()
+                    && (c.rect.top() - mainWinGeom.top()) > 152) {
+                    bool insidePopup = (c.parentPath.trimmed() == QStringLiteral("弹出菜单"));
+                    if (!insidePopup) {
+                        for (const PopupWindowInfo &pw : genuinePopups) {
+                            if (pw.geometry.contains(c.rect.center())) {
+                                insidePopup = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!insidePopup) continue;
+                }
                 // Top-level Ribbon tabs live at depth 1; never nest them under another tab/dropdown
                 if (onlyNewlyRevealed
                     && (c.role == QLatin1String("tab_item")
@@ -846,7 +1026,20 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
                     continue;
                 }
                 QString effParent = c.parentPath.trimmed();
-                if (effParent.isEmpty()) {
+                QList<UiNavStep> effChain = parentChain;
+                int effDepth = baseDepth;
+                if (!onlyNewlyRevealed && effChain.isEmpty() && hasDefaultRibbonTab
+                    && c.role != QLatin1String("tab_item") && c.role != QLatin1String("menu")
+                    && c.rect.isValid() && c.rect.top() >= defaultTabBarBottom - 4
+                    && (!mainWinGeom.isValid() || (c.rect.center().y() - mainWinGeom.top()) <= 152)) {
+                    effChain.append(defaultActiveRibbonTab);
+                    if (effParent.isEmpty()) {
+                        effParent = defaultActiveRibbonTab.name;
+                    } else if (!effParent.startsWith(defaultActiveRibbonTab.name, Qt::CaseInsensitive)) {
+                        effParent = defaultActiveRibbonTab.name + QStringLiteral(" > ") + effParent;
+                    }
+                    effDepth = std::max(effDepth, 2);
+                } else if (effParent.isEmpty()) {
                     effParent = parentPrefix;
                 } else if (!parentPrefix.isEmpty()
                            && !effParent.startsWith(parentPrefix, Qt::CaseInsensitive)) {
@@ -875,10 +1068,10 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
                 el.fullPath = effFull;
                 el.shortcutHint = c.shortcutHint;
                 el.rect = c.rect;
-                el.depth = std::max(baseDepth, std::max(1, c.depth));
+                el.depth = std::max(effDepth, std::max(1, c.depth));
                 el.expandable = c.expandable || isExpandableRoleName(c.role);
 
-                el.navigationChain = parentChain;
+                el.navigationChain = effChain;
                 UiNavStep selfNav;
                 selfNav.name = el.name;
                 selfNav.role = el.role;
@@ -1113,6 +1306,22 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
             continue;
         }
 
+        // CRITICAL: If clicking a supposed top-level tab/menu (e.g. Quick-Access Save icon misread by OCR as
+        // "DAP") actually opened a modal dialog (e.g. "另存为", "打开文件", "输出为PDF"), DO NOT catalog the
+        // modal dialog's controls as children of that tab and immediately dismiss the modal dialog so it
+        // NEVER blocks subsequent Ribbon tab expansions!
+        const quint64 actAfterClick = display->activeWindow();
+        const bool openedModalDialog = (actAfterClick != 0 && session.mainWindow.windowId != 0
+                                        && actAfterClick != session.mainWindow.windowId);
+        if (openedModalDialog && isRibbonOrMenuTab(curCopy.role)) {
+            dismissTransientPopups(1);
+            currentActiveTabName.clear();
+            recorder.recordEvent(QStringLiteral("deep_crawl"), {}, {}, QStringLiteral("MODAL_DISMISSED_DURING_CRAWL"),
+                                 {}, QStringLiteral("Clicking '%1' opened modal window 0x%2; dismissed to keep Ribbon crawl clean")
+                                         .arg(curCopy.fullPath).arg(actAfterClick, 0, 16));
+            continue;
+        }
+
         // Guard against stumbling onto a login/sensitive popup
         const PrivacyCheckResult subPriv = PrivacyGuard::checkScreenContext(session.mainWindow.title, &liveSnap);
         if (!subPriv.safeToSend) {
@@ -1135,14 +1344,20 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
                                      .arg(curCopy.fullPath).arg(newlyFound).arg(res.elements.size()));
         }
 
-        // Dismiss transient dropdown/popup menus (including Win32 #32768 dropdown menus opened by clicking
-        // classic top menu bars like File/Edit/Image/Select!) or Backstage; keep regular Office Ribbon tabs active!
-        const bool popupOpened = display->supportsPopupObservation()
-                                 && !display->listOverrideRedirectPopups().isEmpty();
+        // Dismiss transient dropdown/popup menus, Backstage, OR any modal dialog opened by a Ribbon button!
+        bool popupOpened = false;
+        if (display->supportsPopupObservation()) {
+            for (const PopupWindowInfo &pw : display->listOverrideRedirectPopups()) {
+                if (ControlTreeSnapshot::isLikelyPopupMenuWindow(pw, session.mainWindow.geometry)) {
+                    popupOpened = true;
+                    break;
+                }
+            }
+        }
         if (isRibbonOrMenuTab(curCopy.role) && isBackstageTabName(curCopy.name)) {
             dismissTransientPopups(2);
             currentActiveTabName.clear();
-        } else if (popupOpened || !isRibbonOrMenuTab(curCopy.role)) {
+        } else if (openedModalDialog || popupOpened || !isRibbonOrMenuTab(curCopy.role)) {
             popupMightBeOpen = true;
             dismissTransientPopups(1);
         }

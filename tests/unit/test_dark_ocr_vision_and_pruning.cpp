@@ -1148,6 +1148,468 @@ private slots:
         QVERIFY2(QString::fromUtf8(evf.readAll()).contains(QStringLiteral("EXTERNAL_HELPER_WINDOW_CLOSED")),
                  "Expected EXTERNAL_HELPER_WINDOW_CLOSED audit event");
     }
+
+    void test14_ModalDialogDoesNotHijackMainWindow() {
+        // Universal regression for WPS "输出为OFD" / "输出为PDF" / Office "打印" modal dialogs:
+        // when a same-PID modal dialog (>= 500x360) occludes mainWindow under non-composited Xvfb,
+        // TestRunner MUST dismiss the modal dialog first and NEVER rebind mainWindow onto it!
+        QTemporaryDir td;
+        QVERIFY(td.isValid());
+        const QString scriptPath = td.filePath(QStringLiteral("mock_wps.sh"));
+        {
+            QFile sf(scriptPath);
+            QVERIFY(sf.open(QIODevice::WriteOnly));
+            sf.write("#!/bin/sh\nsleep 30\n");
+        }
+        QVERIFY(QFile::setPermissions(scriptPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+
+        class ModalOccludeDisplay : public wv::IDisplayDriver {
+        public:
+            bool running = false;
+            bool modalOpen = false;
+            int modalDismissCount = 0;
+            int clickSeq = 0;
+            int mainClicks = 0;
+            QString driverName() const override { return QStringLiteral("mock_modal_occlude"); }
+            QStringList capabilities() const override {
+                return {QStringLiteral("display_capture"), QStringLiteral("window_match"),
+                        QStringLiteral("pointer"), QStringLiteral("keyboard")};
+            }
+            QString displayName() const override { return QStringLiteral(":93"); }
+            QString xauthFile() const override { return {}; }
+            bool start(int, int, QString *) override { running = true; return true; }
+            void stop() override { running = false; }
+            bool isRunning() const override { return running; }
+            QList<wv::WindowInfo> listWindows() override {
+                wv::WindowInfo mainW;
+                mainW.windowId = 0x1000004;
+                mainW.pid = 2001;
+                mainW.title = QStringLiteral("文字文稿1 - WPS Office");
+                mainW.wmClass = QStringLiteral("wps.exe");
+                mainW.geometry = QRect(0, 0, 971, 607);
+                mainW.supportsDelete = true;
+                QList<wv::WindowInfo> out{mainW};
+                if (modalOpen) {
+                    wv::WindowInfo dlg;
+                    dlg.windowId = 0x120036e;
+                    dlg.pid = 2001;
+                    dlg.title = QStringLiteral("输出为OFD");
+                    dlg.wmClass = QStringLiteral("wps.exe");
+                    dlg.geometry = QRect(180, 100, 620, 420);
+                    dlg.supportsDelete = true;
+                    out.append(dlg);
+                }
+                return out;
+            }
+            quint64 activeWindow() override { return modalOpen ? 0x120036e : 0x1000004; }
+            bool activateWindow(quint64) override { return true; }
+            bool closeWindow(quint64 wid) override {
+                if (wid == 0x120036e) { modalOpen = false; ++modalDismissCount; return true; }
+                return true;
+            }
+            bool pingWindow(quint64, int, int *ms) override { if (ms) *ms = 1; return true; }
+            QImage captureWindow(quint64 wid) override {
+                // Under non-composited Xvfb, capturing occluded mainWindow returns blank black!
+                if (wid == 0x1000004 && modalOpen) {
+                    QImage blank(971, 607, QImage::Format_RGB32);
+                    blank.fill(Qt::black);
+                    return blank;
+                }
+                QImage img(wid == 0x120036e ? 620 : 971, wid == 0x120036e ? 420 : 607, QImage::Format_RGB32);
+                img.fill(qRgb(245, 245, 245));
+                for (int y = 0; y < 80; ++y) {
+                    for (int x = 0; x < 300; ++x) {
+                        img.setPixel(x, y, qRgb((40 + clickSeq * 37 + x) % 255, (70 + y) % 255, 190));
+                    }
+                }
+                return img;
+            }
+            QImage captureScreen() override { return captureWindow(modalOpen ? 0x120036e : 0x1000004); }
+            bool sendClick(int, int, int = 1) override {
+                ++clickSeq;
+                if (clickSeq == 1) {
+                    modalOpen = true;
+                } else if (!modalOpen) {
+                    ++mainClicks;
+                }
+                return true;
+            }
+            bool sendKeySym(quint32 ks) override {
+                if (ks == 0xff1b && modalOpen) { // Escape closes modal dialog
+                    modalOpen = false;
+                    ++modalDismissCount;
+                }
+                return true;
+            }
+            void releaseAllKeys() override {}
+        };
+
+        // Direct unit assertions on isLikelyModalOrUtilityDialog
+        wv::WindowInfo primaryMain;
+        primaryMain.windowId = 0x1000004;
+        primaryMain.title = QStringLiteral("文字文稿1 - WPS Office");
+        primaryMain.geometry = QRect(0, 0, 971, 607);
+
+        wv::WindowInfo ofdDlg;
+        ofdDlg.windowId = 0x120036e;
+        ofdDlg.title = QStringLiteral("输出为OFD");
+        ofdDlg.geometry = QRect(180, 100, 620, 420);
+        QVERIFY(wv::GuiLifecycle::isLikelyModalOrUtilityDialog(ofdDlg, primaryMain));
+
+        wv::WindowInfo sdiDoc;
+        sdiDoc.windowId = 0x1200999;
+        sdiDoc.title = QStringLiteral("文字文稿2 - WPS Office");
+        sdiDoc.geometry = QRect(10, 10, 971, 607);
+        QVERIFY(!wv::GuiLifecycle::isLikelyModalOrUtilityDialog(sdiDoc, primaryMain));
+
+        wv::WindowInfo transientDlg;
+        transientDlg.windowId = 0x1200aaa;
+        transientDlg.title = QStringLiteral("自定义窗口");
+        transientDlg.transientFor = primaryMain.windowId;
+        transientDlg.geometry = QRect(0, 0, 900, 600);
+        QVERIFY(wv::GuiLifecycle::isLikelyModalOrUtilityDialog(transientDlg, primaryMain));
+
+        ModalOccludeDisplay *dispPtr = nullptr;
+        wv::TestRunner runner([&](const QString &) -> wv::IDisplayDriver * {
+            dispPtr = new ModalOccludeDisplay();
+            return dispPtr;
+        });
+
+        auto mkClickCase = [](const QString &cid, const QString &nm) {
+            wv::TestCaseSpec tc;
+            tc.caseId = cid;
+            tc.name = nm;
+            tc.category = wv::CategoryId::Interaction;
+            tc.severity = wv::Severity::P1;
+            tc.source = wv::CaseSource::AiRuntimeExpanded;
+            tc.dependsOn = QStringList{QStringLiteral("BASE-02")};
+            tc.platforms = QStringList{QStringLiteral("WINE")};
+            tc.requiresCaps = QStringList{QStringLiteral("pointer"), QStringLiteral("display_capture")};
+            wv::StepSpec s1;
+            s1.id = QStringLiteral("s1");
+            s1.action = QStringLiteral("click");
+            s1.params = QJsonObject{{"id", "s1"}, {"action", "click"}, {"x", 120}, {"y", 30}, {"button", 1}};
+            wv::StepSpec s2;
+            s2.id = QStringLiteral("s2");
+            s2.action = QStringLiteral("assert_frame_not_blank");
+            s2.params = QJsonObject{{"id", "s2"}, {"action", "assert_frame_not_blank"}};
+            tc.steps = {s1, s2};
+            return tc;
+        };
+
+        wv::RunOptions opts;
+        opts.inputPath = scriptPath;
+        opts.profilesDir = QStringLiteral(WV_SOURCE_DIR "/profiles");
+        opts.reportBaseDir = td.filePath(QStringLiteral("rep"));
+        opts.explicitProfileId = QStringLiteral("PROFILE_OFFICE");
+        opts.intensity = wv::Intensity::High;
+        opts.aiEnabled = true;
+        opts.aiConfig.enabled = true;
+        opts.aiConfig.apiKey = QStringLiteral("sk-test");
+        opts.aiConfig.allowVisionInput = false;
+        opts.aiTransportFactory = []() { return std::make_shared<VisionRetryMockTransport>(); };
+        opts.enableAiDocAuthoring = false;
+        opts.deepUiCrawl = false;
+        opts.executeGeneratedDynamicCases = false;
+        opts.dynamicCatalogReplayMode = true;
+        opts.dynamicReplayCases = {
+            mkClickCase(QStringLiteral("TC-UI-OFD-1"), QStringLiteral("打开输出为OFD对话框")),
+            mkClickCase(QStringLiteral("TC-UI-OFD-2"), QStringLiteral("对话框应被先关闭而非顶替主窗口")),
+            mkClickCase(QStringLiteral("TC-UI-OFD-3"), QStringLiteral("继续在原主窗口通过")),
+        };
+        opts.stableWindowMsOverride = 100;
+        opts.readyTimeoutMsOverride = 5000;
+        opts.steadySampleMsOverride = 100;
+        opts.gracefulExitTimeoutMsOverride = 1000;
+        opts.disableProcessTelemetry = true;
+
+        const wv::RunOutcome out = runner.run(opts);
+        QVERIFY(dispPtr != nullptr);
+        QVERIFY2(dispPtr->modalDismissCount >= 1, "Modal dialog '输出为OFD' was not dismissed before next case!");
+        QVERIFY2(dispPtr->mainClicks >= 2, qPrintable(QStringLiteral("Expected >=2 clicks on mainWindow, got %1").arg(dispPtr->mainClicks)));
+        QHash<QString, wv::CaseResult> byId;
+        for (const auto &c : out.result.cases) byId.insert(c.caseId, c);
+        QCOMPARE(wv::toString(byId[QStringLiteral("TC-UI-OFD-2")].status), QStringLiteral("PASS"));
+        QCOMPARE(wv::toString(byId[QStringLiteral("TC-UI-OFD-3")].status), QStringLiteral("PASS"));
+        QFile evf(out.reportDir + QStringLiteral("/events.jsonl"));
+        QVERIFY(evf.open(QIODevice::ReadOnly));
+        const QString evTxt = QString::fromUtf8(evf.readAll());
+        QVERIFY2(evTxt.contains(QStringLiteral("STATE_RESET_MODAL_DISMISSED")), "Missing STATE_RESET_MODAL_DISMISSED");
+        QVERIFY2(!evTxt.contains(QStringLiteral("输出为OFD' (0x120036e); rebound")),
+                 "Modal dialog '输出为OFD' MUST NOT hijack session.mainWindow via WINDOW_REBOUND!");
+    }
+
+    void test15_PopupMenuFilterAndNonInteractiveContainerFilter() {
+        const QRect mainGeom(0, 0, 971, 607);
+
+        // Full-window WPS/Qt override-redirect overlay container (>=70% of mainWindow) MUST be rejected
+        wv::PopupWindowInfo fullOverlay;
+        fullOverlay.windowId = 0x3001;
+        fullOverlay.geometry = QRect(0, 0, 971, 607);
+        fullOverlay.windowType = QStringLiteral("unknown");
+        QVERIFY(!wv::ControlTreeSnapshot::isLikelyPopupMenuWindow(fullOverlay, mainGeom));
+
+        // Tooltip & notification popups MUST be rejected
+        wv::PopupWindowInfo tip;
+        tip.windowId = 0x3002;
+        tip.geometry = QRect(200, 120, 160, 40);
+        tip.windowType = QStringLiteral("tooltip");
+        QVERIFY(!wv::ControlTreeSnapshot::isLikelyPopupMenuWindow(tip, mainGeom));
+
+        // Genuine Win32 #32768 dropdown menu MUST be accepted
+        wv::PopupWindowInfo realMenu;
+        realMenu.windowId = 0x3003;
+        realMenu.geometry = QRect(40, 28, 220, 320);
+        realMenu.windowType = QStringLiteral("popup_menu");
+        QVERIFY(wv::ControlTreeSnapshot::isLikelyPopupMenuWindow(realMenu, mainGeom));
+
+        // Pure layout containers & document canvas HWNDs MUST NOT be catalogable UI buttons
+        auto mkCtrl = [](const QString &nm, const QString &cls, const QString &role) {
+            wv::ControlNode c;
+            c.name = nm;
+            c.className = cls;
+            c.role = role;
+            c.rect = QRect(10, 10, 200, 40);
+            c.visible = true;
+            c.enabled = true;
+            return c;
+        };
+        QVERIFY(!mkCtrl(QStringLiteral("DocView"), QStringLiteral("DocView"), QStringLiteral("control")).isCatalogableUiNode());
+        QVERIFY(!mkCtrl(QStringLiteral("MsoDockTop"), QStringLiteral("MsoCommandBarDock"), QStringLiteral("control")).isCatalogableUiNode());
+        QVERIFY(!mkCtrl(QStringLiteral("MsoDockBottom"), QStringLiteral("MsoCommandBarDock"), QStringLiteral("control")).isCatalogableUiNode());
+        QVERIFY(!mkCtrl(QStringLiteral("文字文稿6 * - WPS 文字"), QStringLiteral("OpusApp"), QStringLiteral("control")).isCatalogableUiNode());
+        QVERIFY(mkCtrl(QStringLiteral("表格"), QStringLiteral("NetUIButton"), QStringLiteral("push_button")).isCatalogableUiNode());
+        QVERIFY(mkCtrl(QStringLiteral("插入"), QStringLiteral("NetUIRibbonTab"), QStringLiteral("tab_item")).isCatalogableUiNode());
+    }
+
+    void test16_RecordedGeometrySupportsInWindowRibbonAndKeepsPopupGuard() {
+        class RibbonGeoMockDisplay : public wv::IDisplayDriver {
+        public:
+            QImage screen;
+            QList<wv::PopupWindowInfo> popups;
+            QString driverName() const override { return QStringLiteral("ribbon_geo_mock"); }
+            QStringList capabilities() const override { return {}; }
+            QString displayName() const override { return {}; }
+            QString xauthFile() const override { return {}; }
+            bool start(int, int, QString *) override { return true; }
+            void stop() override {}
+            bool isRunning() const override { return true; }
+            QList<wv::WindowInfo> listWindows() override { return {}; }
+            QImage captureWindow(quint64) override { return screen; }
+            QImage captureScreen() override { return screen; }
+            bool pingWindow(quint64, int, int *) override { return true; }
+            bool closeWindow(quint64) override { return true; }
+            bool activateWindow(quint64) override { return true; }
+            bool sendKeySym(quint32) override { return true; }
+            bool sendClick(int, int, int = 1) override { return true; }
+            void releaseAllKeys() override {}
+            bool supportsPopupObservation() const override { return true; }
+            QList<wv::PopupWindowInfo> listOverrideRedirectPopups() override { return popups; }
+        };
+
+        RibbonGeoMockDisplay disp;
+        disp.screen = QImage(1000, 700, QImage::Format_RGB32);
+        disp.screen.fill(qRgb(240, 240, 240));
+        // Paint crisp high-contrast button glyphs at (220, 150) [in-window Ribbon] and (80, 310) [dropdown menu]
+        for (int y = 140; y < 176; ++y) {
+            for (int x = 200; x < 260; ++x) {
+                disp.screen.setPixel(x, y, ((x + y) % 2 == 0) ? qRgb(20, 20, 20) : qRgb(245, 245, 245));
+            }
+        }
+        for (int y = 295; y < 325; ++y) {
+            for (int x = 50; x < 180; ++x) {
+                disp.screen.setPixel(x, y, ((x + y) % 2 == 0) ? qRgb(20, 20, 20) : qRgb(245, 245, 245));
+            }
+        }
+
+        wv::LocatorContext ctx;
+        ctx.display = &disp;
+        ctx.windowId = 0x100;
+        ctx.windowGeometry = QRect(0, 0, 971, 607);
+
+        // 1) In-window Ribbon child button ("插入 > 表格", push_button at y=158 <= 245) MUST succeed WITHOUT popup!
+        wv::LocatorTarget ribbonBtn;
+        ribbonBtn.targetName = QStringLiteral("表格");
+        ribbonBtn.targetRole = QStringLiteral("push_button");
+        ribbonBtn.targetPath = QStringLiteral("插入 > 表格");
+        ribbonBtn.recordedRect = QRect(200, 140, 60, 36);
+        const wv::LocatorMatch mRibbon = wv::LocatorChain::locateViaRecordedGeometry(ribbonBtn, ctx);
+        QVERIFY2(mRibbon.ok, qPrintable(mRibbon.detail));
+        QCOMPARE(mRibbon.clickPoint, ribbonBtn.recordedRect.center());
+
+        // 2) Classic popup menu child ("文件 > 新建", menu_item) MUST STILL be rejected when no popup is open!
+        wv::LocatorTarget menuItem;
+        menuItem.targetName = QStringLiteral("新建");
+        menuItem.targetRole = QStringLiteral("menu_item");
+        menuItem.targetPath = QStringLiteral("文件 > 新建");
+        menuItem.recordedRect = QRect(50, 295, 130, 30);
+        const wv::LocatorMatch mNoPopup = wv::LocatorChain::locateViaRecordedGeometry(menuItem, ctx);
+        QVERIFY(!mNoPopup.ok);
+
+        // 3) Full-window overlay container MUST NOT spoof a popup menu for menuItem!
+        wv::PopupWindowInfo fakeOverlay;
+        fakeOverlay.windowId = 0x7001;
+        fakeOverlay.geometry = QRect(0, 0, 971, 607);
+        disp.popups = {fakeOverlay};
+        const wv::LocatorMatch mFakePopup = wv::LocatorChain::locateViaRecordedGeometry(menuItem, ctx);
+        QVERIFY(!mFakePopup.ok);
+
+        // 4) Genuine bounded dropdown popup covering menuItem MUST succeed!
+        wv::PopupWindowInfo realPopup;
+        realPopup.windowId = 0x7002;
+        realPopup.geometry = QRect(40, 28, 220, 340);
+        realPopup.windowType = QStringLiteral("popup_menu");
+        disp.popups = {realPopup};
+        const wv::LocatorMatch mRealPopup = wv::LocatorChain::locateViaRecordedGeometry(menuItem, ctx);
+        QVERIFY2(mRealPopup.ok, qPrintable(mRealPopup.detail));
+    }
+
+    void test17_PersistentRibbonTabAuthoringPrependsSiblingSwitch() {
+        const wv::ActionRegistry reg = wv::ActionRegistry::loadForProfilesDir(QStringLiteral(WV_SOURCE_DIR "/profiles"));
+
+        // Persistent Ribbon UI: 3 top tabs + >= 3 in-window Ribbon children
+        QList<wv::DiscoveredUiElement> ribbonEls;
+        auto mkTab = [](const QString &nm, int x) {
+            wv::DiscoveredUiElement e;
+            e.name = nm;
+            e.role = QStringLiteral("tab_item");
+            e.depth = 1;
+            e.fullPath = QStringLiteral("顶部选项卡 > ") + nm;
+            e.rect = QRect(x, 40, 56, 24);
+            wv::UiNavStep ns;
+            ns.name = nm;
+            ns.role = e.role;
+            ns.fullPath = e.fullPath;
+            ns.lastRect = e.rect;
+            e.navigationChain = {ns};
+            return e;
+        };
+        auto mkBtn = [&](const QString &tab, const QString &nm, int x) {
+            wv::DiscoveredUiElement e;
+            e.name = nm;
+            e.role = QStringLiteral("push_button");
+            e.depth = 2;
+            e.parentPath = tab;
+            e.fullPath = tab + QStringLiteral(" > ") + nm;
+            e.rect = QRect(x, 120, 56, 30);
+            wv::UiNavStep p;
+            p.name = tab;
+            p.role = QStringLiteral("tab_item");
+            p.fullPath = QStringLiteral("顶部选项卡 > ") + tab;
+            p.lastRect = QRect(60, 40, 56, 24);
+            wv::UiNavStep c;
+            c.name = nm;
+            c.role = e.role;
+            c.fullPath = e.fullPath;
+            c.lastRect = e.rect;
+            e.navigationChain = {p, c};
+            return e;
+        };
+        ribbonEls = {
+            mkTab(QStringLiteral("开始"), 60),
+            mkTab(QStringLiteral("插入"), 130),
+            mkTab(QStringLiteral("视图"), 200),
+            mkBtn(QStringLiteral("开始"), QStringLiteral("字体"), 60),
+            mkBtn(QStringLiteral("插入"), QStringLiteral("表格"), 130),
+            mkBtn(QStringLiteral("视图"), QStringLiteral("标尺"), 200),
+        };
+
+        const QList<wv::TestCaseSpec> ribbonCases = wv::DeepUiCrawler::authorCasesFromElements(
+            ribbonEls, QStringLiteral("WINE"), reg, {}, 50, false, nullptr);
+        QVERIFY(!ribbonCases.isEmpty());
+        // The INV case for tab "开始" MUST click a sibling tab first ("插入") then "开始" so it always switches!
+        const wv::TestCaseSpec &homeTabCase = ribbonCases.first();
+        QVERIFY2(homeTabCase.steps.size() >= 3, "Expected sibling-switch click + target tab click + assert");
+        QCOMPARE(homeTabCase.steps[0].action, QStringLiteral("click"));
+        QCOMPARE(homeTabCase.steps[0].params.value(QLatin1String("target_name")).toString(), QStringLiteral("插入"));
+        QCOMPARE(homeTabCase.steps[1].action, QStringLiteral("click"));
+        QCOMPARE(homeTabCase.steps[1].params.value(QLatin1String("target_name")).toString(), QStringLiteral("开始"));
+
+        // Classic dropdown menu UI (Photoshop: menu_item children only): top menu INV MUST remain 1-click!
+        QList<wv::DiscoveredUiElement> classicEls = {
+            mkTab(QStringLiteral("文件"), 40),
+            mkTab(QStringLiteral("编辑"), 100),
+            mkTab(QStringLiteral("图像"), 160),
+        };
+        for (int i = 0; i < 3; ++i) {
+            wv::DiscoveredUiElement mi = mkBtn(QStringLiteral("编辑"), QStringLiteral("菜单项%1").arg(i), 100);
+            mi.role = QStringLiteral("menu_item");
+            mi.parentPath = QStringLiteral("编辑 > 弹出菜单");
+            classicEls.append(mi);
+        }
+        const QList<wv::TestCaseSpec> classicCases = wv::DeepUiCrawler::authorCasesFromElements(
+            classicEls, QStringLiteral("WINE"), reg, {}, 50, false, nullptr);
+        QVERIFY(classicCases.size() >= 2);
+        const wv::TestCaseSpec &editMenuCase = classicCases[1];
+        QCOMPARE(editMenuCase.steps[0].action, QStringLiteral("click"));
+        QCOMPARE(editMenuCase.steps[0].params.value(QLatin1String("target_name")).toString(), QStringLiteral("编辑"));
+        QCOMPARE(editMenuCase.steps[1].action, QStringLiteral("assert_frame_not_blank"));
+    }
+
+    void test18_RibbonTabRowClusteringSkipsTitleBarAndAsciiIconNoise() {
+        const wv::ActionRegistry reg = wv::ActionRegistry::loadForProfilesDir(QStringLiteral(WV_SOURCE_DIR "/profiles"));
+        auto mkTab = [](const QString &nm, int x, int y) {
+            wv::DiscoveredUiElement e;
+            e.name = nm;
+            e.role = QStringLiteral("tab_item");
+            e.depth = 1;
+            e.fullPath = QStringLiteral("顶部选项卡 > ") + nm;
+            e.rect = QRect(x, y, 40, 16);
+            wv::UiNavStep ns;
+            ns.name = nm;
+            ns.role = e.role;
+            ns.fullPath = e.fullPath;
+            ns.lastRect = e.rect;
+            e.navigationChain = {ns};
+            return e;
+        };
+        auto mkBtn = [](const QString &tab, const QString &nm, int x) {
+            wv::DiscoveredUiElement e;
+            e.name = nm;
+            e.role = QStringLiteral("push_button");
+            e.depth = 2;
+            e.parentPath = tab;
+            e.fullPath = tab + QStringLiteral(" > ") + nm;
+            e.rect = QRect(x, 180, 48, 28);
+            wv::UiNavStep p;
+            p.name = tab;
+            p.role = QStringLiteral("tab_item");
+            p.fullPath = QStringLiteral("顶部选项卡 > ") + tab;
+            p.lastRect = QRect(616, 130, 40, 16);
+            wv::UiNavStep c;
+            c.name = nm;
+            c.role = e.role;
+            c.fullPath = e.fullPath;
+            c.lastRect = e.rect;
+            e.navigationChain = {p, c};
+            return e;
+        };
+        // Exact WPS layout: document tab "文字" at y=94, icon garble "DAP" at y=130, real tabs 开始/插入/视图 at y=130
+        QList<wv::DiscoveredUiElement> els = {
+            mkTab(QStringLiteral("文字"), 568, 94),
+            mkTab(QStringLiteral("DAP"), 431, 130),
+            mkTab(QStringLiteral("开始"), 616, 130),
+            mkTab(QStringLiteral("插入"), 654, 130),
+            mkTab(QStringLiteral("视图"), 806, 130),
+            mkBtn(QStringLiteral("开始"), QStringLiteral("字体"), 616),
+            mkBtn(QStringLiteral("插入"), QStringLiteral("表格"), 654),
+            mkBtn(QStringLiteral("视图"), QStringLiteral("标尺"), 806),
+        };
+        const QList<wv::TestCaseSpec> cases = wv::DeepUiCrawler::authorCasesFromElements(
+            els, QStringLiteral("WINE"), reg, {}, 50, false, nullptr);
+        // Find INV case for "开始": its sibling pre-click MUST be "插入" (same y=130 row, clean CJK), NOT "文字"(y=94) or "DAP"!
+        bool checkedHome = false;
+        for (const auto &tc : cases) {
+            if (tc.name.contains(QStringLiteral("顶部选项卡 > 开始 (tab_item)"))) {
+                QVERIFY(tc.steps.size() >= 3);
+                QCOMPARE(tc.steps[0].params.value(QLatin1String("target_name")).toString(), QStringLiteral("插入"));
+                QCOMPARE(tc.steps[1].params.value(QLatin1String("target_name")).toString(), QStringLiteral("开始"));
+                checkedHome = true;
+                break;
+            }
+        }
+        QVERIFY2(checkedHome, "Missing INV case for '开始'");
+    }
 };
 
 QTEST_MAIN(TestDarkOcrVisionAndPruning)

@@ -762,10 +762,17 @@ LocatorMatch LocatorChain::locateViaOfflineOcr(const LocatorTarget &target, cons
             }
         }
     }
-    // 2. Otherwise run fresh OCR on live frame (using captureScreen when override-redirect popups are open!)
+    // 2. Otherwise run fresh OCR on live frame (using captureScreen when genuine override-redirect popups are open!)
     if (ocrNodes.isEmpty() && ctx.display && ctx.windowId != 0) {
-        const bool hasOpenPopups = ctx.display->supportsPopupObservation()
-                                   && !ctx.display->listOverrideRedirectPopups().isEmpty();
+        bool hasOpenPopups = false;
+        if (ctx.display->supportsPopupObservation()) {
+            for (const PopupWindowInfo &p : ctx.display->listOverrideRedirectPopups()) {
+                if (ControlTreeSnapshot::isLikelyPopupMenuWindow(p, ctx.windowGeometry)) {
+                    hasOpenPopups = true;
+                    break;
+                }
+            }
+        }
         QImage frame = hasOpenPopups ? ctx.display->captureScreen() : QImage();
         QPoint frameOrigin = QPoint(0, 0);
         if (frame.isNull()) {
@@ -868,10 +875,17 @@ LocatorMatch LocatorChain::locateViaVisionSom(const LocatorTarget &target, const
         return m;
     }
 
-    // CRITICAL: When override-redirect dropdown/popup menus (#32768 / owner-drawn Ribbon galleries) are open,
+    // CRITICAL: When genuine override-redirect dropdown/popup menus (#32768 / owner-drawn Ribbon galleries) are open,
     // captureScreen() includes the floating popup overlay whereas captureWindow(mainWindow) is completely blind to it!
-    const bool hasOpenPopups = ctx.display->supportsPopupObservation()
-                               && !ctx.display->listOverrideRedirectPopups().isEmpty();
+    bool hasOpenPopups = false;
+    if (ctx.display->supportsPopupObservation()) {
+        for (const PopupWindowInfo &p : ctx.display->listOverrideRedirectPopups()) {
+            if (ControlTreeSnapshot::isLikelyPopupMenuWindow(p, ctx.windowGeometry)) {
+                hasOpenPopups = true;
+                break;
+            }
+        }
+    }
     QImage frame = hasOpenPopups ? ctx.display->captureScreen() : QImage();
     QPoint frameOrigin = QPoint(0, 0);
     QRect frameGeom;
@@ -1159,12 +1173,20 @@ LocatorMatch LocatorChain::locate(const LocatorTarget &target, const LocatorCont
         const QString parentSeg = segs.size() >= 2 ? segs.first() : QString();
         const QString leafSeg = segs.size() >= 2 ? segs.last() : QString();
         if (!parentSeg.isEmpty() && !leafSeg.isEmpty() && parentSeg.compare(leafSeg, Qt::CaseInsensitive) != 0) {
-            // Dismiss any leftover override-redirect popup from an earlier step so clicking parentSeg
+            // Dismiss any leftover genuine override-redirect popup from an earlier step so clicking parentSeg
             // opens the requested top menu cleanly instead of toggling/colliding with a stale menu.
-            if (ctx.display->supportsPopupObservation()
-                && !ctx.display->listOverrideRedirectPopups().isEmpty()) {
-                (void)ctx.display->sendKeyCombo({QStringLiteral("Escape")}, ctx.windowId, ctx.cancelFlag);
-                QThread::msleep(160);
+            if (ctx.display->supportsPopupObservation()) {
+                bool hasMenuPopup = false;
+                for (const PopupWindowInfo &p : ctx.display->listOverrideRedirectPopups()) {
+                    if (ControlTreeSnapshot::isLikelyPopupMenuWindow(p, ctx.windowGeometry)) {
+                        hasMenuPopup = true;
+                        break;
+                    }
+                }
+                if (hasMenuPopup) {
+                    (void)ctx.display->sendKeyCombo({QStringLiteral("Escape")}, ctx.windowId, ctx.cancelFlag);
+                    QThread::msleep(160);
+                }
             }
 
             const QStringList parentCandidates = bilingualMenuAliases(parentSeg);
@@ -1316,7 +1338,7 @@ LocatorMatch LocatorChain::locateViaRecordedAnchor(const LocatorTarget &target, 
         m.detail = QStringLiteral("Screen capture unavailable for recorded anchor verification");
         return m;
     }
-    const QRect region = target.recordedRect.adjusted(-6, -3, 6, 3).intersected(screen.rect());
+    const QRect region = target.recordedRect.adjusted(-10, -5, 10, 5).intersected(screen.rect());
     if (region.width() < 8 || region.height() < 8
         || !screen.rect().contains(target.recordedRect.center())) {
         m.reasonCode = QStringLiteral("CLICK_TARGET_NOT_FOUND");
@@ -1405,14 +1427,31 @@ LocatorMatch LocatorChain::locateViaRecordedGeometry(const LocatorTarget &target
                        .arg(wanted).arg(blank.lumaStdDev, 0, 'f', 1);
         return m;
     }
-    // Sub-menu items are only valid while their parent popup is open on screen.
+    // Popup-menu items (classic Win32 #32768 dropdowns or sub-menus below the Ribbon) are only valid while
+    // a genuine override-redirect popup menu covers the recorded point.
+    // In-window Ribbon/Tab commands (e.g. WPS/Office "插入 > 表格" rendered inside mainWindow's top Ribbon band)
+    // do NOT open an override-redirect popup — verify they sit inside mainWindow's Ribbon band instead!
     const bool isChildItem = cleanPath.contains(QLatin1Char('>'));
-    if (isChildItem && ctx.display->supportsPopupObservation()) {
-        bool covered = false;
+    const bool inMainRibbonBand = ctx.windowGeometry.isValid()
+        && ctx.windowGeometry.contains(center)
+        && (center.y() - ctx.windowGeometry.top()) <= 245;
+    const bool rawPathIsPopup = target.targetPath.contains(QStringLiteral("弹出菜单"))
+        || target.targetPath.contains(QStringLiteral("下拉菜单"))
+        || target.targetPath.contains(QStringLiteral("子菜单"))
+        || target.targetPath.contains(QLatin1String("popup menu"), Qt::CaseInsensitive)
+        || target.targetPath.contains(QLatin1String("dropdown"), Qt::CaseInsensitive)
+        || target.targetPath.contains(QLatin1String("submenu"), Qt::CaseInsensitive);
+    const bool requiresOpenPopup = isChildItem
+        && (target.targetRole == QLatin1String("menu_item") || rawPathIsPopup || !inMainRibbonBand);
+    bool coveredByPopup = false;
+    if (requiresOpenPopup && ctx.display->supportsPopupObservation()) {
         for (const PopupWindowInfo &p : ctx.display->listOverrideRedirectPopups()) {
-            if (p.geometry.contains(center)) { covered = true; break; }
+            if (ControlTreeSnapshot::isLikelyPopupMenuWindow(p, ctx.windowGeometry) && p.geometry.contains(center)) {
+                coveredByPopup = true;
+                break;
+            }
         }
-        if (!covered) {
+        if (!coveredByPopup) {
             m.reasonCode = QStringLiteral("CLICK_TARGET_NOT_FOUND");
             m.detail = QStringLiteral("Parent menu of '%1' is not open: no popup covers recorded point (%2,%3)")
                            .arg(cleanPath).arg(center.x()).arg(center.y());
@@ -1428,7 +1467,9 @@ LocatorMatch LocatorChain::locateViaRecordedGeometry(const LocatorTarget &target
     m.matchedControl.rect = target.recordedRect;
     m.detail = QStringLiteral("Located via Phase-1 recorded geometry at (%1,%2) (content present, lumaStdDev=%3%4); text not OCR-verified")
                    .arg(center.x()).arg(center.y()).arg(blank.lumaStdDev, 0, 'f', 1)
-                   .arg(isChildItem ? QStringLiteral(", parent popup open") : QString());
+                   .arg(coveredByPopup
+                            ? QStringLiteral(", parent popup open")
+                            : (isChildItem && inMainRibbonBand ? QStringLiteral(", in-window ribbon band") : QString()));
     return m;
 }
 

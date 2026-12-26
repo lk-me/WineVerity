@@ -38,6 +38,7 @@ struct WindowCandidateEval {
     bool meetsSize = false;
     bool ownedByTask = false;
     bool notAux = true;
+    bool notModal = true;
     qint64 area = 0;
 
     bool isBetterThan(const WindowCandidateEval &other) const {
@@ -47,6 +48,7 @@ struct WindowCandidateEval {
         const bool okB = other.nonBlank && other.meetsSize;
         if (okA != okB) return okA;
         if (nonBlank != other.nonBlank) return nonBlank;
+        if (notModal != other.notModal) return notModal;
         if (notAux != other.notAux) return notAux;
         if (ownedByTask != other.ownedByTask) return ownedByTask;
         return area > other.area;
@@ -63,7 +65,8 @@ WindowCandidateEval selectBestWindowCandidate(const QList<WindowInfo> &wins,
                                               int minHeight,
                                               bool excludeSplash,
                                               bool *sawSplashOut,
-                                              bool *hadBlankOnlyOut) {
+                                              bool *hadBlankOnlyOut,
+                                              const WindowInfo *primaryRef = nullptr) {
     WindowCandidateEval best;
     bool anyNonBlank = false;
     bool anyCandidate = false;
@@ -87,6 +90,7 @@ WindowCandidateEval selectBestWindowCandidate(const QList<WindowInfo> &wins,
         cur.meetsSize = (w.geometry.width() >= minWidth && w.geometry.height() >= minHeight);
         cur.ownedByTask = (w.pid > 0 && bizPids.contains(w.pid));
         cur.notAux = !isAuxiliaryToolWindow(w);
+        cur.notModal = (primaryRef == nullptr) || !GuiLifecycle::isLikelyModalOrUtilityDialog(w, *primaryRef);
         cur.area = static_cast<qint64>(w.geometry.width()) * static_cast<qint64>(w.geometry.height());
 
         if (cur.isBetterThan(best)) {
@@ -282,6 +286,54 @@ bool GuiLifecycle::isOfficeRecoveryDialog(const WindowInfo &w) {
         || t.contains(QLatin1String("safe mode"));
 }
 
+bool GuiLifecycle::isLikelyModalOrUtilityDialog(const WindowInfo &candidate, const WindowInfo &primaryMain) {
+    if (candidate.windowId == 0 || candidate.windowId == primaryMain.windowId) {
+        return false;
+    }
+    if (candidate.transientFor != 0) {
+        return true;
+    }
+    const QString wt = candidate.windowType.trimmed().toLower();
+    if (wt == QLatin1String("dialog")
+        || wt == QLatin1String("utility")
+        || wt == QLatin1String("splash")
+        || wt == QLatin1String("toolbar")
+        || wt == QLatin1String("menu")
+        || wt == QLatin1String("popup_menu")
+        || wt == QLatin1String("dropdown_menu")) {
+        return true;
+    }
+    if (isAuxiliaryToolWindow(candidate) || isLoginDialogWindow(candidate) || isOfficeRecoveryDialog(candidate)) {
+        return true;
+    }
+    const QString title = candidate.title.trimmed();
+    static const QRegularExpression kPrimarySdiDocRx(
+        QStringLiteral(R"((工作簿\s*\d+|Workbook\s*\d+|文字文稿\s*\d+|文档\s*\d+|Document\s*\d+|演示文稿\s*\d+|Presentation\s*\d+|表格\s*\d+|Sheet\s*\d+|未标题[- ]?\d+|Untitled[- ]?\d+))"),
+        QRegularExpression::CaseInsensitiveOption);
+    if (!title.isEmpty() && kPrimarySdiDocRx.match(title).hasMatch()
+        && candidate.geometry.width() >= 500 && candidate.geometry.height() >= 360) {
+        return false;
+    }
+    // Common modal / tool / export / settings dialogs across Office, WPS, Adobe, and Win32 apps
+    static const QRegularExpression kModalDialogTitleRx(
+        QStringLiteral(R"((输出为|导出为|导出PDF|导出OFD|打印|页面设置|另存为|查找和替换|查找与替换|AI校对|拼写检查|字数统计|文档加密|保护工作表|设置单元格格式|宏|加载项|^(导出|选项|设置|首选项|查找|替换|打开|插入|格式|字体|段落|样式|属性|关于|提示|警告|确认|校对|保护|密码|模板)$|\b(Export|Print|Page Setup|Save As|Find and Replace|Options|Settings|Preferences|Properties|About|Spell Check|Word Count|Macro|Add-ins)\b))"),
+        QRegularExpression::CaseInsensitiveOption);
+    if (!title.isEmpty() && kModalDialogTitleRx.match(title).hasMatch()) {
+        return true;
+    }
+    // Size-ratio heuristic: a secondary window strictly smaller than 75% of a full primary workspace
+    // without a primary SDI document title is almost always a modal/tool dialog.
+    if (primaryMain.geometry.isValid() && primaryMain.geometry.width() >= 600 && primaryMain.geometry.height() >= 400
+        && candidate.geometry.isValid() && candidate.geometry.width() > 0 && candidate.geometry.height() > 0) {
+        const qint64 mainArea = static_cast<qint64>(primaryMain.geometry.width()) * static_cast<qint64>(primaryMain.geometry.height());
+        const qint64 candArea = static_cast<qint64>(candidate.geometry.width()) * static_cast<qint64>(candidate.geometry.height());
+        if (mainArea > 0 && candArea * 100LL < mainArea * 75LL) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool GuiLifecycle::ensureLiveMainWindow(RunSession &session, RunRecorder *recorder) {
     IDisplayDriver *display = session.display();
     if (!display || session.mainWindow.windowId == 0) {
@@ -311,7 +363,7 @@ bool GuiLifecycle::ensureLiveMainWindow(RunSession &session, RunRecorder *record
     const int rebindMinW = std::max(100, session.result().plan.thresholds.minMainWidth);
     const int rebindMinH = std::max(80, session.result().plan.thresholds.minMainHeight);
     const WindowCandidateEval bestEval = selectBestWindowCandidate(
-        wins, infraPids, bizPids, display, rebindMinW, rebindMinH, true, nullptr, nullptr);
+        wins, infraPids, bizPids, display, rebindMinW, rebindMinH, true, nullptr, nullptr, &session.mainWindow);
     if (bestEval.valid && bestEval.nonBlank && bestEval.meetsSize) {
         const quint64 oldId = session.mainWindow.windowId;
         session.mainWindow = bestEval.win;

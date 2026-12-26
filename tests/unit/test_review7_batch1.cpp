@@ -771,7 +771,7 @@ private slots:
             opts.disableProcessTelemetry = true;
 
             const wv::RunOutcome out = runner.run(opts);
-            QVERIFY(out.published);
+            QVERIFY2(out.published, qPrintable(QStringLiteral("publishError=%1 warnings=%2").arg(out.publishError, out.result.warnings.join(';'))));
             QHash<QString, wv::CaseResult> byId;
             for (const auto &c : out.result.cases) byId.insert(c.caseId, c);
             QVERIFY2(byId.contains(QStringLiteral("TC-CTRLN-01")),

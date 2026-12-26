@@ -1023,13 +1023,87 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                 }
             }
 
+            // 0b) Dismiss leftover test-opened modal/utility dialogs (e.g. "输出为OFD", "输出为PDF", "AI校对",
+            //     "查找和替换") ONLY when a dialog actually stole focus OR is occluding mainWindow (making
+            //     captureWindow(mainWindow) return blank under non-composited Xvfb) — NEVER touch passive
+            //     non-occluding floating tool palettes while mainWindow is active and visible!
+            //     Non-masking: NEVER touch Wine crash dialogs or UNEXPECTED_APP_ERROR/ENV dialogs.
+            if (!upcomingCaseId.startsWith(QLatin1String("BASE-"))) {
+                const quint64 initialActId = session.display()->activeWindow();
+                const QImage preFrame = session.display()->captureWindow(session.mainWindow.windowId);
+                const FrameBlankAnalysis preBa = IDisplayDriver::analyzeBlankness(preFrame);
+                const bool mainCurrentlyOccluded = !(preBa.valid && !preBa.isBlank);
+                const bool otherWindowActive = (initialActId != 0 && initialActId != session.mainWindow.windowId);
+                QStringList dismissedPre;
+                if (otherWindowActive || mainCurrentlyOccluded) {
+                for (int attempt = 0; attempt < 3 && !session.isCancelled(); ++attempt) {
+                    const QList<WindowInfo> curWins = session.display()->listWindows();
+                    const quint64 actId = session.display()->activeWindow();
+                    WindowInfo modalTarget;
+                    bool hasModal = false;
+                    auto considerModal = [&](const WindowInfo &w) -> bool {
+                        if (w.windowId == 0 || w.windowId == session.mainWindow.windowId) return false;
+                        if (StateKeeper::isWineCrashDialogWindow(w)) return false;
+                        const bool sameClass = !session.mainWindow.wmClass.isEmpty()
+                            && w.wmClass.compare(session.mainWindow.wmClass, Qt::CaseInsensitive) == 0;
+                        const bool samePid = (session.mainWindow.pid > 0 && w.pid > 0 && w.pid == session.mainWindow.pid);
+                        if (!sameClass && !samePid && w.windowId != actId) return false;
+                        if (!GuiLifecycle::isLikelyModalOrUtilityDialog(w, session.mainWindow)) return false;
+                        const DialogObservation dob = StateKeeper::inspectDialogNonMasking(
+                            w, QString(), QString(), session.lastExecutedAction, 1000, StateSignatures{});
+                        if (dob.reasonCode == QLatin1String("UNEXPECTED_APP_ERROR_DIALOG")
+                            || dob.reasonCode == QLatin1String("UNEXPECTED_ENV_DIALOG")) {
+                            return false;
+                        }
+                        modalTarget = w;
+                        return true;
+                    };
+                    if (actId != 0 && actId != session.mainWindow.windowId) {
+                        for (const WindowInfo &w : curWins) {
+                            if (w.windowId == actId && considerModal(w)) {
+                                hasModal = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!hasModal && mainCurrentlyOccluded) {
+                        for (int wi = curWins.size() - 1; wi >= 0; --wi) {
+                            if (considerModal(curWins.at(wi))) {
+                                hasModal = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!hasModal) break;
+                    const QString tag = QStringLiteral("'%1'(0x%2)").arg(modalTarget.title).arg(modalTarget.windowId, 0, 16);
+                    if (!dismissedPre.contains(tag)) dismissedPre.append(tag);
+                    if (attempt < 2) {
+                        (void)session.display()->sendKeyCombo({QStringLiteral("Escape")}, modalTarget.windowId, opts.cancelFlag);
+                        QThread::msleep(180);
+                    } else {
+                        (void)session.display()->closeWindow(modalTarget.windowId);
+                        QThread::msleep(240);
+                    }
+                }
+                }
+                if (!dismissedPre.isEmpty()) {
+                    (void)session.display()->activateWindow(session.mainWindow.windowId);
+                    QThread::msleep(200);
+                    recorder.recordEvent(
+                        QStringLiteral("lifecycle"), upcomingCaseId, {},
+                        QStringLiteral("STATE_RESET_MODAL_DISMISSED"), {},
+                        QStringLiteral("Dismissed leftover test-opened modal dialog(s) [%1] before %2")
+                            .arg(dismissedPre.join(QStringLiteral(", ")), upcomingCaseId));
+                }
+            }
+
             const QImage curFrame = session.display()->captureWindow(session.mainWindow.windowId);
             const FrameBlankAnalysis ba = IDisplayDriver::analyzeBlankness(curFrame);
             frameNonBlank = (ba.valid && !ba.isBlank);
             // Multi-window SDI apps (e.g. Excel Ctrl+N -> "工作簿5 - Excel" occluding "工作簿2 - Excel"):
             // under non-composited Xvfb, capturing an occluded older workbook returns blank even if
             // activeWindow still points to it. Probe activeWindow first, then scan sibling SDI windows
-            // from newest/topmost backwards and rebind to the first visible non-blank workbook!
+            // from newest/topmost backwards and rebind to the first visible non-blank workbook — NEVER to a modal dialog!
             if (!frameNonBlank) {
                 const QList<WindowInfo> allWins = session.display()->listWindows();
                 const quint64 actId = session.display()->activeWindow();
@@ -1050,7 +1124,8 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                     const bool samePid = (session.mainWindow.pid > 0 && w.pid == session.mainWindow.pid);
                     if ((sameClass || samePid)
                         && w.geometry.width() >= 500 && w.geometry.height() >= 360
-                        && !StateKeeper::isWineCrashDialogWindow(w)) {
+                        && !StateKeeper::isWineCrashDialogWindow(w)
+                        && !GuiLifecycle::isLikelyModalOrUtilityDialog(w, session.mainWindow)) {
                         const QImage sibFrame = session.display()->captureWindow(w.windowId);
                         const FrameBlankAnalysis sba = IDisplayDriver::analyzeBlankness(sibFrame);
                         if (sba.valid && !sba.isBlank) {
@@ -1387,11 +1462,19 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
         if (!sp.planNotSupported) {
             ensureSessionHealthyOrRecover(sp.caseId);
         }
-        // Dynamic replay cases are independent: close any menu/popup left open by the previous case so a
-        // top-level menu click opens it instead of toggling an already-open menu closed.
+        // Dynamic replay cases are independent: close any genuine dropdown/popup menu left open by the previous
+        // case so a top-level menu click opens it instead of toggling an already-open menu closed.
         if (isDynamicCatalogReplay && isBusinessWorkloadCase && session.display()
             && session.display()->supportsPopupObservation() && session.mainWindow.windowId != 0) {
-            for (int esc = 0; esc < 3 && !session.display()->listOverrideRedirectPopups().isEmpty(); ++esc) {
+            auto hasGenuineMenuPopup = [&]() -> bool {
+                for (const PopupWindowInfo &p : session.display()->listOverrideRedirectPopups()) {
+                    if (ControlTreeSnapshot::isLikelyPopupMenuWindow(p, session.mainWindow.geometry)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            for (int esc = 0; esc < 3 && hasGenuineMenuPopup(); ++esc) {
                 (void)session.display()->sendKeyCombo({QStringLiteral("Escape")}, session.mainWindow.windowId,
                                                       session.options().cancelFlag);
                 QThread::msleep(120);
@@ -1423,21 +1506,31 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                 } else if (lastCr.status == CaseStatus::Blocked
                            && lastCr.reasonCode == QLatin1String("CLICK_TARGET_NOT_FOUND")
                            && !LocatorChain::isTransientLocatorResourceFailure(lastCr.detail)) {
-                    // Only genuine "target absent on screen" misses count. Vision/AI budget exhaustion or AI
-                    // timeouts are framework resource limits and MUST NOT condemn a whole root family.
-                    // A root that was already located successfully in this run needs far more evidence.
-                    const int threshold = replayRootEverLocated.contains(replayRootKey) ? 10 : 3;
-                    const int misses = replayConsecutiveRootMisses.value(replayRootKey, 0) + 1;
-                    replayConsecutiveRootMisses.insert(replayRootKey, misses);
-                    if (misses >= threshold) {
-                        replayUnlocatableRootCause.insert(replayRootKey, sp.caseId);
-                        recorder.recordEvent(
-                            QStringLiteral("dynamic_replay"), sp.caseId, {},
-                            QStringLiteral("ROOT_TARGET_PRUNED"),
-                            QStringLiteral("UPSTREAM_TARGET_UNLOCATABLE"),
-                            QStringLiteral("Step-1 target '%1' genuinely missed %2 consecutive times (ever_located=%3); fast-blocking remaining same-root cases")
-                                .arg(replayRootKey).arg(misses)
-                                .arg(replayRootEverLocated.contains(replayRootKey) ? QStringLiteral("true") : QStringLiteral("false")));
+                    // Only genuine Step-1 "target absent on screen" misses while mainWindow is unobstructed
+                    // may condemn a root family. Step-2+ child misses or misses caused by an active modal dialog
+                    // MUST NOT prune the parent root tab/menu!
+                    const bool failedAtLaterStep = lastCr.detail.contains(QLatin1String("Step s2"))
+                        || lastCr.detail.contains(QLatin1String("Step s3"))
+                        || lastCr.detail.contains(QLatin1String("Step s4"))
+                        || lastCr.detail.contains(QLatin1String("Step s5"));
+                    const quint64 curActWin = session.display() ? session.display()->activeWindow() : 0;
+                    const bool occludedByOtherWin = (curActWin != 0 && session.mainWindow.windowId != 0
+                                                     && curActWin != session.mainWindow.windowId);
+                    if (!failedAtLaterStep && !occludedByOtherWin) {
+                        // A root that was already located successfully in this run needs far more evidence.
+                        const int threshold = replayRootEverLocated.contains(replayRootKey) ? 10 : 3;
+                        const int misses = replayConsecutiveRootMisses.value(replayRootKey, 0) + 1;
+                        replayConsecutiveRootMisses.insert(replayRootKey, misses);
+                        if (misses >= threshold) {
+                            replayUnlocatableRootCause.insert(replayRootKey, sp.caseId);
+                            recorder.recordEvent(
+                                QStringLiteral("dynamic_replay"), sp.caseId, {},
+                                QStringLiteral("ROOT_TARGET_PRUNED"),
+                                QStringLiteral("UPSTREAM_TARGET_UNLOCATABLE"),
+                                QStringLiteral("Step-1 target '%1' genuinely missed %2 consecutive times (ever_located=%3); fast-blocking remaining same-root cases")
+                                    .arg(replayRootKey).arg(misses)
+                                    .arg(replayRootEverLocated.contains(replayRootKey) ? QStringLiteral("true") : QStringLiteral("false")));
+                        }
                     }
                 }
             }

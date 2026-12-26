@@ -471,8 +471,25 @@ StepResult UiActions::hotkey(const StepSpec &step,
         display, session.mainWindow, session.lastExecutedAction);
 
     const KeyComboResult kr = display->sendKeyCombo(keys, dispatchWinId, session.options().cancelFlag);
-    if (kr.ok && isPureEscape && dispatchWinId != session.mainWindow.windowId) {
+    if (kr.ok && isPureEscape) {
         QThread::msleep(120);
+        const quint64 actAfterEsc = display->activeWindow();
+        if (actAfterEsc != 0 && actAfterEsc != session.mainWindow.windowId) {
+            // Some app modal/optional-login dialogs (including cross-process cloud login prompts like
+            // WPS wpscloudsvr / Office AAD broker) ignore Escape and only dismiss via WM_DELETE_WINDOW;
+            // close only verified non-crash modal or optional login dialogs!
+            for (const WindowInfo &w : display->listWindows()) {
+                if (w.windowId == actAfterEsc
+                    && !StateKeeper::isWineCrashDialogWindow(w)
+                    && (GuiLifecycle::isLoginDialogWindow(w)
+                        || (actAfterEsc == dispatchWinId
+                            && GuiLifecycle::isLikelyModalOrUtilityDialog(w, session.mainWindow)))) {
+                    (void)display->closeWindow(actAfterEsc);
+                    QThread::msleep(150);
+                    break;
+                }
+            }
+        }
         if (display->activeWindow() != session.mainWindow.windowId) {
             (void)display->activateWindow(session.mainWindow.windowId);
         }
@@ -1349,11 +1366,18 @@ StepResult UiActions::click(const StepSpec &step,
         return sr;
     }
 
-    // CRITICAL: When an override-redirect dropdown/popup menu (#32768) is currently open,
+    // CRITICAL: When a genuine override-redirect dropdown/popup menu (#32768) is currently open,
     // calling activateWindow(mainWindow) sends _NET_ACTIVE_WINDOW / WM_CANCELMODE and closes the
-    // popup menu milliseconds before sendClick(x, y) lands! Only activate when no popup menu is open.
-    const bool hasOpenPopupBeforeClick = display->supportsPopupObservation()
-                                         && !display->listOverrideRedirectPopups().isEmpty();
+    // popup menu milliseconds before sendClick(x, y) lands! Ignore full-window overlay containers (WPS/Qt).
+    bool hasOpenPopupBeforeClick = false;
+    if (display->supportsPopupObservation()) {
+        for (const PopupWindowInfo &p : display->listOverrideRedirectPopups()) {
+            if (ControlTreeSnapshot::isLikelyPopupMenuWindow(p, session.mainWindow.geometry)) {
+                hasOpenPopupBeforeClick = true;
+                break;
+            }
+        }
+    }
     if (!hasOpenPopupBeforeClick && !display->activateWindow(session.mainWindow.windowId)) {
         sr.durationMs = t.elapsed();
         sr.outcome = StepOutcome::Blocked;
@@ -1379,7 +1403,11 @@ StepResult UiActions::click(const StepSpec &step,
     for (const auto &w : display->listWindows()) beforeWinIds.insert(w.windowId);
     QSet<quint64> beforePopupIds;
     if (display->supportsPopupObservation()) {
-        for (const auto &p : display->listOverrideRedirectPopups()) beforePopupIds.insert(p.windowId);
+        for (const auto &p : display->listOverrideRedirectPopups()) {
+            if (ControlTreeSnapshot::isLikelyPopupMenuWindow(p, session.mainWindow.geometry)) {
+                beforePopupIds.insert(p.windowId);
+            }
+        }
     }
 
     if (!display->sendClick(x, y, button)) {
@@ -1399,7 +1427,11 @@ StepResult UiActions::click(const StepSpec &step,
     for (const auto &w : display->listWindows()) afterWinIds.insert(w.windowId);
     QSet<quint64> afterPopupIds;
     if (display->supportsPopupObservation()) {
-        for (const auto &p : display->listOverrideRedirectPopups()) afterPopupIds.insert(p.windowId);
+        for (const auto &p : display->listOverrideRedirectPopups()) {
+            if (ControlTreeSnapshot::isLikelyPopupMenuWindow(p, session.mainWindow.geometry)) {
+                afterPopupIds.insert(p.windowId);
+            }
+        }
     }
 
     // R9: Verify post-click responsiveness honestly — NEVER report post_click_responsive=true when ping was skipped!

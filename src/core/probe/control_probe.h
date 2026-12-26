@@ -1,5 +1,7 @@
 #pragma once
 
+#include "display/display_driver.h"
+
 #include <QImage>
 #include <QJsonObject>
 #include <QList>
@@ -29,6 +31,7 @@ struct ControlNode {
     bool destructive = false;
 
     QString fullUiPath() const;
+    bool isNonInteractiveContainerOrCanvas() const;
     bool isSafeInteractive() const;
     bool isCatalogableUiNode() const;
     QJsonObject toJson() const;
@@ -59,6 +62,7 @@ struct ControlTreeSnapshot {
     static ControlTreeSnapshot parseJson(const QByteArray &rawJson, QString *errorOut = nullptr);
     static QImage preprocessImageForOcr(const QImage &src, bool *invertedOut = nullptr);
     static QString stripMenuMnemonic(const QString &raw);
+    static bool isLikelyPopupMenuWindow(const PopupWindowInfo &pw, const QRect &mainWinGeom);
     static QList<ControlNode> parseTesseractTsv(const QByteArray &tsvBytes,
                                                 const QPoint &windowOrigin,
                                                 const QSize &windowSize,

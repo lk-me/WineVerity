@@ -121,6 +121,46 @@ QString ControlNode::fullUiPath() const {
     return parentPath.trimmed() + QStringLiteral(" > ") + name.trimmed();
 }
 
+bool ControlNode::isNonInteractiveContainerOrCanvas() const {
+    // Only filter generic container/canvas roles (never reject real MSAA/UI controls such as
+    // tab_item/push_button/dropdown_button/menu_item that inherit host HWND class "NetUIHWND"!).
+    const bool isGenericContainerRole = (role == QLatin1String("control")
+                                         || role == QLatin1String("window")
+                                         || role == QLatin1String("pane")
+                                         || role == QLatin1String("client"));
+    const QString lowCls = className.trimmed().toLower();
+    const QString lowName = name.trimmed().toLower();
+    static const QSet<QString> kHardCanvasNames = {
+        QStringLiteral("msodocktop"), QStringLiteral("msodockbottom"),
+        QStringLiteral("msodockleft"), QStringLiteral("msodockright"),
+        QStringLiteral("msocommandbardock"), QStringLiteral("mso generic control container"),
+        QStringLiteral("docview"), QStringLiteral("_wwg"), QStringLiteral("_wwb"),
+        QStringLiteral("_wwf"), QStringLiteral("excel7"), QStringLiteral("paneclassdc"),
+        QStringLiteral("mdiclient"), QStringLiteral("kstatusbar"), QStringLiteral("msctls_statusbar32"),
+    };
+    if (kHardCanvasNames.contains(lowName)) {
+        return true;
+    }
+    if (!isGenericContainerRole) {
+        return false;
+    }
+    if (kHardCanvasNames.contains(lowCls)
+        || lowCls == QLatin1String("netuihwnd")
+        || lowCls == QLatin1String("static")
+        || lowCls == QLatin1String("scrollbar")
+        || lowCls == QLatin1String("rebarwindow32")
+        || lowCls == QLatin1String("workerw")
+        || lowCls == QLatin1String("statusbar")) {
+        return true;
+    }
+    // Generic Win32 HWND container whose name is the document window title itself
+    // (e.g. "文字文稿6 * - WPS 文字", "文字文稿4 *", "工作簿1 - Excel")
+    static const QRegularExpression kDocTitleContainerRx(
+        QStringLiteral(R"(((文字文稿|工作簿|演示文稿|文档|Document|Workbook|Presentation)\s*\d+| - WPS\b| - Excel\b| - Word\b| - PowerPoint\b|\s\*$))"),
+        QRegularExpression::CaseInsensitiveOption);
+    return kDocTitleContainerRx.match(name.trimmed()).hasMatch();
+}
+
 bool ControlNode::isSafeInteractive() const {
     if (!visible || !enabled || sensitive || destructive) return false;
     if (!rect.isValid() || rect.width() < 8 || rect.height() < 8) return false;
@@ -147,6 +187,7 @@ bool ControlNode::isSafeInteractive() const {
 bool ControlNode::isCatalogableUiNode() const {
     if (!enabled || sensitive || destructive) return false;
     if (name.trimmed().isEmpty()) return false;
+    if (isNonInteractiveContainerOrCanvas()) return false;
     if (isSafeInteractive()) return true;
     // Also catalog nested Win32/MSAA menu sub-items discovered prior to popup expansion
     if (role == QLatin1String("menu_item") || role == QLatin1String("menu")
@@ -537,6 +578,38 @@ QString ControlTreeSnapshot::stripMenuMnemonic(const QString &raw) {
     return s.trimmed();
 }
 
+bool ControlTreeSnapshot::isLikelyPopupMenuWindow(const PopupWindowInfo &pw, const QRect &mainWinGeom) {
+    if (!pw.geometry.isValid() || pw.geometry.width() < 40 || pw.geometry.height() < 24) {
+        return false;
+    }
+    const QString wt = pw.windowType.trimmed().toLower();
+    if (wt == QLatin1String("tooltip")
+        || wt == QLatin1String("notification")
+        || wt == QLatin1String("splash")
+        || wt == QLatin1String("dnd")
+        || wt == QLatin1String("normal")
+        || wt == QLatin1String("desktop")
+        || wt == QLatin1String("dock")) {
+        return false;
+    }
+    // Reject full-window / near-full-window override-redirect shadow/overlay containers (common in WPS/Qt under Wine)
+    // that cover >= 70% of the main window area: genuine dropdown/context menus are always bounded sub-regions!
+    if (mainWinGeom.isValid() && mainWinGeom.width() >= 400 && mainWinGeom.height() >= 300) {
+        const qint64 mainArea = static_cast<qint64>(mainWinGeom.width()) * static_cast<qint64>(mainWinGeom.height());
+        const QRect inter = pw.geometry.intersected(mainWinGeom);
+        const qint64 interArea = (inter.isValid() && inter.width() > 0 && inter.height() > 0)
+            ? static_cast<qint64>(inter.width()) * static_cast<qint64>(inter.height())
+            : 0;
+        const bool spansNearlyWholeWindow =
+            (static_cast<qint64>(pw.geometry.width()) * 100LL >= static_cast<qint64>(mainWinGeom.width()) * 85LL
+             && static_cast<qint64>(pw.geometry.height()) * 100LL >= static_cast<qint64>(mainWinGeom.height()) * 70LL);
+        if (spansNearlyWholeWindow || (mainArea > 0 && interArea * 100LL >= mainArea * 70LL)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 QList<ControlNode> ControlTreeSnapshot::parseTesseractTsv(const QByteArray &tsvBytes,
                                                           const QPoint &windowOrigin,
                                                           const QSize &windowSize,
@@ -774,7 +847,7 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
     QList<PopupWindowInfo> openPopups;
     if (session.display()->supportsPopupObservation()) {
         for (const PopupWindowInfo &pw : session.display()->listOverrideRedirectPopups()) {
-            if (pw.geometry.isValid() && pw.geometry.width() >= 40 && pw.geometry.height() >= 24) {
+            if (ControlTreeSnapshot::isLikelyPopupMenuWindow(pw, session.mainWindow.geometry)) {
                 openPopups.append(pw);
             }
         }
@@ -1014,16 +1087,23 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
                     }
                 }
                 if (needsOcrAugment) {
-                    // 1) 2x upscaled top Ribbon/menu strip for crisp small CJK glyph OCR (e.g. 开始/插入/页面布局/表格/插入列)
-                    const int ribbonH = std::min(frame.height(), 235);
+                    // 1) 2x upscaled top Ribbon/menu strip (<= 152px covers Photoshop menu+options bar,
+                    //    WPS Ribbon, and Office Ribbon while cleanly excluding passive info/guest banners below!)
+                    const int ribbonH = std::min(frame.height(), 152);
+                    QList<ControlNode> ribbonNodes;
                     if (ribbonH >= 48) {
                         const QImage ribbonCrop = frame.copy(0, 0, frame.width(), ribbonH)
                                                       .scaled(frame.width() * 2, ribbonH * 2,
                                                               Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-                        ocrNodes.append(runOcrOnImage(ribbonCrop, 2.0, QPoint(0, 0)));
+                        ribbonNodes = runOcrOnImage(ribbonCrop, 2.0, QPoint(0, 0));
+                        ocrNodes.append(ribbonNodes);
                     }
-                    // 2) 1.5x upscaled dropdown/popup/Start-Screen body region (captures "空白工作簿" & opened Ribbon dropdown items!)
-                    if (frame.height() > ribbonH + 30) {
+                    // 2) 1.5x upscaled Start-Screen / modal-dialog body region (captures "空白工作簿" & dialog buttons).
+                    //    Skip scanning the live document canvas below the Ribbon when ocrWinId is mainWindow AND
+                    //    the top Ribbon already yielded >= 8 interactive labels — otherwise typed document text
+                    //    and guest info banners pollute the discovered control catalog!
+                    const bool isActiveSecondaryWindow = (ocrWinId != session.mainWindow.windowId);
+                    if ((isActiveSecondaryWindow || ribbonNodes.size() < 8) && frame.height() > ribbonH + 30) {
                         const int bodyY = std::max(0, ribbonH - 16);
                         const int bodyH = std::min(frame.height() - bodyY, 440);
                         if (bodyH >= 40) {

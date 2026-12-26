@@ -447,6 +447,46 @@ QList<WindowInfo> XvfbDisplayDriver::listWindows() {
         }
 
         queryWindowProtocols(win, &info.supportsPing, &info.supportsDelete);
+
+        xcb_ewmh_get_atoms_reply_t wt{};
+        if (xcb_ewmh_get_wm_window_type_reply(ewmh, xcb_ewmh_get_wm_window_type(ewmh, win), &wt, nullptr)) {
+            for (uint32_t k = 0; k < wt.atoms_len; ++k) {
+                const xcb_atom_t a = wt.atoms[k];
+                if (a == ewmh->_NET_WM_WINDOW_TYPE_DIALOG) {
+                    info.windowType = QStringLiteral("dialog");
+                    break;
+                }
+                if (a == ewmh->_NET_WM_WINDOW_TYPE_UTILITY) {
+                    info.windowType = QStringLiteral("utility");
+                    break;
+                }
+                if (a == ewmh->_NET_WM_WINDOW_TYPE_SPLASH) {
+                    info.windowType = QStringLiteral("splash");
+                    break;
+                }
+                if (a == ewmh->_NET_WM_WINDOW_TYPE_TOOLBAR) {
+                    info.windowType = QStringLiteral("toolbar");
+                    break;
+                }
+                if (a == ewmh->_NET_WM_WINDOW_TYPE_NORMAL) {
+                    info.windowType = QStringLiteral("normal");
+                }
+            }
+            xcb_ewmh_get_atoms_reply_wipe(&wt);
+        }
+
+        xcb_get_property_reply_t *trProp = xcb_get_property_reply(
+            m_conn,
+            xcb_get_property(m_conn, 0, win, XCB_ATOM_WM_TRANSIENT_FOR, XCB_ATOM_WINDOW, 0, 1),
+            nullptr);
+        if (trProp) {
+            if (xcb_get_property_value_length(trProp) >= static_cast<int>(sizeof(xcb_window_t))) {
+                const auto *val = reinterpret_cast<const xcb_window_t *>(xcb_get_property_value(trProp));
+                info.transientFor = static_cast<quint64>(*val);
+            }
+            std::free(trProp);
+        }
+
         result.append(info);
     }
 
@@ -766,6 +806,31 @@ bool XvfbDisplayDriver::resizeWindow(quint64 windowId, int width, int height) {
         return false;
     }
     const xcb_window_t win = static_cast<xcb_window_t>(windowId);
+    // Openbox/EWMH window managers ignore xcb_configure_window on maximized/fullscreen windows
+    // (e.g. after resizing to full screen 1280x800). Explicitly remove _NET_WM_STATE_MAXIMIZED_*
+    // and _NET_WM_STATE_FULLSCREEN first when resizing to a non-fullscreen target!
+    if (m_ewmh && m_rootWin != 0 && (width < m_width || height < m_height)) {
+        auto *ewmh = static_cast<xcb_ewmh_connection_t *>(m_ewmh);
+        auto sendRemoveState = [&](xcb_atom_t prop1, xcb_atom_t prop2) {
+            if (prop1 == XCB_ATOM_NONE) return;
+            xcb_client_message_event_t ev{};
+            ev.response_type = XCB_CLIENT_MESSAGE;
+            ev.format = 32;
+            ev.window = win;
+            ev.type = ewmh->_NET_WM_STATE;
+            ev.data.data32[0] = 0; // _NET_WM_STATE_REMOVE
+            ev.data.data32[1] = prop1;
+            ev.data.data32[2] = prop2;
+            ev.data.data32[3] = 2; // source indication: pager/automation
+            xcb_send_event(m_conn, 0, m_rootWin,
+                           XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+                           reinterpret_cast<const char *>(&ev));
+        };
+        sendRemoveState(ewmh->_NET_WM_STATE_MAXIMIZED_HORZ, ewmh->_NET_WM_STATE_MAXIMIZED_VERT);
+        sendRemoveState(ewmh->_NET_WM_STATE_FULLSCREEN, XCB_ATOM_NONE);
+        xcb_flush(m_conn);
+        QThread::msleep(90);
+    }
     int targetX = 0;
     int targetY = 0;
     if (m_rootWin != 0) {
