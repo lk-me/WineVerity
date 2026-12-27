@@ -44,6 +44,42 @@ QStringList readStringArrayParam(const QJsonObject &params, const QString &key) 
     return out;
 }
 
+// Fast-path (~0.1 ms when mainWindow is active): dismiss an asynchronously spawned foreign
+// external browser window (e.g. Help > Documentation launching Firefox/Chromium mid-case)
+// without touching same-app dialogs, Wine crash dialogs, or browser apps under test.
+bool dismissForeignExternalBrowserIfOccluding(IDisplayDriver *display, const RunSession &session) {
+    if (!display || session.mainWindow.windowId == 0) return false;
+    if (session.result().plan.appProfile == QLatin1String("PROFILE_BROWSER_NET")) return false;
+    const quint64 actId = display->activeWindow();
+    if (actId == 0 || actId == session.mainWindow.windowId) return false;
+    for (const WindowInfo &w : display->listWindows()) {
+        if (w.windowId != actId) continue;
+        if (StateKeeper::isWineCrashDialogWindow(w)) return false;
+        const bool sameClass = !session.mainWindow.wmClass.isEmpty()
+            && w.wmClass.compare(session.mainWindow.wmClass, Qt::CaseInsensitive) == 0;
+        const bool samePid = (session.mainWindow.pid > 0 && w.pid > 0 && w.pid == session.mainWindow.pid);
+        if (sameClass || samePid) return false;
+        const QString hay = (w.wmClass + QLatin1Char(' ') + w.title).toLower();
+        static const QStringList kExtHelpers = {
+            QStringLiteral("firefox"), QStringLiteral("mozilla"), QStringLiteral("navigator"),
+            QStringLiteral("chromium"), QStringLiteral("google-chrome"), QStringLiteral("chrome"),
+            QStringLiteral("winebrowser"), QStringLiteral("iexplore"), QStringLiteral("msedge"),
+            QStringLiteral("epiphany"), QStringLiteral("evince"), QStringLiteral("okular"),
+        };
+        for (const QString &tok : kExtHelpers) {
+            if (hay.contains(tok)) {
+                (void)display->closeWindow(actId);
+                QThread::msleep(240);
+                (void)display->activateWindow(session.mainWindow.windowId);
+                QThread::msleep(120);
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
 QRect menuObserveRectFor(const WindowInfo &win) {
     const int x = std::max(0, win.geometry.x());
     const int y = std::max(0, win.geometry.y());
@@ -460,6 +496,7 @@ StepResult UiActions::hotkey(const StepSpec &step,
         sr.observed = QStringLiteral("No active target window available for hotkey");
         return sr;
     }
+    (void)dismissForeignExternalBrowserIfOccluding(display, session);
 
     const QImage beforeFrame = display->captureWindow(session.mainWindow.windowId);
     const QImage beforeRoot = recorder.captureRootEvidenceFrame(session.mainWindow.windowId);
@@ -1165,6 +1202,7 @@ StepResult UiActions::click(const StepSpec &step,
         sr.observed = QStringLiteral("No active target window available for click");
         return sr;
     }
+    (void)dismissForeignExternalBrowserIfOccluding(display, session);
 
     int x = -1;
     int y = -1;
