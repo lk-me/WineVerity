@@ -1250,11 +1250,37 @@ StepResult UiActions::click(const StepSpec &step,
             }
         }
         if (!memoHit) {
-            if (probe && probe->isAvailable()) {
-                liveTree = probe->probe(session, timeoutMs);
+            // Fast live-verified path for Phase-2 / recorded-geometry clicks: verify the exact recorded_rect
+            // crop via offline OCR (~35 ms) BEFORE spawning the 2-3 s Win32/Wine probe subprocess.
+            // Falls through to full probe + LocatorChain on any miss so behavior & R9 safety are 100% preserved.
+            bool fastAnchorResolved = false;
+            if (locTarget.recordedRect.isValid() && locTarget.preferredLocator.isEmpty()) {
+                const LocatorMatch anchorTry = LocatorChain::locateViaRecordedAnchor(locTarget, locCtx);
+                if (anchorTry.ok || anchorTry.destructive) {
+                    lm = anchorTry;
+                    lm.triedStrategies = QStringList{anchorTry.strategyUsed};
+                    fastAnchorResolved = true;
+                } else if (session.options().dynamicCatalogReplayMode
+                           && display->activeWindow() == session.mainWindow.windowId) {
+                    // In Phase-2 catalog replay (3,000+ cases), if hover highlight or minor OCR variance
+                    // caused recorded_anchor_ocr to miss while mainWindow is unoccluded, check
+                    // recorded_anchor_geometry (~15 ms, with live popup-coverage + non-blank glyph + R9 guards)
+                    // before spawning the multi-second Win32/Wine probe subprocess.
+                    const LocatorMatch geoTry = LocatorChain::locateViaRecordedGeometry(locTarget, locCtx);
+                    if (geoTry.ok || geoTry.destructive) {
+                        lm = geoTry;
+                        lm.triedStrategies = QStringList{anchorTry.strategyUsed, geoTry.strategyUsed};
+                        fastAnchorResolved = true;
+                    }
+                }
             }
-            locCtx.controlTree = liveTree.valid ? &liveTree : nullptr;
-            lm = LocatorChain::locate(locTarget, locCtx);
+            if (!fastAnchorResolved) {
+                if (probe && probe->isAvailable()) {
+                    liveTree = probe->probe(session, timeoutMs);
+                }
+                locCtx.controlTree = liveTree.valid ? &liveTree : nullptr;
+                lm = LocatorChain::locate(locTarget, locCtx);
+            }
             if (lm.ok && !lm.executedDirectly && !lm.destructive && !lm.ambiguous
                 && lm.bounds.isValid() && lm.bounds.width() >= 4 && lm.bounds.height() >= 4) {
                 const QImage screenAtLocate = display->captureScreen();

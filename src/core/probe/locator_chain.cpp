@@ -1172,7 +1172,11 @@ LocatorMatch LocatorChain::locate(const LocatorTarget &target, const LocatorCont
         }
         const QString parentSeg = segs.size() >= 2 ? segs.first() : QString();
         const QString leafSeg = segs.size() >= 2 ? segs.last() : QString();
-        if (!parentSeg.isEmpty() && !leafSeg.isEmpty() && parentSeg.compare(leafSeg, Qt::CaseInsensitive) != 0) {
+        static const QRegularExpression kHotkeyParentRx(
+            QStringLiteral("\\((?:Alt|Ctrl|Shift)\\+[A-Z0-9]+\\)"), QRegularExpression::CaseInsensitiveOption);
+        const bool parentIsHotkeyTrigger = kHotkeyParentRx.match(parentSeg).hasMatch();
+        if (!parentSeg.isEmpty() && !leafSeg.isEmpty() && !parentIsHotkeyTrigger
+            && parentSeg.compare(leafSeg, Qt::CaseInsensitive) != 0) {
             // Dismiss any leftover genuine override-redirect popup from an earlier step so clicking parentSeg
             // opens the requested top menu cleanly instead of toggling/colliding with a stale menu.
             if (ctx.display->supportsPopupObservation()) {
@@ -1373,11 +1377,12 @@ LocatorMatch LocatorChain::locateViaRecordedAnchor(const LocatorTarget &target, 
         return m;
     }
 
-    // Session-losing actions stay blocked even when geometry is known (R9 destructive rule)
-    if (isSessionLosingLabel(normWanted)) {
+    // Session-losing actions stay blocked even when geometry is known (R9 destructive rule — check BOTH wanted & live OCR!)
+    if (isSessionLosingLabel(normWanted) || isSessionLosingLabel(normalizeUiLabelForMatch(observed))) {
         m.destructive = true;
         m.reasonCode = QStringLiteral("CLICK_TARGET_DESTRUCTIVE");
-        m.detail = QStringLiteral("Recorded anchor target '%1' is a session-losing action; click blocked").arg(wanted);
+        m.detail = QStringLiteral("Recorded anchor target '%1' (observed '%2') is a session-losing action; click blocked")
+                       .arg(wanted, observed.left(40));
         return m;
     }
 
@@ -1418,15 +1423,6 @@ LocatorMatch LocatorChain::locateViaRecordedGeometry(const LocatorTarget &target
         m.detail = QStringLiteral("Recorded rect for '%1' lies outside the live screen").arg(wanted);
         return m;
     }
-    // The recorded region must show visible content (text/icon), not an empty background.
-    const QRect region = target.recordedRect.intersected(screen.rect());
-    const FrameBlankAnalysis blank = IDisplayDriver::analyzeBlankness(screen.copy(region));
-    if (blank.lumaStdDev < 10.0) {
-        m.reasonCode = QStringLiteral("CLICK_TARGET_NOT_FOUND");
-        m.detail = QStringLiteral("Recorded rect for '%1' shows no visible content now (lumaStdDev=%2)")
-                       .arg(wanted).arg(blank.lumaStdDev, 0, 'f', 1);
-        return m;
-    }
     // Popup-menu items (classic Win32 #32768 dropdowns or sub-menus below the Ribbon) are only valid while
     // a genuine override-redirect popup menu covers the recorded point.
     // In-window Ribbon/Tab commands (e.g. WPS/Office "插入 > 表格" rendered inside mainWindow's top Ribbon band)
@@ -1457,6 +1453,18 @@ LocatorMatch LocatorChain::locateViaRecordedGeometry(const LocatorTarget &target
                            .arg(cleanPath).arg(center.x()).arg(center.y());
             return m;
         }
+    }
+    // The recorded region must show visible content (text/icon), not an empty background.
+    // Inside a verified live popup menu, faint disabled gray Win32/Qt text has lower contrast (lumaStdDev ~5-9)
+    // while solid empty background stays < 2.0.
+    const QRect region = target.recordedRect.intersected(screen.rect());
+    const FrameBlankAnalysis blank = IDisplayDriver::analyzeBlankness(screen.copy(region));
+    const double minLumaStdDev = coveredByPopup ? 4.0 : 10.0;
+    if (blank.lumaStdDev < minLumaStdDev) {
+        m.reasonCode = QStringLiteral("CLICK_TARGET_NOT_FOUND");
+        m.detail = QStringLiteral("Recorded rect for '%1' shows no visible content now (lumaStdDev=%2 < %3)")
+                       .arg(wanted).arg(blank.lumaStdDev, 0, 'f', 1).arg(minLumaStdDev, 0, 'f', 1);
+        return m;
     }
     m.ok = true;
     m.verified = false; // geometry-based, not text-verified: reported with low confidence
@@ -1513,11 +1521,13 @@ bool LocatorChain::isLikelyOcrNoiseLabel(const QString &label) {
     // Pure digits / punctuation / whitespace
     static const QRegularExpression kNoLetters(QStringLiteral("^[\\d\\s\\p{P}\\p{S}]+$"));
     if (kNoLetters.match(t).hasMatch()) return true;
-    // Keyboard shortcut column text misread as an item (e.g. "CtrhC", "Ctrl+O", "Shift+Ctrl+S", "Alt+F4", "F5")
+    // Keyboard shortcut column text misread as an item (e.g. "CtrhC", "Ctrl+O", "Shift L", "Shift+Ctrl+S", "Alt+F4", "F5", "Enter", "DEL")
     static const QRegularExpression kShortcut(
         QStringLiteral("^(ctr[lh1i]|shift|alt|cmd|strg)\\s*[+\\-]\\s*\\S{1,14}$"
+                       "|^(ctr[lh1i]|shift|alt)\\s+[a-z0-9]{1,2}$"
                        "|^ctr[lh1i]\\s*[a-z0-9]{1,2}$"
-                       "|^f\\d{1,2}$"),
+                       "|^f[l1i]?\\d{1,2}$"
+                       "|^(enter|return|del|ins|esc|bksp|backspace|pgup|pgdn)$"),
         QRegularExpression::CaseInsensitiveOption);
     if (kShortcut.match(t).hasMatch()) return true;
     if (t.contains(QLatin1Char('+'))

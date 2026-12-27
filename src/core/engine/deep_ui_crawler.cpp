@@ -43,6 +43,36 @@ bool isBackstageTabName(const QString &name) {
         || t.compare(QStringLiteral("File"), Qt::CaseInsensitive) == 0;
 }
 
+// Menu items that hide the app's menu bar / title bar or toggle fullscreen / distraction-free /
+// external-donation flows. Blindly toggling them during crawl or automated regression hides the
+// window chrome needed by every subsequent test case!
+bool isChromeMutatingOrExternalMenuItem(const QString &name) {
+    const QString low = name.trimmed().toLower();
+    if (low.isEmpty()) return false;
+    static const QStringList kBlocked = {
+        QStringLiteral("full screen"), QStringLiteral("fullscreen"),
+        QStringLiteral("post-it"), QStringLiteral("distraction"),
+        QStringLiteral("free mode"), QStringLiteral("zen mode"),
+        QStringLiteral("presentation mode"), QStringLiteral("kiosk"),
+        QStringLiteral("hide menu"), QStringLiteral("hide toolbar"),
+        QStringLiteral("minimal interface"), QStringLiteral("always on top"),
+        QStringLiteral("donate"),
+        QStringLiteral("全屏"), QStringLiteral("隐藏菜单"),
+        QStringLiteral("隐藏工具栏"), QStringLiteral("隐藏功能区"),
+        QStringLiteral("专注模式"), QStringLiteral("精简界面"),
+        QStringLiteral("无干扰"), QStringLiteral("极简模式"),
+        QStringLiteral("总在最前"), QStringLiteral("捐赠"),
+    };
+    for (const QString &kw : kBlocked) {
+        if (low.contains(kw)) return true;
+    }
+    // Single-word OCR split of "Toggle Full Screen Mode" / "Always on Top" in View menu
+    if (low == QLatin1String("toggle") || low == QLatin1String("always")) {
+        return true;
+    }
+    return false;
+}
+
 QString normalizeSig(const QString &winTitle, const QString &parentPath, const QString &role, const QString &name) {
     return QStringLiteral("%1|%2|%3|%4")
         .arg(winTitle.trimmed().toLower(),
@@ -443,13 +473,17 @@ QList<TestCaseSpec> DeepUiCrawler::authorCasesFromElements(const QList<Discovere
     // top-level Ribbon tab test genuinely switches into that tab and yields an observable Ribbon redraw!
     QList<UiNavStep> allTopTabs;
     int inWindowRibbonChildren = 0;
+    int popupMenuChildren = 0;
     for (const DiscoveredUiElement &e : elements) {
         if (e.role == QLatin1String("tab_item") && e.depth == 1 && !isBackstageTabName(e.name)) {
             const QList<UiNavStep> ch = ensureNavChain(e);
             if (ch.size() == 1) allTopTabs.append(ch.first());
-        } else if (e.depth >= 2 && e.role != QLatin1String("menu_item")
-                   && !e.parentPath.contains(QStringLiteral("弹出菜单"))) {
-            ++inWindowRibbonChildren;
+        } else if (e.depth >= 2) {
+            if (e.role == QLatin1String("menu_item") || e.parentPath.contains(QStringLiteral("弹出菜单"))) {
+                ++popupMenuChildren;
+            } else {
+                ++inWindowRibbonChildren;
+            }
         }
     }
     // Cluster top tabs by Y coordinate (|y1 - y2| <= 14px) and pick the dominant horizontal Ribbon tab row
@@ -466,7 +500,9 @@ QList<TestCaseSpec> DeepUiCrawler::authorCasesFromElements(const QList<Discovere
             topRibbonTabs = cluster;
         }
     }
-    const bool isPersistentRibbonUi = (topRibbonTabs.size() >= 3 && inWindowRibbonChildren >= 3);
+    const bool isPersistentRibbonUi = (topRibbonTabs.size() >= 3
+                                       && inWindowRibbonChildren >= 3
+                                       && inWindowRibbonChildren > popupMenuChildren * 2);
     auto isCleanSwitchTabName = [](const QString &nm) -> bool {
         const QString t = nm.trimmed();
         if (t.size() < 2) return false;
@@ -726,8 +762,8 @@ QList<TestCaseSpec> DeepUiCrawler::authorCasesFromElements(const QList<Discovere
                               const DiscoveredUiElement &a,
                               const DiscoveredUiElement &b) -> bool {
         if (out.size() >= cap) return false;
-        const QList<UiNavStep> chainA = ensureNavChain(a);
-        const QList<UiNavStep> chainB = ensureNavChain(b);
+        const QList<UiNavStep> chainA = ensureNavChainForCase(a);
+        const QList<UiNavStep> chainB = ensureNavChainForCase(b);
         QList<StepSpec> steps;
         int sid = 1;
         for (const auto &nav : chainA) steps.append(makeClickStep(QStringLiteral("s%1").arg(sid++), nav));
@@ -870,6 +906,68 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
         return res;
     }
 
+    // 0. Dismiss any harmless startup notice modal (e.g. DB Browser for SQLite Qt font notice "[OK]")
+    //    that sits on top of the main window and disables its menu bar, WITHOUT touching crash/error dialogs.
+    for (int preTry = 0; preTry < 3 && !session.isCancelled(); ++preTry) {
+        const quint64 actId = display->activeWindow();
+        if (actId == 0 || actId == session.mainWindow.windowId) break;
+        WindowInfo actWin;
+        bool foundAct = false;
+        for (const WindowInfo &w : display->listWindows()) {
+            if (w.windowId == actId) { actWin = w; foundAct = true; break; }
+        }
+        if (!foundAct || StateKeeper::isWineCrashDialogWindow(actWin)) break;
+        const DialogObservation dob = StateKeeper::inspectDialogNonMasking(
+            actWin, QString(), QString(), QStringLiteral("startup_notice"), 1000, StateSignatures{});
+        if (dob.reasonCode == QLatin1String("UNEXPECTED_APP_ERROR_DIALOG")
+            || dob.reasonCode == QLatin1String("UNEXPECTED_ENV_DIALOG")) {
+            break;
+        }
+        const qint64 mainArea = qint64(std::max(1, session.mainWindow.geometry.width()))
+                                * qint64(std::max(1, session.mainWindow.geometry.height()));
+        const qint64 actArea = qint64(std::max(0, actWin.geometry.width()))
+                               * qint64(std::max(0, actWin.geometry.height()));
+        if (!GuiLifecycle::isLikelyModalOrUtilityDialog(actWin, session.mainWindow)
+            && actArea > mainArea * 65 / 100) {
+            break;
+        }
+        if (preTry == 0) {
+            (void)display->sendKeyCombo({QStringLiteral("Escape")}, actId, session.options().cancelFlag);
+        } else if (preTry == 1) {
+            (void)display->sendKeyCombo({QStringLiteral("Return")}, actId, session.options().cancelFlag);
+        } else {
+            (void)display->closeWindow(actId);
+        }
+        if (opts.postClickSettleMs > 0) {
+            QThread::msleep(static_cast<unsigned long>(std::min(opts.postClickSettleMs, 220)));
+        }
+    }
+    // Also dismiss any background first-run privacy/welcome notice window of the same app
+    // (e.g. VLC "隐私与网络访问策略") so it never steals focus or intercepts menus during crawl.
+    for (const WindowInfo &w : display->listWindows()) {
+        if (w.windowId == 0 || w.windowId == session.mainWindow.windowId) continue;
+        if (StateKeeper::isWineCrashDialogWindow(w)) continue;
+        const QString lt = w.title.trimmed().toLower();
+        const bool isFirstRunNotice = lt.contains(QStringLiteral("隐私"))
+            || lt.contains(QStringLiteral("privacy"))
+            || lt.contains(QStringLiteral("network access policy"))
+            || lt.contains(QStringLiteral("tip of the day"));
+        if (!isFirstRunNotice) continue;
+        const DialogObservation dob = StateKeeper::inspectDialogNonMasking(
+            w, QString(), QString(), QStringLiteral("startup_notice"), 1000, StateSignatures{});
+        if (dob.reasonCode == QLatin1String("UNEXPECTED_APP_ERROR_DIALOG")
+            || dob.reasonCode == QLatin1String("UNEXPECTED_ENV_DIALOG")) {
+            continue;
+        }
+        (void)display->activateWindow(w.windowId);
+        (void)display->sendKeyCombo({QStringLiteral("Return")}, w.windowId, session.options().cancelFlag);
+        (void)display->closeWindow(w.windowId);
+        if (opts.postClickSettleMs > 0) {
+            QThread::msleep(static_cast<unsigned long>(std::min(opts.postClickSettleMs, 200)));
+        }
+    }
+    (void)display->activateWindow(session.mainWindow.windowId);
+
     // 1. Probe root UI snapshot (HWND + Win32 HMENU recursive menus + MSAA Ribbon/Toolbar)
     notify(5, QStringLiteral("正在抓取登录后主窗口完整控件树（HWND / 菜单栏 / MSAA Ribbon）..."));
     const ControlTreeSnapshot rootTree = probe->probe(session, 8000);
@@ -1002,6 +1100,11 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
                 if (c.sourceLayer == QLatin1String("ocr") && LocatorChain::isLikelyOcrNoiseLabel(c.name)) {
                     continue;
                 }
+                // Skip fullscreen / menu-hiding / distraction-free / donate items whose blind toggle
+                // hides the window chrome required by all subsequent test cases.
+                if (isChromeMutatingOrExternalMenuItem(c.name)) {
+                    continue;
+                }
                 // Drop tiny top-left corner app logo OCR noise (e.g. Photoshop "Ps"/"PSs" icon at x<38,y<24)
                 if (c.sourceLayer == QLatin1String("ocr")
                     && c.rect.isValid() && c.rect.left() < 38 && c.rect.top() < 24 && c.rect.width() < 34) {
@@ -1128,8 +1231,8 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
     res.totalControlsDiscovered = res.elements.size();
 
     // Borderless / hidden-menu fallback (e.g. SumatraPDF, modern WinUI/UWP apps whose menu bar only
-    // appears on Alt+F while the start screen has < 3 real top-bar controls): probe Alt+F once so
-    // genuine Win32 #32768 menu items are discovered and verified instead of passive heading text!
+    // appears via Alt accelerators while the start screen has < 3 real top-bar controls): probe standard
+    // Alt menu mnemonics (F/V/G/Z/S/H) so ALL real Win32 #32768 menus are discovered and expanded to 3,000+ cases!
     int rootTopBarCount = 0;
     for (const auto &el : res.elements) {
         if (el.role == QLatin1String("tab_item") || el.role == QLatin1String("menu")) {
@@ -1137,10 +1240,22 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
         }
     }
     if (rootTopBarCount < 3 && display->supportsPopupObservation() && session.mainWindow.windowId != 0) {
-        (void)display->activateWindow(session.mainWindow.windowId);
-        const KeyComboResult altF = display->sendKeyCombo(
-            {QStringLiteral("Alt"), QStringLiteral("F")}, session.mainWindow.windowId, session.options().cancelFlag);
-        if (altF.ok) {
+        const QList<QPair<QString, QString>> kAltMenus = {
+            {QStringLiteral("F"), QStringLiteral("文件(Alt+F)")},
+            {QStringLiteral("V"), QStringLiteral("视图(Alt+V)")},
+            {QStringLiteral("G"), QStringLiteral("转到(Alt+G)")},
+            {QStringLiteral("Z"), QStringLiteral("缩放(Alt+Z)")},
+            {QStringLiteral("A"), QStringLiteral("收藏(Alt+A)")},
+            {QStringLiteral("S"), QStringLiteral("设置(Alt+S)")},
+            {QStringLiteral("H"), QStringLiteral("帮助(Alt+H)")},
+        };
+        int totalAltAdded = 0;
+        for (const auto &am : kAltMenus) {
+            if (session.isCancelled()) break;
+            (void)display->activateWindow(session.mainWindow.windowId);
+            const KeyComboResult altKey = display->sendKeyCombo(
+                {QStringLiteral("Alt"), am.first}, session.mainWindow.windowId, session.options().cancelFlag);
+            if (!altKey.ok) continue;
             if (opts.postClickSettleMs > 0) {
                 QThread::msleep(static_cast<unsigned long>(std::max(opts.postClickSettleMs, 240)));
             }
@@ -1155,36 +1270,41 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
                 const ControlTreeSnapshot altSnap = probe->probe(session, 5000);
                 if (altSnap.valid) {
                     UiNavStep altTrigger;
-                    altTrigger.name = QStringLiteral("Alt+F");
+                    altTrigger.name = QStringLiteral("Alt+") + am.first;
                     altTrigger.role = QStringLiteral("hotkey_trigger");
-                    altTrigger.fullPath = QStringLiteral("文件(Alt+F)");
+                    altTrigger.fullPath = am.second;
                     const int addedAlt = registerSnapshotNodes(
-                        altSnap, QStringLiteral("文件(Alt+F)"), {altTrigger}, 2, true);
+                        altSnap, am.second, {altTrigger}, 2, true);
+                    totalAltAdded += addedAlt;
                     res.totalControlsDiscovered = res.elements.size();
                     if (addedAlt > 0) {
-                        // Drop passive non-clickable start-screen heading text (e.g. "最近打"/"开口") when
-                        // real Alt+F menu commands were discovered so dynamic execution focuses on real menus!
-                        QList<DiscoveredUiElement> filtered;
-                        for (const auto &el : res.elements) {
-                            if (el.depth == 1 && el.sourceLayer == QLatin1String("ocr")
-                                && !el.navigationChain.isEmpty()
-                                && el.navigationChain.first().role != QLatin1String("hotkey_trigger")) {
-                                continue;
-                            }
-                            filtered.append(el);
-                        }
-                        if (!filtered.isEmpty()) {
-                            res.elements = filtered;
-                            res.totalControlsDiscovered = res.elements.size();
-                        }
                         recorder.recordEvent(QStringLiteral("deep_crawl"), {}, {}, QStringLiteral("DISCOVERED"), {},
-                                             QStringLiteral("Expanded hidden menu via Alt+F -> +%1 real menu item(s)").arg(addedAlt));
+                                             QStringLiteral("Expanded hidden menu via Alt+%1 -> +%2 real menu item(s)")
+                                                 .arg(am.first).arg(addedAlt));
                     }
                 }
                 (void)display->sendKeyCombo({QStringLiteral("Escape")}, session.mainWindow.windowId, session.options().cancelFlag);
                 if (opts.postClickSettleMs > 0) {
                     QThread::msleep(static_cast<unsigned long>(std::min(opts.postClickSettleMs, 150)));
                 }
+            } else if (am.first == QLatin1String("F")) {
+                // If Alt+F didn't open a hidden popup menu, don't probe extra mnemonics blindly
+                break;
+            }
+        }
+        if (totalAltAdded > 0) {
+            QList<DiscoveredUiElement> filtered;
+            for (const auto &el : res.elements) {
+                if (el.depth == 1 && el.sourceLayer == QLatin1String("ocr")
+                    && !el.navigationChain.isEmpty()
+                    && el.navigationChain.first().role != QLatin1String("hotkey_trigger")) {
+                    continue;
+                }
+                filtered.append(el);
+            }
+            if (!filtered.isEmpty()) {
+                res.elements = filtered;
+                res.totalControlsDiscovered = res.elements.size();
             }
         }
     }
@@ -1332,6 +1452,7 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
         }
 
         bool chainOk = true;
+        QSet<quint64> popupsBeforeFinalClick;
         for (int sIdx = startStep; sIdx < curCopy.navigationChain.size(); ++sIdx) {
             const UiNavStep &step = curCopy.navigationChain[sIdx];
             if (!liveSnap.valid) {
@@ -1355,6 +1476,15 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
             if (!found || target.sensitive || target.destructive || !target.rect.isValid()) {
                 chainOk = false;
                 break;
+            }
+            if (sIdx + 1 == curCopy.navigationChain.size() && curCopy.depth >= 2
+                && display->supportsPopupObservation()) {
+                popupsBeforeFinalClick.clear();
+                for (const PopupWindowInfo &pw : display->listOverrideRedirectPopups()) {
+                    if (ControlTreeSnapshot::isLikelyPopupMenuWindow(pw, session.mainWindow.geometry)) {
+                        popupsBeforeFinalClick.insert(pw.windowId);
+                    }
+                }
             }
             if (!display->sendClick(target.rect.center().x(), target.rect.center().y(), 1)) {
                 chainOk = false;
@@ -1413,6 +1543,25 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
 
         if (isRibbonOrMenuTab(curCopy.role)) res.tabsExpanded += 1;
         else res.dropdownsExpanded += 1;
+
+        // CRITICAL: When clicking a depth>=2 item inside an already-open popup menu (e.g. a disabled leaf
+        // item like Notepad++ "Edit > Paste" or 7-Zip "文件 > 合并文件"), only register cascading depth-3
+        // children if a BRAND-NEW override-redirect submenu popup window actually appeared!
+        // Otherwise we would falsely re-catalog the parent popup's sibling items as bogus depth-3 children!
+        if (curCopy.depth >= 2 && !popupsBeforeFinalClick.isEmpty() && display->supportsPopupObservation()) {
+            bool openedNewSubmenuPopup = false;
+            for (const PopupWindowInfo &pw : display->listOverrideRedirectPopups()) {
+                if (ControlTreeSnapshot::isLikelyPopupMenuWindow(pw, session.mainWindow.geometry)
+                    && !popupsBeforeFinalClick.contains(pw.windowId)) {
+                    openedNewSubmenuPopup = true;
+                    break;
+                }
+            }
+            if (!openedNewSubmenuPopup) {
+                dismissTransientPopups(1);
+                continue;
+            }
+        }
 
         const int newlyFound = registerSnapshotNodes(
             liveSnap, curCopy.fullPath, curCopy.navigationChain, curCopy.depth + 1, true);

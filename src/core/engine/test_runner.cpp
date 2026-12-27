@@ -1036,7 +1036,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                 const bool otherWindowActive = (initialActId != 0 && initialActId != session.mainWindow.windowId);
                 QStringList dismissedPre;
                 if (otherWindowActive || mainCurrentlyOccluded) {
-                for (int attempt = 0; attempt < 3 && !session.isCancelled(); ++attempt) {
+                for (int attempt = 0; attempt < 4 && !session.isCancelled(); ++attempt) {
                     const QList<WindowInfo> curWins = session.display()->listWindows();
                     const quint64 actId = session.display()->activeWindow();
                     WindowInfo modalTarget;
@@ -1083,6 +1083,10 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                     } else if (attempt == 1) {
                         (void)session.display()->closeWindow(modalTarget.windowId);
                         QThread::msleep(220);
+                    } else if (attempt == 2) {
+                        // Win32 MB_YESNO dialogs ignore both Escape and WM_DELETE_WINDOW; 'N' safely declines ("No")
+                        (void)session.display()->sendKeyCombo({QStringLiteral("N")}, modalTarget.windowId, opts.cancelFlag);
+                        QThread::msleep(200);
                     } else {
                         // Some harmless [OK]-only startup info dialogs (e.g. Qt font notice) ignore Escape & WM_DELETE_WINDOW
                         (void)session.display()->sendKeyCombo({QStringLiteral("Return")}, modalTarget.windowId, opts.cancelFlag);
@@ -1201,7 +1205,7 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                 bool blockedByUnexpectedDialog = false;
                 bool dismissedModal = false;
                 QString dismissedTitles;
-                for (int attempt = 0; attempt < 3 && !session.isCancelled(); ++attempt) {
+                for (int attempt = 0; attempt < 4 && !session.isCancelled(); ++attempt) {
                     const quint64 actId = session.display()->activeWindow();
                     if (actId == 0 || actId == session.mainWindow.windowId) {
                         break;
@@ -1239,9 +1243,12 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                     if (attempt < 2) {
                         (void)session.display()->sendKeyCombo({QStringLiteral("Escape")}, actId, opts.cancelFlag);
                         QThread::msleep(180);
-                    } else {
+                    } else if (attempt == 2) {
                         (void)session.display()->closeWindow(actId);
                         QThread::msleep(220);
+                    } else {
+                        (void)session.display()->sendKeyCombo({QStringLiteral("N")}, actId, opts.cancelFlag);
+                        QThread::msleep(200);
                     }
                     dismissedModal = true;
                 }

@@ -1721,6 +1721,93 @@ private slots:
         QVERIFY2(byId[QStringLiteral("BASE-02")].detail.contains(QStringLiteral("Notepad++")),
                  qPrintable(byId[QStringLiteral("BASE-02")].detail));
     }
+
+    void test20_TopMenuBarSiblingPromotionAndContainerFilter() {
+        // 1) Win32 SysTabControl32 ("Tab") and app frame containers must NOT pollute cataloged interactive controls
+        wv::ControlNode sysTab;
+        sysTab.name = QStringLiteral("Tab");
+        sysTab.className = QStringLiteral("SysTabControl32");
+        sysTab.role = QStringLiteral("tab_bar");
+        sysTab.visible = true;
+        sysTab.enabled = true;
+        sysTab.rect = QRect(0, 60, 1280, 24);
+        QVERIFY(!sysTab.isCatalogableUiNode());
+
+        wv::ControlNode nppFrame;
+        nppFrame.name = QStringLiteral("new 1 - Notepad++");
+        nppFrame.className = QStringLiteral("Notepad++");
+        nppFrame.role = QStringLiteral("control");
+        nppFrame.visible = true;
+        nppFrame.enabled = true;
+        nppFrame.rect = QRect(0, 0, 1280, 800);
+        QVERIFY(!nppFrame.isCatalogableUiNode());
+
+        // Real named Ribbon tab on NetUIHWND MUST remain catalogable!
+        wv::ControlNode realTab;
+        realTab.name = QStringLiteral("开始");
+        realTab.className = QStringLiteral("NetUIHWND");
+        realTab.role = QStringLiteral("tab_item");
+        realTab.visible = true;
+        realTab.enabled = true;
+        realTab.rect = QRect(80, 32, 48, 22);
+        QVERIFY(realTab.isCatalogableUiNode());
+
+        // 2) Top horizontal menu bar at y=4 (e.g. VLC Qt5 light strip): once >=2 items are tab_item
+        //    ("工具"/"视图"/"帮助"), ALL sibling top-row menu labels ("媒体"/"播放"/"音频"/"视频"/"字幕")
+        //    must also be promoted to expandable tab_item so the crawler expands every menu!
+        QByteArray tsv =
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+            "5\t1\t1\t1\t1\t1\t20\t8\t64\t28\t92\t媒体\n"
+            "5\t1\t1\t1\t1\t2\t110\t8\t64\t28\t91\t播放\n"
+            "5\t1\t1\t1\t1\t3\t200\t8\t64\t28\t90\t音频\n"
+            "5\t1\t1\t1\t1\t4\t290\t8\t64\t28\t89\t视频\n"
+            "5\t1\t1\t1\t1\t5\t380\t8\t64\t28\t91\t字幕\n"
+            "5\t1\t1\t1\t1\t6\t470\t8\t64\t28\t93\t工具\n"
+            "5\t1\t1\t1\t1\t7\t560\t8\t64\t28\t92\t视图\n"
+            "5\t1\t1\t1\t1\t8\t650\t8\t64\t28\t94\t帮助\n";
+        const QList<wv::ControlNode> parsed = wv::ControlTreeSnapshot::parseTesseractTsv(
+            tsv, QPoint(0, 0), QSize(1280, 800), QStringLiteral("0x100"), 2.0, 0);
+        QHash<QString, wv::ControlNode> byName;
+        for (const auto &n : parsed) byName.insert(n.name, n);
+        for (const QString &lbl : {QStringLiteral("媒体"), QStringLiteral("播放"), QStringLiteral("音频"),
+                                   QStringLiteral("视频"), QStringLiteral("字幕"), QStringLiteral("工具"),
+                                   QStringLiteral("视图"), QStringLiteral("帮助")}) {
+            QVERIFY2(byName.contains(lbl), qPrintable(QStringLiteral("Missing menu: ") + lbl));
+            QCOMPARE(byName[lbl].role, QStringLiteral("tab_item"));
+            QVERIFY2(byName[lbl].expandable, qPrintable(QStringLiteral("Not expandable: ") + lbl));
+        }
+
+        // 3) Scintilla editor canvas filtered; Qt5 bounded override-redirect popup (wt="normal", small area)
+        //    accepted while full-window normal overlay (>=70%) remains rejected!
+        wv::ControlNode scintilla;
+        scintilla.name = QStringLiteral("Notepad++");
+        scintilla.className = QStringLiteral("Scintilla");
+        scintilla.role = QStringLiteral("control");
+        scintilla.visible = true;
+        scintilla.enabled = true;
+        scintilla.rect = QRect(6, 101, 1012, 567);
+        QVERIFY(!scintilla.isCatalogableUiNode());
+
+        const QRect mainGeom(0, 0, 1280, 800);
+        wv::PopupWindowInfo qtMenu;
+        qtMenu.windowId = 0x5001;
+        qtMenu.geometry = QRect(60, 24, 210, 280);
+        qtMenu.windowType = QStringLiteral("normal");
+        QVERIFY(wv::ControlTreeSnapshot::isLikelyPopupMenuWindow(qtMenu, mainGeom));
+
+        wv::PopupWindowInfo fullNormOverlay;
+        fullNormOverlay.windowId = 0x5002;
+        fullNormOverlay.geometry = QRect(0, 0, 1280, 780);
+        fullNormOverlay.windowType = QStringLiteral("normal");
+        QVERIFY(!wv::ControlTreeSnapshot::isLikelyPopupMenuWindow(fullNormOverlay, mainGeom));
+
+        // 4) Isolated shortcut-column key names ("Enter", "DEL", "Fl12") filtered as OCR noise,
+        //    while genuine Ribbon tab name "Home" is preserved!
+        QVERIFY(wv::LocatorChain::isLikelyOcrNoiseLabel(QStringLiteral("Enter")));
+        QVERIFY(wv::LocatorChain::isLikelyOcrNoiseLabel(QStringLiteral("DEL")));
+        QVERIFY(wv::LocatorChain::isLikelyOcrNoiseLabel(QStringLiteral("Fl12")));
+        QVERIFY(!wv::LocatorChain::isLikelyOcrNoiseLabel(QStringLiteral("Home")));
+    }
 };
 
 QTEST_MAIN(TestDarkOcrVisionAndPruning)

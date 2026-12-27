@@ -141,11 +141,21 @@ bool ControlNode::isNonInteractiveContainerOrCanvas() const {
     if (kHardCanvasNames.contains(lowName)) {
         return true;
     }
+    if ((role == QLatin1String("tab_bar")
+         && (lowCls == QLatin1String("systabcontrol32") || lowName == QLatin1String("tab")))
+        || (lowCls == QLatin1String("systabcontrol32") && lowName == QLatin1String("tab"))) {
+        return true;
+    }
     if (!isGenericContainerRole) {
         return false;
     }
     if (kHardCanvasNames.contains(lowCls)
         || lowCls == QLatin1String("netuihwnd")
+        || lowCls == QLatin1String("notepad++")
+        || lowCls == QLatin1String("scintilla")
+        || lowCls == QLatin1String("richedit20w")
+        || lowCls == QLatin1String("richedit20a")
+        || lowCls == QLatin1String("richedit50w")
         || lowCls == QLatin1String("static")
         || lowCls == QLatin1String("scrollbar")
         || lowCls == QLatin1String("rebarwindow32")
@@ -587,7 +597,6 @@ bool ControlTreeSnapshot::isLikelyPopupMenuWindow(const PopupWindowInfo &pw, con
         || wt == QLatin1String("notification")
         || wt == QLatin1String("splash")
         || wt == QLatin1String("dnd")
-        || wt == QLatin1String("normal")
         || wt == QLatin1String("desktop")
         || wt == QLatin1String("dock")) {
         return false;
@@ -795,6 +804,47 @@ QList<ControlNode> ControlTreeSnapshot::parseTesseractTsv(const QByteArray &tsvB
         }
         out.append(node);
     }
+
+    // Classic Win32 / Qt5 / GTK top menu bar promotion: when the client-area menu bar sits at
+    // unscaledTop < 24 (e.g. VLC, LazPaint, Notepad++, Photoshop) and >= 2 sibling items on that
+    // horizontal row are already recognized as tab_item, promote ALL sibling non-sensitive items
+    // on that exact same horizontal menu-bar row so menus like 播放/音频/视频/字幕/Colors/Encoding
+    // are expanded into full sub-menus during DeepUiCrawler!
+    int topMenuRowY = -1;
+    int topMenuTabCount = 0;
+    for (const ControlNode &n : out) {
+        const int uTop = static_cast<int>((n.rect.top() - windowOrigin.y()) * invScale) + regionTopUnscaled;
+        if (uTop >= 0 && uTop < 24 && n.role == QLatin1String("tab_item") && !n.sensitive && !n.destructive) {
+            const int cy = n.rect.center().y();
+            int rowCount = 0;
+            for (const ControlNode &m : out) {
+                const int mTop = static_cast<int>((m.rect.top() - windowOrigin.y()) * invScale) + regionTopUnscaled;
+                if (mTop >= 0 && mTop < 24 && m.role == QLatin1String("tab_item")
+                    && std::abs(m.rect.center().y() - cy) <= static_cast<int>(10.0 * std::max(1.0, scaleFactor))) {
+                    ++rowCount;
+                }
+            }
+            if (rowCount > topMenuTabCount) {
+                topMenuTabCount = rowCount;
+                topMenuRowY = cy;
+            }
+        }
+    }
+    if (topMenuTabCount >= 2 && topMenuRowY >= 0) {
+        const int tolY = static_cast<int>(10.0 * std::max(1.0, scaleFactor));
+        for (ControlNode &n : out) {
+            const int uTop = static_cast<int>((n.rect.top() - windowOrigin.y()) * invScale) + regionTopUnscaled;
+            if (uTop >= 0 && uTop < 24
+                && std::abs(n.rect.center().y() - topMenuRowY) <= tolY
+                && n.role == QLatin1String("push_button")
+                && !n.sensitive && !n.destructive) {
+                n.role = QStringLiteral("tab_item");
+                n.expandable = true;
+                n.parentPath = QStringLiteral("顶部选项卡");
+            }
+        }
+    }
+
     return out;
 }
 
@@ -931,10 +981,10 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
             }
         }
     }
-    // Only augment with offline OCR when Win32/MSAA failed or yielded ZERO named interactive controls
-    // or ZERO top-bar controls (e.g. owner-drawn Office NetUIHWND Ribbon, WPS Qt, Electron).
-    // Never skip Win32 probing on genuine Win32 utility windows that already expose native controls!
-    const bool needsOcrAugment = (!snap.valid || namedInteractiveCount == 0 || ribbonInteractiveCount == 0);
+    // Only augment with offline OCR when Win32/MSAA failed or yielded < 3 top-bar interactive controls
+    // (e.g. owner-drawn Office NetUIHWND Ribbon, WPS Qt, Electron, or 64-bit Win32 apps like Notepad++ where
+    // the 32-bit HWND helper only reports 1 SysTabControl32 and misses the top menu bar!).
+    const bool needsOcrAugment = (!snap.valid || namedInteractiveCount == 0 || ribbonInteractiveCount < 3);
     if (!skipWin32Helper && !hasOpenPopups && session.mainWindow.windowId != 0) {
         if (!snap.valid || namedInteractiveCount == 0) {
             ++m_lowYieldWin32Count;
@@ -1087,12 +1137,36 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
                     }
                 }
                 if (needsOcrAugment) {
-                    // 1a) Dedicated top menu-bar strip (y=0..36, 2x upscaled): evaluates light/dark polarity
-                    //     independently from the canvas below so mixed-polarity apps (e.g. VLC light menu bar
-                    //     above a pure-black video canvas, CAD/3D viewports) NEVER get their menu bar inverted!
+                    // Adaptive polarity split: ONLY split y=0..30 from y=28..152 when the top menu bar
+                    // and the canvas immediately below it have OPPOSITE light/dark polarity (e.g. VLC's
+                    // white menu bar over pure-black video canvas)! When both bands share polarity (e.g.
+                    // 7-Zip / Notepad++ / WPS / Office / Photoshop), keep a single unbroken 0..152 crop
+                    // so menu bars sitting around y=33..47 are NEVER sliced horizontally in half!
+                    auto bandMeanLuma = [](const QImage &src, int y0, int y1) -> double {
+                        const int cY0 = std::clamp(y0, 0, src.height());
+                        const int cY1 = std::clamp(y1, cY0, src.height());
+                        if (cY1 - cY0 < 4 || src.width() < 4) return 200.0;
+                        const QImage g = src.copy(0, cY0, src.width(), cY1 - cY0).convertToFormat(QImage::Format_Grayscale8);
+                        qint64 sum = 0;
+                        qint64 cnt = 0;
+                        for (int y = 0; y < g.height(); y += 2) {
+                            const uchar *row = g.constScanLine(y);
+                            for (int x = 0; x < g.width(); x += 4) {
+                                sum += row[x];
+                                ++cnt;
+                            }
+                        }
+                        return cnt > 0 ? static_cast<double>(sum) / static_cast<double>(cnt) : 200.0;
+                    };
+                    const int ribbonH = std::min(frame.height(), 152);
+                    const double topLuma = bandMeanLuma(frame, 0, std::min(frame.height(), 30));
+                    const double belowLuma = bandMeanLuma(frame, std::min(frame.height(), 32), std::min(frame.height(), 120));
+                    const bool mixedPolarityTopMenu = (frame.height() >= 80)
+                        && ((topLuma >= 125.0) != (belowLuma >= 125.0));
+
                     QList<ControlNode> ribbonNodes;
-                    const int menuStripH = std::min(frame.height(), 36);
-                    if (menuStripH >= 16) {
+                    if (mixedPolarityTopMenu) {
+                        const int menuStripH = std::min(frame.height(), 32);
                         const QImage menuCrop = frame.copy(0, 0, frame.width(), menuStripH)
                                                     .scaled(frame.width() * 2, menuStripH * 2,
                                                             Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
@@ -1101,27 +1175,55 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
                             mn.controlId = QStringLiteral("ocr_m_%1").arg(ribbonNodes.size() + 1);
                             ribbonNodes.append(mn);
                         }
-                    }
-                    // 1b) 2x upscaled Ribbon/toolbar strip below the menu bar (y=28..152 covers Photoshop options bar,
-                    //     WPS Ribbon, and Office Ribbon while cleanly excluding passive info/guest banners below!)
-                    const int ribbonH = std::min(frame.height(), 152);
-                    const int ribY = (menuStripH >= 16 && ribbonH > 44) ? 28 : 0;
-                    const int ribSubH = ribbonH - ribY;
-                    if (ribSubH >= 24) {
-                        const QImage ribbonCrop = frame.copy(0, ribY, frame.width(), ribSubH)
-                                                      .scaled(frame.width() * 2, ribSubH * 2,
+                        const int ribY = 28;
+                        const int ribSubH = ribbonH - ribY;
+                        if (ribSubH >= 24) {
+                            const QImage ribbonCrop = frame.copy(0, ribY, frame.width(), ribSubH)
+                                                          .scaled(frame.width() * 2, ribSubH * 2,
+                                                                  Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                            const QList<ControlNode> subRibbonNodes = runOcrOnImage(ribbonCrop, 2.0, QPoint(0, ribY));
+                            for (const ControlNode &rn : subRibbonNodes) {
+                                bool dup = false;
+                                for (const ControlNode &ex : ribbonNodes) {
+                                    if (ex.name.compare(rn.name, Qt::CaseInsensitive) == 0
+                                        && ex.rect.adjusted(-8, -6, 8, 6).intersects(rn.rect)) {
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (!dup) ribbonNodes.append(rn);
+                            }
+                        }
+                    } else if (ribbonH >= 48) {
+                        const QImage ribbonCrop = frame.copy(0, 0, frame.width(), ribbonH)
+                                                      .scaled(frame.width() * 2, ribbonH * 2,
                                                               Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-                        const QList<ControlNode> subRibbonNodes = runOcrOnImage(ribbonCrop, 2.0, QPoint(0, ribY));
-                        for (const ControlNode &rn : subRibbonNodes) {
-                            bool dup = false;
-                            for (const ControlNode &ex : ribbonNodes) {
-                                if (ex.name.compare(rn.name, Qt::CaseInsensitive) == 0
-                                    && ex.rect.adjusted(-8, -6, 8, 6).intersects(rn.rect)) {
-                                    dup = true;
-                                    break;
+                        ribbonNodes = runOcrOnImage(ribbonCrop, 2.0, QPoint(0, 0));
+                        // Supplemental --psm 6 pass on the classic top menu bar strip (y=0..58):
+                        // --psm 11 sparse OCR frequently misses later horizontal CJK/mnemonic menu items
+                        // (e.g. 7-Zip "查看(V) 书签(A) 工具(T) 帮助(H)" or DB Browser "文件 编辑 查看 工具 帮助").
+                        const int topStripH = std::min(frame.height(), 58);
+                        if (frame.height() >= 80 && topStripH >= 28) {
+                            const QImage topStrip = frame.copy(0, 0, frame.width(), topStripH)
+                                                        .scaled(frame.width() * 2, topStripH * 2,
+                                                                Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                            const QList<ControlNode> topStripNodes = runOcrOnImage(
+                                topStrip, 2.0, QPoint(0, 0), QStringLiteral("6"));
+                            for (ControlNode tn : topStripNodes) {
+                                bool dup = false;
+                                for (const ControlNode &ex : ribbonNodes) {
+                                    if (ex.rect.adjusted(-6, -5, 6, 5).intersects(tn.rect)
+                                        || (ex.name.compare(tn.name, Qt::CaseInsensitive) == 0
+                                            && std::abs(ex.rect.center().y() - tn.rect.center().y()) <= 12)) {
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (!dup) {
+                                    tn.controlId = QStringLiteral("ocr_mb_%1").arg(ribbonNodes.size() + 1);
+                                    ribbonNodes.append(tn);
                                 }
                             }
-                            if (!dup) ribbonNodes.append(rn);
                         }
                     }
                     ocrNodes.append(ribbonNodes);
