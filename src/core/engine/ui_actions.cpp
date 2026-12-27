@@ -148,8 +148,21 @@ QString runMenuCropOcr(const QImage &crop) {
     tf.close();
     if (!prep.save(path, "PNG")) return {};
 
+    static QString cachedMenuOcrLang;
+    if (cachedMenuOcrLang.isEmpty()) {
+        cachedMenuOcrLang = QStringLiteral("eng");
+        QProcess lp;
+        lp.start(tesseractBin, {QStringLiteral("--list-langs")});
+        if (lp.waitForStarted(1500) && lp.waitForFinished(2500)) {
+            const QString out = QString::fromUtf8(lp.readAllStandardOutput() + lp.readAllStandardError());
+            if (out.contains(QLatin1String("chi_sim"), Qt::CaseInsensitive)) {
+                cachedMenuOcrLang = QStringLiteral("chi_sim+eng");
+            }
+        }
+    }
+
     QProcess p;
-    p.start(tesseractBin, {path, QStringLiteral("stdout"), QStringLiteral("-l"), QStringLiteral("eng"),
+    p.start(tesseractBin, {path, QStringLiteral("stdout"), QStringLiteral("-l"), cachedMenuOcrLang,
                            QStringLiteral("--psm"), QStringLiteral("6")});
     if (!p.waitForFinished(3000) || p.exitCode() != 0) {
         return {};

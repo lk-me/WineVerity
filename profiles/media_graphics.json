@@ -15,7 +15,7 @@
   },
   "match_rules": {
     "desktop_categories": ["AudioVideo", "Audio", "Video", "Graphics"],
-    "exe_keywords": ["vlc", "potplayer", "mpv", "foobar", "obs", "blender", "cad", "photoshop", "gimp", "krita"],
+    "exe_keywords": ["vlc", "potplayer", "mpv", "foobar", "obs", "blender", "cad", "photoshop", "gimp", "krita", "photodemon", "lazpaint", "irfanview", "inkscape", "audacity"],
     "pe_imports_any": ["d3d9.dll", "d3d11.dll", "dxgi.dll", "opengl32.dll", "vulkan-1.dll", "dsound.dll"],
     "min_score": 20
   },

@@ -7,7 +7,7 @@
   "login_gate_hint": "NONE",
   "match_rules": {
     "desktop_categories": ["Utility", "Development", "Accessories"],
-    "exe_keywords": ["notepad", "7zfm", "winrar", "calc", "putty", "winscp", "everything", "tool", "fixture"],
+    "exe_keywords": ["notepad", "7zfm", "winrar", "calc", "putty", "winscp", "everything", "tool", "fixture", "sumatrapdf", "sqlitebrowser", "sqlite", "winmerge", "keepass"],
     "pe_imports_any": ["comctl32.dll", "comdlg32.dll", "user32.dll"],
     "min_score": 10
   },

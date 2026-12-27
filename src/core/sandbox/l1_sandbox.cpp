@@ -214,8 +214,14 @@ QString buildWineRelayIncludeSpec(const QStringList &modules) {
 
 bool writeSandboxUserReg(const QString &sourceUserReg,
                          const QString &destUserReg,
-                         const QString &relayIncludeSpec) {
+                         const QString &relayIncludeSpec,
+                         const QString &defaultArch = QString()) {
     QByteArray base = "WINE REGISTRY Version 2\n";
+    if (!defaultArch.isEmpty()) {
+        base.append("#arch=");
+        base.append(defaultArch.toUtf8());
+        base.append('\n');
+    }
     if (!sourceUserReg.isEmpty() && QFileInfo(sourceUserReg).isFile()) {
         QFile sf(sourceUserReg);
         if (sf.open(QIODevice::ReadOnly)) {
@@ -226,12 +232,16 @@ bool writeSandboxUserReg(const QString &sourceUserReg,
         }
     }
     if (!base.endsWith('\n')) base.append('\n');
-    // Item #3: Disable WineDbg interactive crash dialog so `winedbg --auto` immediately dumps the full
-    // stack backtrace and exits instead of blocking on the "Program Error" modal dialog!
-    base.append("\n[Software\\\\Wine\\\\WineDbg] 1899999999\n"
-                "\"ShowCrashDialog\"=dword:00000000\n");
+    // Avoid duplicating injected sections when buildHelperCommand() re-invokes buildLaunchCommand() on direct_exe
+    const bool alreadyHasWineDbg = base.contains("\"ShowCrashDialog\"=dword:00000000");
+    if (!alreadyHasWineDbg) {
+        // Item #3: Disable WineDbg interactive crash dialog so `winedbg --auto` immediately dumps the full
+        // stack backtrace and exits instead of blocking on the "Program Error" modal dialog!
+        base.append("\n[Software\\\\Wine\\\\WineDbg] 1899999999\n"
+                    "\"ShowCrashDialog\"=dword:00000000\n");
+    }
 
-    if (!relayIncludeSpec.trimmed().isEmpty()) {
+    if (!relayIncludeSpec.trimmed().isEmpty() && !base.contains("\"RelayInclude\"=")) {
         QString escaped = relayIncludeSpec;
         escaped.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
         escaped.replace(QLatin1Char('"'), QStringLiteral("\\\""));
@@ -247,10 +257,95 @@ bool writeSandboxUserReg(const QString &sourceUserReg,
     return df.write(base) == base.size() && df.flush();
 }
 
+struct HostCjkFontChoice {
+    QString hostPath;
+    QString fileName;
+    QString familyName;
+};
+
+HostCjkFontChoice findHostCjkFont() {
+    struct Candidate {
+        const char *path;
+        const char *family;
+    };
+    static const Candidate kCandidates[] = {
+        {"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", "WenQuanYi Micro Hei"},
+        {"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", "WenQuanYi Zen Hei"},
+        {"/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", "Droid Sans Fallback"},
+        {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "Noto Sans CJK SC"},
+        {"/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", "Noto Sans CJK SC"},
+        {"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "Noto Sans CJK SC"},
+        {"/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc", "Noto Sans CJK SC"},
+        {"/usr/share/fonts/truetype/arphic/uming.ttc", "AR PL UMing CN"},
+    };
+    for (const auto &c : kCandidates) {
+        const QString p = QString::fromLatin1(c.path);
+        if (QFileInfo(p).isFile()) {
+            return {p, QFileInfo(p).fileName(), QString::fromLatin1(c.family)};
+        }
+    }
+    return {};
+}
+
+bool copyPortableAppDirBounded(const QString &srcDir,
+                               const QString &dstDir,
+                               qint64 maxBytes = 256LL * 1024 * 1024,
+                               int maxFiles = 4000) {
+    if (QFileInfo(dstDir + QStringLiteral("/.wv-direct-app-ready")).isFile()) {
+        return true;
+    }
+    qint64 totalBytes = 0;
+    int fileCount = 0;
+    {
+        QDirIterator it(srcDir, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            it.next();
+            const QFileInfo fi = it.fileInfo();
+            totalBytes += fi.size();
+            ++fileCount;
+            if (totalBytes > maxBytes || fileCount > maxFiles) {
+                return false;
+            }
+        }
+    }
+    QDir().mkpath(dstDir);
+    const QDir srcRoot(srcDir);
+    QDirIterator it(srcDir, QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        it.next();
+        const QFileInfo fi = it.fileInfo();
+        const QString rel = srcRoot.relativeFilePath(fi.absoluteFilePath());
+        const QString target = dstDir + QLatin1Char('/') + rel;
+        if (fi.isDir()) {
+            QDir().mkpath(target);
+        } else {
+            QDir().mkpath(QFileInfo(target).absolutePath());
+            if (!QFileInfo::exists(target)) {
+                if (!QFile::copy(fi.absoluteFilePath(), target)) {
+                    return false;
+                }
+                (void)QFile::setPermissions(target, fi.permissions() | QFileDevice::WriteOwner);
+            }
+        }
+    }
+    QFile mark(dstDir + QStringLiteral("/.wv-direct-app-ready"));
+    if (mark.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        mark.write("ok\n");
+    }
+    return true;
+}
+
 bool writeAeDebugSystemReg(const QString &sourceSystemReg,
                            const QString &destSystemReg,
-                           const QString &crashBacktraceLogPath) {
+                           const QString &crashBacktraceLogPath,
+                           const QString &defaultArch = QString(),
+                           const HostCjkFontChoice &cjkFont = HostCjkFontChoice{}) {
     QByteArray base = "WINE REGISTRY Version 2\n";
+    if (!defaultArch.isEmpty()) {
+        base.append("#arch=");
+        base.append(defaultArch.toUtf8());
+        base.append('\n');
+    }
     if (!sourceSystemReg.isEmpty() && QFileInfo(sourceSystemReg).isFile()) {
         QFile sf(sourceSystemReg);
         if (sf.open(QIODevice::ReadOnly)) {
@@ -261,6 +356,10 @@ bool writeAeDebugSystemReg(const QString &sourceSystemReg,
         }
     }
     if (!base.endsWith('\n')) base.append('\n');
+    if (sourceSystemReg == destSystemReg
+        && base.contains("[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\AeDebug]")) {
+        return true;
+    }
     // Item #3: Configure AeDebug Auto=1 + winedbg --auto for BOTH 64-bit and 32-bit (Wow6432Node) processes,
     // redirecting both stdout and stderr to a dedicated sandbox log file so conhost.exe cannot swallow the backtrace!
     QString dbgCmd = QStringLiteral("winedbg --auto %ld %ld");
@@ -287,6 +386,27 @@ bool writeAeDebugSystemReg(const QString &sourceSystemReg,
                 "\"Debugger\"=\"");
     base.append(dbgBytes);
     base.append("\"\n");
+
+    // For fresh direct_exe Wine prefixes, map default Windows UI fonts to a host CJK font so
+    // Chinese/bilingual menus render crisply instead of tofu boxes ("口口口口")!
+    if (!cjkFont.fileName.isEmpty() && !cjkFont.familyName.isEmpty()
+        && !base.contains("[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontSubstitutes]")) {
+        const QByteArray fam = cjkFont.familyName.toUtf8();
+        const QByteArray linkVal = (cjkFont.fileName + QLatin1Char(',') + cjkFont.familyName).toUtf8();
+        base.append("\n[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontSubstitutes] 1899999999\n");
+        base.append("\"MS Shell Dlg\"=\"" + fam + "\"\n");
+        base.append("\"MS Shell Dlg 2\"=\"" + fam + "\"\n");
+        base.append("\"Tahoma\"=\"" + fam + "\"\n");
+        base.append("\"Segoe UI\"=\"" + fam + "\"\n");
+        base.append("\"SimSun\"=\"" + fam + "\"\n");
+        base.append("\"NSimSun\"=\"" + fam + "\"\n");
+        base.append("\"Microsoft YaHei\"=\"" + fam + "\"\n");
+        base.append("\n[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontLink\\\\SystemLink] 1899999999\n");
+        base.append("\"Tahoma\"=str(7):\"" + linkVal + "\\0\"\n");
+        base.append("\"Segoe UI\"=str(7):\"" + linkVal + "\\0\"\n");
+        base.append("\"Microsoft Sans Serif\"=str(7):\"" + linkVal + "\\0\"\n");
+        base.append("\"Lucida Sans Unicode\"=str(7):\"" + linkVal + "\\0\"\n");
+    }
 
     QFile df(destSystemReg);
     if (!df.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -635,6 +755,16 @@ bool L1Sandbox::buildLaunchCommand(const AppManifest &manifest,
                     QDir().mkpath(cowWork);
                     bwrapArgs << QStringLiteral("--overlay-src") << parentDir
                               << QStringLiteral("--overlay") << cowUpper << cowWork << parentDir;
+                } else if (entry.layoutType == QLatin1String("direct_exe")) {
+                    // Older bwrap (e.g. Debian 10/11 bwrap 0.4.x) lacks --overlay. Stage a disposable
+                    // writable copy inside the sandbox for compact portable Windows app dirs (<=256MB)
+                    // so portable apps like Notepad++ can initialize langs.xml/config.xml without touching host!
+                    const QString stagedAppDir = m_paths.containersDir + QStringLiteral("/direct-app-copy");
+                    if (copyPortableAppDirBounded(parentDir, stagedAppDir)) {
+                        bwrapArgs << QStringLiteral("--bind") << stagedAppDir << parentDir;
+                    } else {
+                        bwrapArgs << QStringLiteral("--ro-bind") << parentDir << parentDir;
+                    }
                 } else {
                     bwrapArgs << QStringLiteral("--ro-bind") << parentDir << parentDir;
                 }
@@ -695,19 +825,37 @@ bool L1Sandbox::buildLaunchCommand(const AppManifest &manifest,
         env.insert(QStringLiteral("WINEDEBUG"), QStringLiteral("err+all,+loaddll"));
     }
 
-    // For non-ExeHarbor direct_exe, assign isolated WINEPREFIX inside sandbox
+    // For non-ExeHarbor direct_exe, assign isolated WINEPREFIX inside sandbox.
+    // Match WINEARCH/#arch to the PE architecture (default win64 so PE32+ x64 apps and WoW64 32-bit apps
+    // both launch cleanly; without #arch=win64 in a freshly created system.reg, Wine treats the prefix as 32-bit
+    // and immediately aborts every 64-bit .exe!).
     QString prefixHint = resolveTaskPrefixPath(entry);
     if (entry.layoutType == QLatin1String("direct_exe")) {
         prefixHint = m_paths.containersDir + QStringLiteral("/direct-prefix");
         QDir().mkpath(prefixHint);
+        const QString directArch = QStringLiteral("win64");
         env.insert(QStringLiteral("WINEPREFIX"), prefixHint);
+        env.insert(QStringLiteral("WINEARCH"), directArch);
+        if (!env.contains(QStringLiteral("WINEDLLOVERRIDES"))) {
+            // Avoid 30-45s Wine Mono/Gecko download stalls & background winemenubuilder on fresh direct_exe prefixes
+            env.insert(QStringLiteral("WINEDLLOVERRIDES"), QStringLiteral("mscoree=d;mshtml=d;winemenubuilder.exe=d"));
+        }
+        const HostCjkFontChoice cjkFont = findHostCjkFont();
+        if (!cjkFont.hostPath.isEmpty()) {
+            const QString fontsDir = prefixHint + QStringLiteral("/drive_c/windows/Fonts");
+            QDir().mkpath(fontsDir);
+            const QString dstFont = fontsDir + QLatin1Char('/') + cjkFont.fileName;
+            if (!QFileInfo::exists(dstFont)) {
+                (void)QFile::link(cjkFont.hostPath, dstFont);
+            }
+        }
         const QString directSysReg = prefixHint + QStringLiteral("/system.reg");
-        (void)writeAeDebugSystemReg(directSysReg, directSysReg, m_paths.crashBacktraceLogPath);
+        (void)writeAeDebugSystemReg(directSysReg, directSysReg, m_paths.crashBacktraceLogPath, directArch, cjkFont);
         const QString directUserReg = prefixHint + QStringLiteral("/user.reg");
         const QString relaySpec = m_wineApiTraceEnabled
             ? buildWineRelayIncludeSpec(m_wineApiTraceModules)
             : QString();
-        (void)writeSandboxUserReg(directUserReg, directUserReg, relaySpec);
+        (void)writeSandboxUserReg(directUserReg, directUserReg, relaySpec, directArch);
     }
 
     if (cmdOut) {

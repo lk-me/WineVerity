@@ -269,7 +269,7 @@
   },
   "match_rules": {
     "desktop_categories": ["Office", "WordProcessor", "Spreadsheet", "Presentation"],
-    "exe_keywords": ["wps", "et", "wpp", "wpspdf", "winword", "excel", "powerpnt", "foxit", "acrobat", "sumatrapdf"],
+    "exe_keywords": ["wps", "et", "wpp", "wpspdf", "winword", "excel", "powerpnt", "foxit", "acrobat"],
     "pe_imports_any": ["comdlg32.dll", "winspool.drv", "riched20.dll", "usp10.dll"],
     "min_score": 20
   },

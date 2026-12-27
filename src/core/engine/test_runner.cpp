@@ -1077,12 +1077,16 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
                     if (!hasModal) break;
                     const QString tag = QStringLiteral("'%1'(0x%2)").arg(modalTarget.title).arg(modalTarget.windowId, 0, 16);
                     if (!dismissedPre.contains(tag)) dismissedPre.append(tag);
-                    if (attempt < 2) {
+                    if (attempt == 0) {
                         (void)session.display()->sendKeyCombo({QStringLiteral("Escape")}, modalTarget.windowId, opts.cancelFlag);
                         QThread::msleep(180);
-                    } else {
+                    } else if (attempt == 1) {
                         (void)session.display()->closeWindow(modalTarget.windowId);
-                        QThread::msleep(240);
+                        QThread::msleep(220);
+                    } else {
+                        // Some harmless [OK]-only startup info dialogs (e.g. Qt font notice) ignore Escape & WM_DELETE_WINDOW
+                        (void)session.display()->sendKeyCombo({QStringLiteral("Return")}, modalTarget.windowId, opts.cancelFlag);
+                        QThread::msleep(220);
                     }
                 }
                 }

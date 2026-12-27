@@ -95,8 +95,11 @@ int RunSession::resolvedReadyTimeoutMs(int stepTimeoutMs) const {
     if (crossArch) {
         return std::max(stepTimeoutMs, m_outcome.result.plan.thresholds.crossArchReadyTimeoutMs);
     }
-    // F10: Honor profile-level ready_timeout_ms (e.g. 120000 ms for Office) over L0 baseline step default (30000 ms)
-    const int profTimeout = m_outcome.result.plan.thresholds.readyTimeoutMs;
+    // F10: Honor profile-level ready_timeout_ms (e.g. 120000 ms for Office) over L0 baseline step default (30000 ms).
+    // For standalone direct_exe inputs running against a freshly created Wine prefix, allow at least 75000 ms
+    // so first-time wineboot prefix initialization never triggers false READY_TIMEOUT_NO_WINDOW.
+    const int directExeFloor = (selectedEntry.layoutType == QLatin1String("direct_exe")) ? 75000 : 0;
+    const int profTimeout = std::max(m_outcome.result.plan.thresholds.readyTimeoutMs, directExeFloor);
     if (profTimeout > 0) {
         return std::max(stepTimeoutMs, profTimeout);
     }

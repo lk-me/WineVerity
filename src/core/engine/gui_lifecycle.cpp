@@ -314,9 +314,9 @@ bool GuiLifecycle::isLikelyModalOrUtilityDialog(const WindowInfo &candidate, con
         && candidate.geometry.width() >= 500 && candidate.geometry.height() >= 360) {
         return false;
     }
-    // Common modal / tool / export / settings dialogs across Office, WPS, Adobe, and Win32 apps
+    // Common modal / tool / export / file-chooser / settings dialogs across Office, WPS, Adobe, Qt, and Win32 apps
     static const QRegularExpression kModalDialogTitleRx(
-        QStringLiteral(R"((输出为|导出为|导出PDF|导出OFD|打印|页面设置|另存为|查找和替换|查找与替换|AI校对|拼写检查|字数统计|文档加密|保护工作表|设置单元格格式|宏|加载项|^(导出|选项|设置|首选项|查找|替换|打开|插入|格式|字体|段落|样式|属性|关于|提示|警告|确认|校对|保护|密码|模板)$|\b(Export|Print|Page Setup|Save As|Find and Replace|Options|Settings|Preferences|Properties|About|Spell Check|Word Count|Macro|Add-ins)\b))"),
+        QStringLiteral(R"((输出为|导出为|导出PDF|导出OFD|打印|页面设置|另存为|查找和替换|查找与替换|AI校对|拼写检查|字数统计|文档加密|保护工作表|设置单元格格式|宏|加载项|^(导出|选项|设置|首选项|查找|替换|打开|插入|格式|字体|段落|样式|属性|关于|提示|警告|确认|校对|保护|密码|模板)$|\b(Export|Print|Page Setup|Save As|Find and Replace|Options|Settings|Preferences|Properties|About|Spell Check|Word Count|Macro|Add-ins|Open|Load|Save|Choose|Select File|Browse|New Image|Canvas Size|Resize|Customize|Configure|Plugins)\b))"),
         QRegularExpression::CaseInsensitiveOption);
     if (!title.isEmpty() && kModalDialogTitleRx.match(title).hasMatch()) {
         return true;
@@ -674,6 +674,15 @@ StepResult GuiLifecycle::waitBusinessReady(const StepSpec &step,
     int safeModeDismissAttempts = 0;
     const int effMinW = std::max(1, session.result().plan.thresholds.minMainWidth);
     const int effMinH = std::max(1, session.result().plan.thresholds.minMainHeight);
+    // Minimum sane business window size (matches baseline_l0 assert_window_ready 100x80 default):
+    // when an app briefly maps a tiny startup helper window (e.g. Notepad++ 139x63 "Configurator")
+    // before its real main window, grant a bounded grace window so we don't lock onto the tiny helper
+    // while still failing honestly with WINDOW_SIZE_BELOW_THRESHOLD if no larger window ever appears!
+    const int saneBusinessMinW = std::max(100, effMinW);
+    const int saneBusinessMinH = std::max(80, effMinH);
+    const qint64 smallWinGraceMs = std::min<qint64>(15000, std::max<qint64>(600, timeoutMs / 3));
+    QElapsedTimer smallWinTimer;
+    bool waitingPastSmallHelper = false;
     QString failReason;
     QString failDetail;
     WindowInfo lastCandidate;
@@ -778,12 +787,28 @@ StepResult GuiLifecycle::waitBusinessReady(const StepSpec &step,
         bool hadBlankOnlyThisTick = false;
         const WindowCandidateEval best = selectBestWindowCandidate(
             wins, infraPids, bizPids, session.display(),
-            effMinW, effMinH, excludeSplash, &sawSplashThisTick, &hadBlankOnlyThisTick);
+            saneBusinessMinW, saneBusinessMinH, excludeSplash, &sawSplashThisTick, &hadBlankOnlyThisTick);
 
         if (sawSplashThisTick) {
             session.sawSplashWindow = true;
         }
-        if (best.valid && best.meetsSize) {
+        const bool meetsProfileMin = best.valid
+            && best.win.geometry.width() >= effMinW
+            && best.win.geometry.height() >= effMinH;
+        const bool belowSaneBusiness = best.valid && !best.meetsSize;
+        if (belowSaneBusiness && meetsProfileMin) {
+            if (!waitingPastSmallHelper) {
+                waitingPastSmallHelper = true;
+                smallWinTimer.start();
+            }
+            if (smallWinTimer.elapsed() < smallWinGraceMs && session.remainingBudgetMs(deadlineMs) > 400) {
+                lastCandidate = best.win;
+                const qint64 rem = session.remainingBudgetMs(deadlineMs);
+                QThread::msleep(static_cast<unsigned long>(std::min<qint64>(200, rem)));
+                continue;
+            }
+        }
+        if (best.valid && (best.meetsSize || meetsProfileMin)) {
             const qint64 mapElapsed = session.launchAttemptTimer.isValid()
                 ? session.launchAttemptTimer.elapsed()
                 : stepTimer.elapsed();
@@ -1212,6 +1237,30 @@ StepResult GuiLifecycle::requestGracefulExit(const StepSpec &step,
         sr.observed = QStringLiteral("No active target window available to dispatch graceful exit");
         return sr;
     }
+
+    // Dismiss any leftover non-crash modal dialog (e.g. file chooser / options dialog) blocking mainWindow
+    // before dispatching graceful exit so WM_DELETE_WINDOW/Alt+F4 actually reaches the main window!
+    for (int md = 0; md < 2 && !session.isCancelled(); ++md) {
+        const quint64 actId = display->activeWindow();
+        if (actId == 0 || actId == session.mainWindow.windowId) break;
+        bool closedOne = false;
+        for (const WindowInfo &w : display->listWindows()) {
+            if (w.windowId == actId
+                && !StateKeeper::isWineCrashDialogWindow(w)
+                && isLikelyModalOrUtilityDialog(w, session.mainWindow)) {
+                (void)display->sendKeyCombo({QStringLiteral("Escape")}, actId, session.options().cancelFlag);
+                QThread::msleep(150);
+                if (display->activeWindow() == actId) {
+                    (void)display->closeWindow(actId);
+                    QThread::msleep(180);
+                }
+                closedOne = true;
+                break;
+            }
+        }
+        if (!closedOne) break;
+    }
+    (void)ensureLiveMainWindow(session, &recorder);
 
     if (exitAction == QLatin1String("return_key")) {
         const KeyComboResult kr = display->sendKeyCombo(

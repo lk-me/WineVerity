@@ -1087,23 +1087,50 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
                     }
                 }
                 if (needsOcrAugment) {
-                    // 1) 2x upscaled top Ribbon/menu strip (<= 152px covers Photoshop menu+options bar,
-                    //    WPS Ribbon, and Office Ribbon while cleanly excluding passive info/guest banners below!)
-                    const int ribbonH = std::min(frame.height(), 152);
+                    // 1a) Dedicated top menu-bar strip (y=0..36, 2x upscaled): evaluates light/dark polarity
+                    //     independently from the canvas below so mixed-polarity apps (e.g. VLC light menu bar
+                    //     above a pure-black video canvas, CAD/3D viewports) NEVER get their menu bar inverted!
                     QList<ControlNode> ribbonNodes;
-                    if (ribbonH >= 48) {
-                        const QImage ribbonCrop = frame.copy(0, 0, frame.width(), ribbonH)
-                                                      .scaled(frame.width() * 2, ribbonH * 2,
-                                                              Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-                        ribbonNodes = runOcrOnImage(ribbonCrop, 2.0, QPoint(0, 0));
-                        ocrNodes.append(ribbonNodes);
+                    const int menuStripH = std::min(frame.height(), 36);
+                    if (menuStripH >= 16) {
+                        const QImage menuCrop = frame.copy(0, 0, frame.width(), menuStripH)
+                                                    .scaled(frame.width() * 2, menuStripH * 2,
+                                                            Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                        const QList<ControlNode> menuNodes = runOcrOnImage(menuCrop, 2.0, QPoint(0, 0), QStringLiteral("6"));
+                        for (ControlNode mn : menuNodes) {
+                            mn.controlId = QStringLiteral("ocr_m_%1").arg(ribbonNodes.size() + 1);
+                            ribbonNodes.append(mn);
+                        }
                     }
+                    // 1b) 2x upscaled Ribbon/toolbar strip below the menu bar (y=28..152 covers Photoshop options bar,
+                    //     WPS Ribbon, and Office Ribbon while cleanly excluding passive info/guest banners below!)
+                    const int ribbonH = std::min(frame.height(), 152);
+                    const int ribY = (menuStripH >= 16 && ribbonH > 44) ? 28 : 0;
+                    const int ribSubH = ribbonH - ribY;
+                    if (ribSubH >= 24) {
+                        const QImage ribbonCrop = frame.copy(0, ribY, frame.width(), ribSubH)
+                                                      .scaled(frame.width() * 2, ribSubH * 2,
+                                                              Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                        const QList<ControlNode> subRibbonNodes = runOcrOnImage(ribbonCrop, 2.0, QPoint(0, ribY));
+                        for (const ControlNode &rn : subRibbonNodes) {
+                            bool dup = false;
+                            for (const ControlNode &ex : ribbonNodes) {
+                                if (ex.name.compare(rn.name, Qt::CaseInsensitive) == 0
+                                    && ex.rect.adjusted(-8, -6, 8, 6).intersects(rn.rect)) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup) ribbonNodes.append(rn);
+                        }
+                    }
+                    ocrNodes.append(ribbonNodes);
                     // 2) 1.5x upscaled Start-Screen / modal-dialog body region (captures "空白工作簿" & dialog buttons).
                     //    Skip scanning the live document canvas below the Ribbon when ocrWinId is mainWindow AND
-                    //    the top Ribbon already yielded >= 8 interactive labels — otherwise typed document text
+                    //    the top menu/Ribbon already yielded >= 6 interactive labels — otherwise typed document text
                     //    and guest info banners pollute the discovered control catalog!
                     const bool isActiveSecondaryWindow = (ocrWinId != session.mainWindow.windowId);
-                    if ((isActiveSecondaryWindow || ribbonNodes.size() < 8) && frame.height() > ribbonH + 30) {
+                    if ((isActiveSecondaryWindow || ribbonNodes.size() < 6) && frame.height() > ribbonH + 30) {
                         const int bodyY = std::max(0, ribbonH - 16);
                         const int bodyH = std::min(frame.height() - bodyY, 440);
                         if (bodyH >= 40) {

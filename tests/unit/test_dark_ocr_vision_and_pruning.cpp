@@ -1610,6 +1610,117 @@ private slots:
         }
         QVERIFY2(checkedHome, "Missing INV case for '开始'");
     }
+
+    void test19_EnglishFileDialogsAndSmallStartupHelperWindowGrace() {
+        // 1) English file chooser / load / open modal dialogs MUST be recognized as modal dialogs (LazPaint/Qt/Win32)
+        wv::WindowInfo lazMain;
+        lazMain.windowId = 0xe00002;
+        lazMain.title = QStringLiteral("640x480 - LazPaint 7.3 (64-bit)");
+        lazMain.geometry = QRect(0, 0, 1278, 771);
+
+        wv::WindowInfo loadDlg;
+        loadDlg.windowId = 0xe0003d;
+        loadDlg.title = QStringLiteral("Load selection");
+        loadDlg.geometry = QRect(120, 80, 960, 600);
+        QVERIFY(wv::GuiLifecycle::isLikelyModalOrUtilityDialog(loadDlg, lazMain));
+
+        wv::WindowInfo openTex;
+        openTex.windowId = 0xe0003a;
+        openTex.title = QStringLiteral("Open texture");
+        openTex.geometry = QRect(120, 80, 960, 600);
+        QVERIFY(wv::GuiLifecycle::isLikelyModalOrUtilityDialog(openTex, lazMain));
+
+        // 2) Tiny startup helper window (e.g. Notepad++ 139x63 "Configurator") appearing for 400 ms before
+        //    the real 1024x700 main window MUST NOT hijack BASE-02 wait_business_ready!
+        QTemporaryDir td;
+        QVERIFY(td.isValid());
+        const QString scriptPath = td.filePath(QStringLiteral("mock_npp.sh"));
+        {
+            QFile sf(scriptPath);
+            QVERIFY(sf.open(QIODevice::WriteOnly));
+            sf.write("#!/bin/sh\nsleep 30\n");
+        }
+        QVERIFY(QFile::setPermissions(scriptPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+
+        class TinyHelperThenMainDisplay : public wv::IDisplayDriver {
+        public:
+            bool running = false;
+            QElapsedTimer t;
+            QString driverName() const override { return QStringLiteral("tiny_helper_mock"); }
+            QStringList capabilities() const override {
+                return {QStringLiteral("display_capture"), QStringLiteral("window_match"),
+                        QStringLiteral("window_control"), QStringLiteral("pointer"), QStringLiteral("keyboard")};
+            }
+            QString displayName() const override { return QStringLiteral(":94"); }
+            QString xauthFile() const override { return {}; }
+            bool start(int, int, QString *) override { running = true; t.start(); return true; }
+            void stop() override { running = false; }
+            bool isRunning() const override { return running; }
+            QList<wv::WindowInfo> listWindows() override {
+                QList<wv::WindowInfo> out;
+                wv::WindowInfo helper;
+                helper.windowId = 0x4001;
+                helper.pid = 3001;
+                helper.title = QStringLiteral("Configurator");
+                helper.wmClass = QStringLiteral("notepad++.exe");
+                helper.geometry = QRect(10, 10, 139, 63);
+                out.append(helper);
+                if (t.elapsed() >= 450) {
+                    wv::WindowInfo mainW;
+                    mainW.windowId = 0x4002;
+                    mainW.pid = 3001;
+                    mainW.title = QStringLiteral("new 1 - Notepad++");
+                    mainW.wmClass = QStringLiteral("notepad++.exe");
+                    mainW.geometry = QRect(60, 40, 1024, 700);
+                    mainW.supportsDelete = true;
+                    out.append(mainW);
+                }
+                return out;
+            }
+            quint64 activeWindow() override { return (t.elapsed() >= 450) ? 0x4002 : 0x4001; }
+            bool activateWindow(quint64) override { return true; }
+            bool closeWindow(quint64) override { running = false; return true; }
+            bool pingWindow(quint64, int, int *ms) override { if (ms) *ms = 1; return true; }
+            QImage captureWindow(quint64 wid) override {
+                const QSize sz = (wid == 0x4002) ? QSize(1024, 700) : QSize(139, 63);
+                QImage img(sz, QImage::Format_RGB32);
+                img.fill(qRgb(245, 245, 245));
+                for (int y = 0; y < sz.height() / 2; ++y) {
+                    for (int x = 0; x < sz.width() / 2; ++x) {
+                        img.setPixel(x, y, qRgb(30 + (x % 180), 80 + (y % 120), 190));
+                    }
+                }
+                return img;
+            }
+            QImage captureScreen() override { return captureWindow(activeWindow()); }
+            bool sendClick(int, int, int = 1) override { return true; }
+            bool sendKeySym(quint32) override { return true; }
+            void releaseAllKeys() override {}
+        };
+
+        wv::TestRunner runner([](const QString &) -> wv::IDisplayDriver * {
+            return new TinyHelperThenMainDisplay();
+        });
+        wv::RunOptions opts;
+        opts.inputPath = scriptPath;
+        opts.profilesDir = QStringLiteral(WV_SOURCE_DIR "/profiles");
+        opts.reportBaseDir = td.filePath(QStringLiteral("rep"));
+        opts.explicitProfileId = QStringLiteral("PROFILE_UTILITY_TOOL");
+        opts.intensity = wv::Intensity::Low;
+        opts.stableWindowMsOverride = 100;
+        opts.readyTimeoutMsOverride = 5000;
+        opts.steadySampleMsOverride = 100;
+        opts.gracefulExitTimeoutMsOverride = 1000;
+        opts.disableProcessTelemetry = true;
+
+        const wv::RunOutcome out = runner.run(opts);
+        QHash<QString, wv::CaseResult> byId;
+        for (const auto &c : out.result.cases) byId.insert(c.caseId, c);
+        QVERIFY2(byId.contains(QStringLiteral("BASE-02")), "BASE-02 missing");
+        QCOMPARE(wv::toString(byId[QStringLiteral("BASE-02")].status), QStringLiteral("PASS"));
+        QVERIFY2(byId[QStringLiteral("BASE-02")].detail.contains(QStringLiteral("Notepad++")),
+                 qPrintable(byId[QStringLiteral("BASE-02")].detail));
+    }
 };
 
 QTEST_MAIN(TestDarkOcrVisionAndPruning)

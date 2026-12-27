@@ -1,6 +1,7 @@
 #include "engine/deep_ui_crawler.h"
 
 #include "ai/privacy_guard.h"
+#include "engine/gui_lifecycle.h"
 #include "engine/state_keeper.h"
 #include "parity/image_diff.h"
 #include "probe/locator_chain.h"
@@ -133,7 +134,15 @@ QStringList parseShortcutTokens(const QString &hint) {
     return out;
 }
 
+StepSpec makeHotkeyStep(const QString &id, const QStringList &keys);
+
 StepSpec makeClickStep(const QString &id, const UiNavStep &nav, bool requireObservableEffect = false) {
+    if (nav.role == QLatin1String("hotkey_trigger") && !nav.name.trimmed().isEmpty()) {
+        const QStringList keys = parseShortcutTokens(nav.name);
+        if (!keys.isEmpty()) {
+            return makeHotkeyStep(id, keys);
+        }
+    }
     StepSpec s;
     s.id = id;
     s.action = QStringLiteral("click");
@@ -1118,6 +1127,68 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
     (void)registerSnapshotNodes(rootTree, {}, {}, 1, false);
     res.totalControlsDiscovered = res.elements.size();
 
+    // Borderless / hidden-menu fallback (e.g. SumatraPDF, modern WinUI/UWP apps whose menu bar only
+    // appears on Alt+F while the start screen has < 3 real top-bar controls): probe Alt+F once so
+    // genuine Win32 #32768 menu items are discovered and verified instead of passive heading text!
+    int rootTopBarCount = 0;
+    for (const auto &el : res.elements) {
+        if (el.role == QLatin1String("tab_item") || el.role == QLatin1String("menu")) {
+            ++rootTopBarCount;
+        }
+    }
+    if (rootTopBarCount < 3 && display->supportsPopupObservation() && session.mainWindow.windowId != 0) {
+        (void)display->activateWindow(session.mainWindow.windowId);
+        const KeyComboResult altF = display->sendKeyCombo(
+            {QStringLiteral("Alt"), QStringLiteral("F")}, session.mainWindow.windowId, session.options().cancelFlag);
+        if (altF.ok) {
+            if (opts.postClickSettleMs > 0) {
+                QThread::msleep(static_cast<unsigned long>(std::max(opts.postClickSettleMs, 240)));
+            }
+            bool openedHiddenPopup = false;
+            for (const PopupWindowInfo &pw : display->listOverrideRedirectPopups()) {
+                if (ControlTreeSnapshot::isLikelyPopupMenuWindow(pw, session.mainWindow.geometry)) {
+                    openedHiddenPopup = true;
+                    break;
+                }
+            }
+            if (openedHiddenPopup) {
+                const ControlTreeSnapshot altSnap = probe->probe(session, 5000);
+                if (altSnap.valid) {
+                    UiNavStep altTrigger;
+                    altTrigger.name = QStringLiteral("Alt+F");
+                    altTrigger.role = QStringLiteral("hotkey_trigger");
+                    altTrigger.fullPath = QStringLiteral("文件(Alt+F)");
+                    const int addedAlt = registerSnapshotNodes(
+                        altSnap, QStringLiteral("文件(Alt+F)"), {altTrigger}, 2, true);
+                    res.totalControlsDiscovered = res.elements.size();
+                    if (addedAlt > 0) {
+                        // Drop passive non-clickable start-screen heading text (e.g. "最近打"/"开口") when
+                        // real Alt+F menu commands were discovered so dynamic execution focuses on real menus!
+                        QList<DiscoveredUiElement> filtered;
+                        for (const auto &el : res.elements) {
+                            if (el.depth == 1 && el.sourceLayer == QLatin1String("ocr")
+                                && !el.navigationChain.isEmpty()
+                                && el.navigationChain.first().role != QLatin1String("hotkey_trigger")) {
+                                continue;
+                            }
+                            filtered.append(el);
+                        }
+                        if (!filtered.isEmpty()) {
+                            res.elements = filtered;
+                            res.totalControlsDiscovered = res.elements.size();
+                        }
+                        recorder.recordEvent(QStringLiteral("deep_crawl"), {}, {}, QStringLiteral("DISCOVERED"), {},
+                                             QStringLiteral("Expanded hidden menu via Alt+F -> +%1 real menu item(s)").arg(addedAlt));
+                    }
+                }
+                (void)display->sendKeyCombo({QStringLiteral("Escape")}, session.mainWindow.windowId, session.options().cancelFlag);
+                if (opts.postClickSettleMs > 0) {
+                    QThread::msleep(static_cast<unsigned long>(std::min(opts.postClickSettleMs, 150)));
+                }
+            }
+        }
+    }
+
     // 2. Recursive prioritized BFS expansion:
     //    (a) Regular Ribbon/Menu tabs first -> exposes full toolbar commands across all tabs quickly;
     //    (b) Dropdown/split/combo buttons next (reusing active tab cache to avoid redundant clicks/probes);
@@ -1306,19 +1377,27 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
             continue;
         }
 
-        // CRITICAL: If clicking a supposed top-level tab/menu (e.g. Quick-Access Save icon misread by OCR as
-        // "DAP") actually opened a modal dialog (e.g. "另存为", "打开文件", "输出为PDF"), DO NOT catalog the
-        // modal dialog's controls as children of that tab and immediately dismiss the modal dialog so it
-        // NEVER blocks subsequent Ribbon tab expansions!
+        // CRITICAL: If clicking ANY control (tab, menu item, or button — e.g. Quick-Access Save icon "DAP"
+        // or LazPaint "Select > Load selection") opened a top-level modal dialog (e.g. "另存为", "Load selection",
+        // "Open texture"), DO NOT catalog the modal file-chooser's controls as children of that menu/tab, and
+        // immediately dismiss the modal dialog so it NEVER blocks subsequent Ribbon/menu crawl steps!
         const quint64 actAfterClick = display->activeWindow();
+        bool mainStillMapped = false;
+        WindowInfo actWinInfo;
+        for (const WindowInfo &w : display->listWindows()) {
+            if (w.windowId == session.mainWindow.windowId) mainStillMapped = true;
+            if (w.windowId == actAfterClick) actWinInfo = w;
+        }
         const bool openedModalDialog = (actAfterClick != 0 && session.mainWindow.windowId != 0
-                                        && actAfterClick != session.mainWindow.windowId);
-        if (openedModalDialog && isRibbonOrMenuTab(curCopy.role)) {
+                                        && actAfterClick != session.mainWindow.windowId)
+                                       || (!mainStillMapped && actWinInfo.windowId != 0
+                                           && GuiLifecycle::isLikelyModalOrUtilityDialog(actWinInfo, session.mainWindow));
+        if (openedModalDialog) {
             dismissTransientPopups(1);
             currentActiveTabName.clear();
             recorder.recordEvent(QStringLiteral("deep_crawl"), {}, {}, QStringLiteral("MODAL_DISMISSED_DURING_CRAWL"),
-                                 {}, QStringLiteral("Clicking '%1' opened modal window 0x%2; dismissed to keep Ribbon crawl clean")
-                                         .arg(curCopy.fullPath).arg(actAfterClick, 0, 16));
+                                 {}, QStringLiteral("Clicking '%1' opened modal window '%2' (0x%3); dismissed without cataloging dialog controls")
+                                         .arg(curCopy.fullPath, actWinInfo.title).arg(actAfterClick, 0, 16));
             continue;
         }
 
@@ -1624,6 +1703,42 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
                 cr.durationMs = 0;
                 recorder.recordCaseResult(cr);
                 continue;
+            }
+
+            // Close any app-spawned external browser window (e.g. Help menu opening Firefox/Chromium/winebrowser)
+            // that occludes mainWindow during inline dynamic sampling!
+            if (session.result().plan.appProfile != QLatin1String("PROFILE_BROWSER_NET")) {
+                QStringList closedExt;
+                for (const WindowInfo &w : display->listWindows()) {
+                    if (w.windowId == 0 || w.windowId == session.mainWindow.windowId) continue;
+                    if (StateKeeper::isWineCrashDialogWindow(w)) continue;
+                    const bool sameClass = !session.mainWindow.wmClass.isEmpty()
+                        && w.wmClass.compare(session.mainWindow.wmClass, Qt::CaseInsensitive) == 0;
+                    const bool samePid = (session.mainWindow.pid > 0 && w.pid > 0 && w.pid == session.mainWindow.pid);
+                    if (sameClass || samePid) continue;
+                    const QString hay = (w.wmClass + QLatin1Char(' ') + w.title).toLower();
+                    static const QStringList kHelpers = {
+                        QStringLiteral("firefox"), QStringLiteral("mozilla"), QStringLiteral("navigator"),
+                        QStringLiteral("chromium"), QStringLiteral("google-chrome"), QStringLiteral("chrome"),
+                        QStringLiteral("winebrowser"), QStringLiteral("iexplore"), QStringLiteral("msedge"),
+                        QStringLiteral("epiphany"), QStringLiteral("evince"), QStringLiteral("okular"),
+                    };
+                    for (const QString &tok : kHelpers) {
+                        if (hay.contains(tok)) {
+                            closedExt.append(w.title);
+                            (void)display->closeWindow(w.windowId);
+                            break;
+                        }
+                    }
+                }
+                if (!closedExt.isEmpty() && opts.postClickSettleMs > 0) {
+                    QThread::msleep(220);
+                    (void)display->activateWindow(session.mainWindow.windowId);
+                    recorder.recordEvent(QStringLiteral("lifecycle"), tc.caseId, {},
+                                         QStringLiteral("EXTERNAL_HELPER_WINDOW_CLOSED"), {},
+                                         QStringLiteral("Closed app-spawned external helper window(s) [%1] during dynamic sampling")
+                                             .arg(closedExt.join(QStringLiteral(", "))));
+                }
             }
 
             dismissTransientPopups(1);

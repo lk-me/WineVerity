@@ -7,7 +7,7 @@
   "login_gate_hint": "OPTIONAL",
   "match_rules": {
     "desktop_categories": ["Network", "WebBrowser"],
-    "exe_keywords": ["chrome", "msedge", "firefox", "360se", "qqbrowser", "opera", "brave", "browser"],
+    "exe_keywords": ["chrome", "msedge", "firefox", "360se", "qqbrowser", "opera", "brave", "vivaldi", "iexplore", "ucbrowser", "torbrowser"],
     "pe_imports_any": ["ws2_32.dll", "winhttp.dll", "wininet.dll", "crypt32.dll"],
     "min_score": 20
   },
