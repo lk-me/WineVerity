@@ -1806,7 +1806,95 @@ private slots:
         QVERIFY(wv::LocatorChain::isLikelyOcrNoiseLabel(QStringLiteral("Enter")));
         QVERIFY(wv::LocatorChain::isLikelyOcrNoiseLabel(QStringLiteral("DEL")));
         QVERIFY(wv::LocatorChain::isLikelyOcrNoiseLabel(QStringLiteral("Fl12")));
+        QVERIFY(wv::LocatorChain::isLikelyOcrNoiseLabel(QStringLiteral("Shift L")));
         QVERIFY(!wv::LocatorChain::isLikelyOcrNoiseLabel(QStringLiteral("Home")));
+    }
+
+    void test21_PopupLowContrastGeometryAndDualSideR9AnchorGuard() {
+        class GeoContrastDisplay : public wv::IDisplayDriver {
+        public:
+            QImage screen;
+            QList<wv::PopupWindowInfo> popups;
+            QString driverName() const override { return QStringLiteral("geo_contrast_mock"); }
+            QStringList capabilities() const override { return {}; }
+            QString displayName() const override { return {}; }
+            QString xauthFile() const override { return {}; }
+            bool start(int, int, QString *) override { return true; }
+            void stop() override {}
+            bool isRunning() const override { return true; }
+            QList<wv::WindowInfo> listWindows() override { return {}; }
+            QImage captureWindow(quint64) override { return screen; }
+            QImage captureScreen() override { return screen; }
+            bool pingWindow(quint64, int, int *) override { return true; }
+            bool closeWindow(quint64) override { return true; }
+            bool activateWindow(quint64) override { return true; }
+            bool sendKeySym(quint32) override { return true; }
+            bool sendClick(int, int, int = 1) override { return true; }
+            void releaseAllKeys() override {}
+            bool supportsPopupObservation() const override { return true; }
+            QList<wv::PopupWindowInfo> listOverrideRedirectPopups() override { return popups; }
+        };
+
+        GeoContrastDisplay disp;
+        disp.screen = QImage(800, 600, QImage::Format_RGB32);
+        disp.screen.fill(qRgb(240, 240, 240));
+        // Paint low-contrast disabled gray menu text (~lumaStdDev 6.5) inside (60, 70, 90, 20)
+        for (int y = 72; y < 88; ++y) {
+            for (int x = 64; x < 140; ++x) {
+                const int v = ((x + y) % 2 == 0) ? 226 : 240;
+                disp.screen.setPixel(x, y, qRgb(v, v, v));
+            }
+        }
+        // Leave (60, 120, 90, 20) pure flat background (lumaStdDev = 0.0)
+        wv::PopupWindowInfo pop;
+        pop.windowId = 0x7001;
+        pop.geometry = QRect(40, 50, 200, 200);
+        pop.windowType = QStringLiteral("popup_menu");
+        disp.popups = {pop};
+
+        wv::LocatorContext ctx;
+        ctx.display = &disp;
+        ctx.windowId = 0x100;
+        ctx.windowGeometry = QRect(0, 0, 800, 600);
+        ctx.capabilities.offlineOcrAvailable = true;
+
+        // 1) Inside verified open popup: faint disabled gray menu text (lumaStdDev ~7) passes,
+        //    while solid blank background (lumaStdDev 0) is STILL rejected!
+        wv::LocatorTarget tGray;
+        tGray.targetName = QStringLiteral("Redo");
+        tGray.targetRole = QStringLiteral("menu_item");
+        tGray.targetPath = QStringLiteral("Edit > Redo");
+        tGray.recordedRect = QRect(60, 70, 90, 20);
+        const wv::LocatorMatch mGray = wv::LocatorChain::locateViaRecordedGeometry(tGray, ctx);
+        QVERIFY2(mGray.ok, qPrintable(mGray.detail));
+
+        wv::LocatorTarget tBlank = tGray;
+        tBlank.recordedRect = QRect(60, 120, 90, 20);
+        const wv::LocatorMatch mBlank = wv::LocatorChain::locateViaRecordedGeometry(tBlank, ctx);
+        QVERIFY(!mBlank.ok);
+        QCOMPARE(mBlank.reasonCode, QStringLiteral("CLICK_TARGET_NOT_FOUND"));
+
+        // Outside popup (top bar item without popup coverage), low contrast < 10.0 is STILL rejected!
+        wv::LocatorTarget tTopLow;
+        tTopLow.targetName = QStringLiteral("Edit");
+        tTopLow.targetRole = QStringLiteral("tab_item");
+        tTopLow.recordedRect = QRect(60, 70, 90, 20);
+        const wv::LocatorMatch mTopLow = wv::LocatorChain::locateViaRecordedGeometry(tTopLow, ctx);
+        QVERIFY(!mTopLow.ok);
+
+        // 2) Dual-side R9 guard on locateViaRecordedAnchor: even if wanted target looks harmless,
+        //    if live OCR at recordedRect reads a session-losing label ("退出"), it MUST block with R9!
+        ctx.ocrOverride = [](const QImage &, const QPoint &) -> QList<wv::ControlNode> {
+            wv::ControlNode n;
+            n.name = QStringLiteral("退出");
+            return {n};
+        };
+        wv::LocatorTarget tDrift;
+        tDrift.targetName = QStringLiteral("退出(X)");
+        tDrift.recordedRect = QRect(60, 70, 90, 20);
+        const wv::LocatorMatch mDrift = wv::LocatorChain::locateViaRecordedAnchor(tDrift, ctx);
+        QVERIFY(!mDrift.ok && mDrift.destructive);
+        QCOMPARE(mDrift.reasonCode, QStringLiteral("CLICK_TARGET_DESTRUCTIVE"));
     }
 };
 

@@ -625,3 +625,26 @@
     - **总有效通过率：`1,406/1,489 (94.4%)`**（动态用例 **`1,404/1,486 = 94.5%`**，执行通过率 **`1,404/1,420 = 98.9%`**）；
     - 8 大动态维度全部超过 91% 通过（`UND 97.1%` / `CMB 96.0%` / `DAT 94.3%` / `KEY 93.6%` / `REP 93.6%` / `RND 92.9%` / `RSZ 92.9%` / `INV 91.4%`）；
     - 全量 1,486 条仅消耗 **62/400 次**视觉 API（`memo_patch_verified=3,985`、`recorded_anchor_geometry=139`、`recorded_anchor_ocr=57`、`offline_ocr=52`、`vision_som=62`、`win32_control_tree=3`），耗时约 90 分钟，`run_status=COMPLETED`、`cleanup_status=OK`（`BASE-06` 退出超时，无僵尸进程，资源回收正常）。
+
+### 2026-12-26 ~ 2026-12-27（跨多类型应用通用适配与 3,500+ 全量实跑闭环）
+
+在 WPS Office 12、Photoshop CS6 以及 6 类零登录常见 Windows 应用（Notepad++ 8.9.9.1、SumatraPDF 3.6.1、7-Zip 26.06、LazPaint 7.3、VLC 3.0.24、DB Browser for SQLite 3.13.1）上开启 3,500+ 全量编录与回测，集中解决跨架构通用性与大规模回放瓶颈（commits `752d937`、`b10676c`、`e2acb35`、`a07f6dd`、`d000328`）：
+
+- **跨应用控件发现与菜单栏全覆盖（[control_probe.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/probe/control_probe.cpp)、[deep_ui_crawler.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/deep_ui_crawler.cpp)）**：
+  - 支持自适应极性拆行（VLC 亮菜单栏 + 纯黑画布）与顶栏 `--psm 6` 水平补全（7-Zip / DB Browser 中文助记符菜单），并按同水平行提升全排顶栏菜单为可扩展 `tab_item`；
+  - 放行 Wine 下 Qt5 `QMenu` 有界弹出窗口（保留 `>=70%` 全屏覆盖与 `tooltip`/`splash` 过滤）；排除 `SysTabControl32`、`Scintilla`/`RichEdit*`、`DocView`/`MsoDock*` 等纯容器；
+  - 无边框隐藏菜单扩展 `Alt+F/V/G/Z/A/S/H` 遍历（SumatraPDF 发现 67 控件 / 3,500 用例）；
+  - 过滤全屏/隐藏菜单/专注模式/外链捐赠等破坏窗口框架的菜单项，修正 `isPersistentRibbonUi` 判定避免误伤经典 Win32 菜单，并强制要求出现**全新级联子菜单窗口**才注册深度 ≥3 子项（彻底消除 `Edit > Paste > ...` / `文件 > 合并文件 > ...` 虚假 3 级链）。
+- **直跑 `.exe` 环境与弹窗/浏览器治理（[l1_sandbox.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/drivers/sandbox/l1_sandbox.cpp)、[gui_lifecycle.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/gui_lifecycle.cpp)、[test_runner.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/test_runner.cpp)、[ui_actions.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/ui_actions.cpp)）**：
+  - `direct_exe` 统一配置 `WINEARCH=win64`、宿主中文字体软链与 `FontSubstitutes`、无 overlay 宿主的可写临时应用副本（`<=256 MB`）及 75s 冷启动就绪下限；
+  - 模态对话框与启动辅助小窗隔离（不劫持 `mainWindow`），补充 Win32 `MB_YESNO` `'N'` 键安全取消与用例内异步外部浏览器（Firefox/Chromium）自动关闭及焦点恢复。
+- **3,500+ 回放 10×–15× 提速且零降级断言（[ui_actions.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/ui_actions.cpp)、[locator_chain.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/probe/locator_chain.cpp)）**：
+  - 未命中像素缓存时优先走 35ms `recorded_anchor_ocr`（双侧 R9 拦截）与 15ms Phase-2 `recorded_anchor_geometry`（带实时弹出菜单覆盖 + 非空字形 + R9 守卫；已验证弹出菜单内低对比度灰字阈值 `lumaStdDev >= 4.0`），跳过无谓 2–3s Wine 探针启动；U4 路径回退跳过 `(Alt+X)` 热键父节点。
+- **虚拟机 3,500+ 规模实跑验收（`exe-harbor-debian11`, `wine-11.16`）**：
+  - **SumatraPDF 3.6.1 全量回放**（`sumatrapdf-3-6-1-64_20261227T082429611Z_eb59e940`，`COMPLETED / OK`，146.7 min）：
+    - **实际执行率 `3,229/3,399 (95.0%)`**，**有效验证率 `3,158/3,399 (92.9%)`**（`FIXED 3/3 = 100.0%`，`DYNAMIC 3,155/3,396 = 92.9%`，执行通过率 `97.8%`；`INV/RND/UND/REP/KEY/DAT` 均 ≥97.0%，`XMOD` 2,574/2,717 = 94.7%）。
+  - **Notepad++ 8.9.9.1 全量 3,503 队列**（`notepad_20261227T054125630Z_a0d62b7e`，120 min 优雅归档）：
+    - 实跑 `917` 条动态用例：**`EXEC = 915/917 (99.8%)`**，**`PASS = 898/917 (97.9%)`**（`UND/REP/KEY` 全部 `132/132 = 100.0%`，`CMB 255/257 = 99.2%`）。
+  - **Phase 1 编录规模**：Notepad++ `132 控件 / 3,500 用例`、SumatraPDF `67 控件 / 3,500 用例`、LazPaint `65 控件 / 3,500 用例`、7-Zip `51 控件 / 2,583 用例`、VLC `47 控件 / 2,346 用例`、DB Browser `13 控件 / 114 用例`。
+  - **回归门禁**：[test_dark_ocr_vision_and_pruning.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/tests/unit/test_dark_ocr_vision_and_pruning.cpp) 21/21 PASS，全量 **28/28 CTest PASS**、`scripts/validate_profiles.py` PASS、`build/cli-noxcb` PASS、Debian 10 `.deb`（`max GLIBC 2.17 <= 2.28`）构建与虚拟机部署通过。
+
