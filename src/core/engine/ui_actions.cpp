@@ -489,18 +489,40 @@ StepResult UiActions::hotkey(const StepSpec &step,
         const quint64 actAfterEsc = display->activeWindow();
         if (actAfterEsc != 0 && actAfterEsc != session.mainWindow.windowId) {
             // Some app modal/optional-login dialogs (including cross-process cloud login prompts like
-            // WPS wpscloudsvr / Office AAD broker) ignore Escape and only dismiss via WM_DELETE_WINDOW;
-            // close only verified non-crash modal or optional login dialogs!
+            // WPS wpscloudsvr / Office AAD broker) or app-spawned external browsers (Help -> Firefox/Chromium)
+            // ignore Escape and only dismiss via WM_DELETE_WINDOW; close only verified non-crash modals,
+            // optional login dialogs, or foreign external helper browsers (never when testing a browser app!).
+            const bool isBrowserTarget = (session.result().plan.appProfile == QLatin1String("PROFILE_BROWSER_NET"));
             for (const WindowInfo &w : display->listWindows()) {
-                if (w.windowId == actAfterEsc
-                    && !StateKeeper::isWineCrashDialogWindow(w)
-                    && (GuiLifecycle::isLoginDialogWindow(w)
-                        || (actAfterEsc == dispatchWinId
-                            && GuiLifecycle::isLikelyModalOrUtilityDialog(w, session.mainWindow)))) {
-                    (void)display->closeWindow(actAfterEsc);
-                    QThread::msleep(150);
-                    break;
+                if (w.windowId != actAfterEsc) continue;
+                if (StateKeeper::isWineCrashDialogWindow(w)) break;
+                const bool sameClass = !session.mainWindow.wmClass.isEmpty()
+                    && w.wmClass.compare(session.mainWindow.wmClass, Qt::CaseInsensitive) == 0;
+                const bool samePid = (session.mainWindow.pid > 0 && w.pid > 0 && w.pid == session.mainWindow.pid);
+                bool isExternalBrowser = false;
+                if (!isBrowserTarget && !sameClass && !samePid) {
+                    const QString hay = (w.wmClass + QLatin1Char(' ') + w.title).toLower();
+                    static const QStringList kExtHelpers = {
+                        QStringLiteral("firefox"), QStringLiteral("mozilla"), QStringLiteral("navigator"),
+                        QStringLiteral("chromium"), QStringLiteral("google-chrome"), QStringLiteral("chrome"),
+                        QStringLiteral("winebrowser"), QStringLiteral("iexplore"), QStringLiteral("msedge"),
+                        QStringLiteral("epiphany"), QStringLiteral("evince"), QStringLiteral("okular"),
+                    };
+                    for (const QString &tok : kExtHelpers) {
+                        if (hay.contains(tok)) {
+                            isExternalBrowser = true;
+                            break;
+                        }
+                    }
                 }
+                if (isExternalBrowser
+                    || GuiLifecycle::isLoginDialogWindow(w)
+                    || (actAfterEsc == dispatchWinId
+                        && GuiLifecycle::isLikelyModalOrUtilityDialog(w, session.mainWindow))) {
+                    (void)display->closeWindow(actAfterEsc);
+                    QThread::msleep(isExternalBrowser ? 240 : 150);
+                }
+                break;
             }
         }
         if (display->activeWindow() != session.mainWindow.windowId) {
