@@ -3,6 +3,7 @@
 #include "ai/privacy_guard.h"
 #include "engine/lifecycle_strategy.h"
 #include "engine/state_keeper.h"
+#include "parity/image_diff.h"
 #include "probe/control_probe.h"
 
 #include <QBuffer>
@@ -330,6 +331,111 @@ bool GuiLifecycle::isLikelyModalOrUtilityDialog(const WindowInfo &candidate, con
         if (mainArea > 0 && candArea * 100LL < mainArea * 75LL) {
             return true;
         }
+    }
+    return false;
+}
+
+bool GuiLifecycle::isForeignExternalWindow(const WindowInfo &w,
+                                           const WindowInfo &mainWin,
+                                           const QSet<qint64> &appPids,
+                                           bool isBrowserTarget) {
+    if (isBrowserTarget || w.windowId == 0 || w.windowId == mainWin.windowId) {
+        return false;
+    }
+    if (StateKeeper::isWineCrashDialogWindow(w)) {
+        return false;
+    }
+    if (w.transientFor != 0 && w.transientFor == mainWin.windowId) {
+        return false;
+    }
+    const bool sameClass = !mainWin.wmClass.isEmpty()
+        && w.wmClass.compare(mainWin.wmClass, Qt::CaseInsensitive) == 0;
+    const bool samePid = (mainWin.pid > 0 && w.pid > 0 && w.pid == mainWin.pid)
+        || (w.pid > 0 && appPids.contains(w.pid));
+    if (sameClass || samePid) {
+        return false;
+    }
+    const QString clsLow = w.wmClass.trimmed().toLower();
+    const QString hay = (clsLow + QLatin1Char(' ') + w.title.trimmed().toLower());
+    // Explicit Wine external URL/help launcher processes
+    if (clsLow.contains(QLatin1String("winebrowser")) || clsLow.contains(QLatin1String("iexplore"))) {
+        return true;
+    }
+    // If mainWindow is a Wine Windows app (*.exe WM_CLASS), ANY non-.exe Linux native host window
+    // from a foreign PID (Firefox, Chromium, Evince, Okular, Yelp, xdg-open helper, etc.) is a
+    // foreign external helper application — zero hardcoded browser name list required!
+    const bool mainIsWineExe = mainWin.wmClass.trimmed().endsWith(QLatin1String(".exe"), Qt::CaseInsensitive);
+    const bool candIsWineExe = clsLow.endsWith(QLatin1String(".exe"));
+    if (mainIsWineExe && !candIsWineExe && !clsLow.isEmpty()) {
+        if (clsLow.contains(QLatin1String("openbox")) || clsLow.contains(QLatin1String("wine"))) {
+            return false;
+        }
+        return true;
+    }
+    // Fallback for non-.exe mainWindow (e.g. mock/native Linux tests)
+    static const QStringList kExternalHelpers = {
+        QStringLiteral("firefox"), QStringLiteral("mozilla"), QStringLiteral("navigator"),
+        QStringLiteral("chromium"), QStringLiteral("google-chrome"), QStringLiteral("chrome"),
+        QStringLiteral("winebrowser"), QStringLiteral("iexplore"), QStringLiteral("msedge"),
+        QStringLiteral("epiphany"), QStringLiteral("evince"), QStringLiteral("okular"),
+    };
+    for (const QString &tok : kExternalHelpers) {
+        if (hay.contains(tok)) return true;
+    }
+    return false;
+}
+
+bool GuiLifecycle::isChromeInvariantViolated(const QRect &baselineGeom,
+                                             const QRect &currentGeom,
+                                             const QSize &screenSize,
+                                             const QImage &baselineTopBand,
+                                             const QImage &currentTopBand,
+                                             QString *reasonOut) {
+    if (reasonOut) reasonOut->clear();
+    if (!baselineGeom.isValid() || !currentGeom.isValid()) {
+        return false;
+    }
+    double topDiff = 0.0;
+    bool topDiffValid = false;
+    double baseLumaStd = 0.0;
+    double curLumaStd = 0.0;
+    if (!baselineTopBand.isNull() && !currentTopBand.isNull()
+        && baselineTopBand.width() >= 64 && baselineTopBand.height() >= 12) {
+        const QImage curAligned = (currentTopBand.size() == baselineTopBand.size())
+            ? currentTopBand
+            : currentTopBand.scaled(baselineTopBand.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        const ImageDiffResult dr = ImageDiff::compare(baselineTopBand, curAligned, QRect(), 18);
+        if (dr.comparable) {
+            topDiff = dr.pixelDiffRatio;
+            topDiffValid = true;
+        }
+        baseLumaStd = IDisplayDriver::analyzeBlankness(baselineTopBand).lumaStdDev;
+        curLumaStd = IDisplayDriver::analyzeBlankness(curAligned).lumaStdDev;
+    }
+
+    if (screenSize.isValid() && screenSize.width() >= 640 && screenSize.height() >= 480) {
+        const bool baseWasNonFullscreen = (baselineGeom.width() < screenSize.width() - 12)
+            || (baselineGeom.height() < screenSize.height() - 12);
+        const bool curCoversFullScreen = (currentGeom.width() >= screenSize.width() - 4)
+            && (currentGeom.height() >= screenSize.height() - 4);
+        if (baseWasNonFullscreen && curCoversFullScreen
+            && (!topDiffValid || topDiff >= 0.02 || curLumaStd < baseLumaStd * 0.6)) {
+            if (reasonOut) {
+                *reasonOut = QStringLiteral("Window entered fullscreen (%1x%2 -> %3x%4, topBandDiff=%5)")
+                    .arg(baselineGeom.width()).arg(baselineGeom.height())
+                    .arg(currentGeom.width()).arg(currentGeom.height())
+                    .arg(topDiff, 0, 'f', 3);
+            }
+            return true;
+        }
+    }
+
+    if (topDiffValid && baseLumaStd >= 12.0 && curLumaStd < 4.5 && topDiff >= 0.02) {
+        if (reasonOut) {
+            *reasonOut = QStringLiteral("Top menu chrome vanished (lumaStdDev %1 -> %2, diff=%3)")
+                .arg(baseLumaStd, 0, 'f', 1).arg(curLumaStd, 0, 'f', 1).arg(topDiff, 0, 'f', 3);
+        }
+        return true;
     }
     return false;
 }

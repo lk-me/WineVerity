@@ -44,6 +44,7 @@ public:
     bool setClipboardText(const QString &text) override;
     QString getClipboardText() override;
     bool sendClick(int x, int y, int button = 1) override;
+    bool movePointer(int x, int y) override;
     void releaseAllKeys() override;
 
     QList<PopupWindowInfo> listOverrideRedirectPopups() override;

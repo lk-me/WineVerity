@@ -100,6 +100,11 @@ public:
     virtual bool setClipboardText(const QString &text) { Q_UNUSED(text); return false; }
     virtual QString getClipboardText() { return {}; }
     virtual bool sendClick(int x, int y, int button = 1) = 0;
+    virtual bool movePointer(int x, int y) {
+        Q_UNUSED(x);
+        Q_UNUSED(y);
+        return false;
+    }
     virtual void releaseAllKeys() = 0;
 
     virtual QList<PopupWindowInfo> listOverrideRedirectPopups() { return {}; }

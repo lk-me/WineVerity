@@ -45,39 +45,34 @@ QStringList readStringArrayParam(const QJsonObject &params, const QString &key) 
 }
 
 // Fast-path (~0.1 ms when mainWindow is active): dismiss an asynchronously spawned foreign
-// external browser window (e.g. Help > Documentation launching Firefox/Chromium mid-case)
-// without touching same-app dialogs, Wine crash dialogs, or browser apps under test.
+// external window (any non-app host browser/viewer/winebrowser) occluding mainWindow.
 bool dismissForeignExternalBrowserIfOccluding(IDisplayDriver *display, const RunSession &session) {
     if (!display || session.mainWindow.windowId == 0) return false;
-    if (session.result().plan.appProfile == QLatin1String("PROFILE_BROWSER_NET")) return false;
+    const bool isBrowserTarget = (session.result().plan.appProfile == QLatin1String("PROFILE_BROWSER_NET"));
+    if (isBrowserTarget) return false;
     const quint64 actId = display->activeWindow();
     if (actId == 0 || actId == session.mainWindow.windowId) return false;
     for (const WindowInfo &w : display->listWindows()) {
         if (w.windowId != actId) continue;
-        if (StateKeeper::isWineCrashDialogWindow(w)) return false;
-        const bool sameClass = !session.mainWindow.wmClass.isEmpty()
-            && w.wmClass.compare(session.mainWindow.wmClass, Qt::CaseInsensitive) == 0;
-        const bool samePid = (session.mainWindow.pid > 0 && w.pid > 0 && w.pid == session.mainWindow.pid);
-        if (sameClass || samePid) return false;
-        const QString hay = (w.wmClass + QLatin1Char(' ') + w.title).toLower();
-        static const QStringList kExtHelpers = {
-            QStringLiteral("firefox"), QStringLiteral("mozilla"), QStringLiteral("navigator"),
-            QStringLiteral("chromium"), QStringLiteral("google-chrome"), QStringLiteral("chrome"),
-            QStringLiteral("winebrowser"), QStringLiteral("iexplore"), QStringLiteral("msedge"),
-            QStringLiteral("epiphany"), QStringLiteral("evince"), QStringLiteral("okular"),
-        };
-        for (const QString &tok : kExtHelpers) {
-            if (hay.contains(tok)) {
-                (void)display->closeWindow(actId);
-                QThread::msleep(240);
-                (void)display->activateWindow(session.mainWindow.windowId);
-                QThread::msleep(120);
-                return true;
-            }
+        if (GuiLifecycle::isForeignExternalWindow(w, session.mainWindow, {}, false)) {
+            (void)display->closeWindow(actId);
+            QThread::msleep(240);
+            (void)display->activateWindow(session.mainWindow.windowId);
+            QThread::msleep(120);
+            return true;
         }
         return false;
     }
     return false;
+}
+
+// Parks pointer at a neutral bottom-right corner outside the top menu/Ribbon band so Win32/Qt
+// hover highlights never corrupt live pixel patches or turn black menu text into white-on-blue.
+void parkPointerAwayFromTopChrome(IDisplayDriver *display, const WindowInfo &mainWin) {
+    if (!display || !mainWin.geometry.isValid() || mainWin.geometry.height() < 120) return;
+    const int safeX = std::max(mainWin.geometry.left() + 4, mainWin.geometry.right() - 8);
+    const int safeY = std::max(mainWin.geometry.top() + 80, mainWin.geometry.bottom() - 8);
+    (void)display->movePointer(safeX, safeY);
 }
 
 QRect menuObserveRectFor(const WindowInfo &win) {
@@ -533,25 +528,8 @@ StepResult UiActions::hotkey(const StepSpec &step,
             for (const WindowInfo &w : display->listWindows()) {
                 if (w.windowId != actAfterEsc) continue;
                 if (StateKeeper::isWineCrashDialogWindow(w)) break;
-                const bool sameClass = !session.mainWindow.wmClass.isEmpty()
-                    && w.wmClass.compare(session.mainWindow.wmClass, Qt::CaseInsensitive) == 0;
-                const bool samePid = (session.mainWindow.pid > 0 && w.pid > 0 && w.pid == session.mainWindow.pid);
-                bool isExternalBrowser = false;
-                if (!isBrowserTarget && !sameClass && !samePid) {
-                    const QString hay = (w.wmClass + QLatin1Char(' ') + w.title).toLower();
-                    static const QStringList kExtHelpers = {
-                        QStringLiteral("firefox"), QStringLiteral("mozilla"), QStringLiteral("navigator"),
-                        QStringLiteral("chromium"), QStringLiteral("google-chrome"), QStringLiteral("chrome"),
-                        QStringLiteral("winebrowser"), QStringLiteral("iexplore"), QStringLiteral("msedge"),
-                        QStringLiteral("epiphany"), QStringLiteral("evince"), QStringLiteral("okular"),
-                    };
-                    for (const QString &tok : kExtHelpers) {
-                        if (hay.contains(tok)) {
-                            isExternalBrowser = true;
-                            break;
-                        }
-                    }
-                }
+                const bool isExternalBrowser = GuiLifecycle::isForeignExternalWindow(
+                    w, session.mainWindow, {}, isBrowserTarget);
                 if (isExternalBrowser
                     || GuiLifecycle::isLoginDialogWindow(w)
                     || (actAfterEsc == dispatchWinId
@@ -565,6 +543,7 @@ StepResult UiActions::hotkey(const StepSpec &step,
         if (display->activeWindow() != session.mainWindow.windowId) {
             (void)display->activateWindow(session.mainWindow.windowId);
         }
+        parkPointerAwayFromTopChrome(display, session.mainWindow);
     }
     sr.durationMs = t.elapsed();
     sr.extra = QJsonObject{
@@ -1476,6 +1455,14 @@ StepResult UiActions::click(const StepSpec &step,
                 break;
             }
         }
+    }
+    const bool isTopLevelMenuClick = !targetPath.contains(QLatin1Char('>'))
+        && (targetRole == QLatin1String("tab_item") || targetRole == QLatin1String("menu"));
+    if (hasOpenPopupBeforeClick && isTopLevelMenuClick) {
+        // Prevent clicking an already-open top-level menu from toggling it closed before child clicks run
+        (void)display->sendKeyCombo({QStringLiteral("Escape")}, session.mainWindow.windowId, session.options().cancelFlag);
+        QThread::msleep(120);
+        hasOpenPopupBeforeClick = false;
     }
     if (!hasOpenPopupBeforeClick && !display->activateWindow(session.mainWindow.windowId)) {
         sr.durationMs = t.elapsed();

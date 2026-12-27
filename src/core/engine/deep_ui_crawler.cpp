@@ -426,7 +426,8 @@ QList<TestCaseSpec> DeepUiCrawler::authorCasesFromElements(const QList<Discovere
                                                            const QSet<QString> &reservedIds,
                                                            int maxCases,
                                                            bool includeMultiDimensionVariants,
-                                                           QMap<QString, int> *byModuleOut) {
+                                                           QMap<QString, int> *byModuleOut,
+                                                           bool includeResizeVariants) {
     if (byModuleOut) byModuleOut->clear();
     QList<TestCaseSpec> out;
     if (elements.isEmpty() || maxCases <= 0) return out;
@@ -726,6 +727,8 @@ QList<TestCaseSpec> DeepUiCrawler::authorCasesFromElements(const QList<Discovere
     if (out.size() >= cap) return out;
 
     // Pass 5: Window resize & layout redraw consistency after invoking each discovered control
+    // (Skipped automatically when runtime self-check proved the window refuses WM_SIZE, avoiding 60+ duplicate RSZ fails.)
+    if (includeResizeVariants)
     for (const DiscoveredUiElement &el : elements) {
         if (out.size() >= cap) break;
         const QString mod = moduleNameForElement(el);
@@ -968,7 +971,53 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
     }
     (void)display->activateWindow(session.mainWindow.windowId);
 
-    // 1. Probe root UI snapshot (HWND + Win32 HMENU recursive menus + MSAA Ribbon/Toolbar)
+    // 1. Capture Window Chrome Invariant baseline (geometry, screen size, top menu band pixels)
+    //    and run a single lightweight windowResizable self-check (~250 ms) so non-resizable
+    //    borderless/kiosk apps do not multiply 1 unsupported WM_SIZE into 60+ duplicate RSZ fails.
+    const QRect baselineMainGeom = session.mainWindow.geometry;
+    const QImage baselineScreen = display->captureScreen();
+    const QSize baselineScreenSize = baselineScreen.isNull() ? QSize() : baselineScreen.size();
+    auto captureMainTopBand = [&]() -> QImage {
+        const QImage wFrame = display->captureWindow(session.mainWindow.windowId);
+        if (wFrame.isNull() || wFrame.width() < 64 || wFrame.height() < 64) return {};
+        return wFrame.copy(0, 0, wFrame.width(), std::min(wFrame.height(), 64));
+    };
+    const QImage baselineTopBand = captureMainTopBand();
+
+    if (!session.windowResizableProbed && opts.postClickSettleMs > 0
+        && baselineMainGeom.isValid() && baselineMainGeom.width() >= 480 && baselineMainGeom.height() >= 360
+        && session.availableCaps.contains(QStringLiteral("window_control"))) {
+        session.windowResizableProbed = true;
+        // Match Pass-5 RSZ target size (1024x700) when window is large, otherwise shrink 60px
+        const int testW = (baselineMainGeom.width() >= 1120) ? 1024 : std::max(360, baselineMainGeom.width() - 60);
+        const int testH = (baselineMainGeom.height() >= 760) ? 700 : std::max(280, baselineMainGeom.height() - 60);
+        bool resizedOk = false;
+        if (display->resizeWindow(session.mainWindow.windowId, testW, testH)) {
+            QThread::msleep(160);
+            for (const WindowInfo &w : display->listWindows()) {
+                if (w.windowId == session.mainWindow.windowId && w.geometry.isValid()) {
+                    if (std::abs(w.geometry.width() - baselineMainGeom.width()) >= 20
+                        || std::abs(w.geometry.height() - baselineMainGeom.height()) >= 20) {
+                        resizedOk = true;
+                    }
+                    break;
+                }
+            }
+            (void)display->resizeWindow(session.mainWindow.windowId,
+                                        baselineMainGeom.width(),
+                                        baselineMainGeom.height());
+            QThread::msleep(160);
+        }
+        session.windowResizable = resizedOk;
+        if (!resizedOk) {
+            recorder.recordEvent(
+                QStringLiteral("deep_crawl"), {}, {}, QStringLiteral("CAPABILITY_WINDOW_NOT_RESIZABLE"), {},
+                QStringLiteral("Main window (%1x%2) refused test resize to %3x%4; skipping duplicate RSZ variants")
+                    .arg(baselineMainGeom.width()).arg(baselineMainGeom.height()).arg(testW).arg(testH));
+        }
+    }
+
+    // 1b. Probe root UI snapshot (HWND + Win32 HMENU recursive menus + MSAA Ribbon/Toolbar)
     notify(5, QStringLiteral("正在抓取登录后主窗口完整控件树（HWND / 菜单栏 / MSAA Ribbon）..."));
     const ControlTreeSnapshot rootTree = probe->probe(session, 8000);
     if (!rootTree.valid) {
@@ -1235,7 +1284,12 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
     // Alt menu mnemonics (F/V/G/Z/S/H) so ALL real Win32 #32768 menus are discovered and expanded to 3,000+ cases!
     int rootTopBarCount = 0;
     for (const auto &el : res.elements) {
-        if (el.role == QLatin1String("tab_item") || el.role == QLatin1String("menu")) {
+        if (el.role != QLatin1String("tab_item") && el.role != QLatin1String("menu")) continue;
+        const int relTop = (el.rect.isValid() && mainWinGeom.isValid())
+            ? (el.rect.top() - mainWinGeom.top())
+            : (el.rect.isValid() ? el.rect.top() : 0);
+        // Only count genuine top menu-bar items (relTop <= 60), never start-screen body text (e.g. y=85)
+        if (relTop <= 60) {
             ++rootTopBarCount;
         }
     }
@@ -1253,6 +1307,12 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
         for (const auto &am : kAltMenus) {
             if (session.isCancelled()) break;
             (void)display->activateWindow(session.mainWindow.windowId);
+        // Park pointer in neutral bottom-right corner so hover highlights never pollute OCR/pixel patches
+        if (session.mainWindow.geometry.isValid() && session.mainWindow.geometry.height() >= 120) {
+            (void)display->movePointer(
+                std::max(session.mainWindow.geometry.left() + 4, session.mainWindow.geometry.right() - 8),
+                std::max(session.mainWindow.geometry.top() + 80, session.mainWindow.geometry.bottom() - 8));
+        }
             const KeyComboResult altKey = display->sendKeyCombo(
                 {QStringLiteral("Alt"), am.first}, session.mainWindow.windowId, session.options().cancelFlag);
             if (!altKey.ok) continue;
@@ -1351,6 +1411,12 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
             }
         }
         (void)display->activateWindow(session.mainWindow.windowId);
+        // Park pointer in neutral bottom-right corner so hover highlights never pollute OCR/pixel patches
+        if (session.mainWindow.geometry.isValid() && session.mainWindow.geometry.height() >= 120) {
+            (void)display->movePointer(
+                std::max(session.mainWindow.geometry.left() + 4, session.mainWindow.geometry.right() - 8),
+                std::max(session.mainWindow.geometry.top() + 80, session.mainWindow.geometry.bottom() - 8));
+        }
         for (int i = 0; i < presses; ++i) {
             (void)display->sendKeyCombo({QStringLiteral("Escape")}, session.mainWindow.windowId, session.options().cancelFlag);
             if (opts.postClickSettleMs > 0) {
@@ -1394,6 +1460,7 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
         return true;
     };
 
+    QSet<QString> chromeMutatingSignatures;
     while (expandClicks < maxExpands) {
         if (session.isCancelled()) {
             session.result().runStatus = RunStatus::Cancelled;
@@ -1435,6 +1502,12 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
             dismissTransientPopups(1);
         }
         (void)display->activateWindow(session.mainWindow.windowId);
+        // Park pointer in neutral bottom-right corner so hover highlights never pollute OCR/pixel patches
+        if (session.mainWindow.geometry.isValid() && session.mainWindow.geometry.height() >= 120) {
+            (void)display->movePointer(
+                std::max(session.mainWindow.geometry.left() + 4, session.mainWindow.geometry.right() - 8),
+                std::max(session.mainWindow.geometry.top() + 80, session.mainWindow.geometry.bottom() - 8));
+        }
 
         int startStep = 0;
         ControlTreeSnapshot liveSnap = currentSnap;
@@ -1531,6 +1604,41 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
             continue;
         }
 
+        // Universal Window Chrome Invariant guard (zero keyword/language dependency):
+        // If clicking ANY control unexpectedly pushed the main window into fullscreen or hid its
+        // top menu bar (e.g. Notepad++ F11/Post-It, Zen Mode, Presentation Mode in ANY language),
+        // automatically recover the window chrome and exclude this control from regular regression cases!
+        {
+            QRect curMainGeom = session.mainWindow.geometry;
+            for (const WindowInfo &w : display->listWindows()) {
+                if (w.windowId == session.mainWindow.windowId && w.geometry.isValid()) {
+                    curMainGeom = w.geometry;
+                    break;
+                }
+            }
+            QString chromeReason;
+            if (GuiLifecycle::isChromeInvariantViolated(
+                    baselineMainGeom, curMainGeom, baselineScreenSize,
+                    baselineTopBand, captureMainTopBand(), &chromeReason)) {
+                chromeMutatingSignatures.insert(curCopy.signature);
+                (void)display->sendKeyCombo({QStringLiteral("F11")}, session.mainWindow.windowId, session.options().cancelFlag);
+                QThread::msleep(180);
+                (void)display->sendKeyCombo({QStringLiteral("Escape")}, session.mainWindow.windowId, session.options().cancelFlag);
+                QThread::msleep(180);
+                if (baselineMainGeom.isValid()) {
+                    (void)display->resizeWindow(session.mainWindow.windowId,
+                                                baselineMainGeom.width(), baselineMainGeom.height());
+                    QThread::msleep(180);
+                }
+                currentActiveTabName.clear();
+                recorder.recordEvent(
+                    QStringLiteral("deep_crawl"), {}, {}, QStringLiteral("CHROME_INVARIANT_RECOVERED"), {},
+                    QStringLiteral("Clicking '%1' violated window chrome invariant (%2); recovered and excluded from catalog")
+                        .arg(curCopy.fullPath, chromeReason));
+                continue;
+            }
+        }
+
         // Guard against stumbling onto a login/sensitive popup
         const PrivacyCheckResult subPriv = PrivacyGuard::checkScreenContext(session.mainWindow.title, &liveSnap);
         if (!subPriv.safeToSend) {
@@ -1593,6 +1701,41 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
 
     dismissTransientPopups(1);
 
+    // Exclude any control dynamically proven to violate the Window Chrome Invariant during crawl
+    if (!chromeMutatingSignatures.isEmpty()) {
+        QList<DiscoveredUiElement> safeEls;
+        safeEls.reserve(res.elements.size());
+        for (const DiscoveredUiElement &el : res.elements) {
+            if (!chromeMutatingSignatures.contains(el.signature)) {
+                safeEls.append(el);
+            }
+        }
+        res.elements = safeEls;
+        res.totalControlsDiscovered = res.elements.size();
+    }
+
+    // Record detected runtime UI archetype (app-agnostic diagnostic metadata)
+    {
+        int hmenuCount = 0, hotkeyCount = 0, ribbonCount = 0, popupCount = 0;
+        for (const DiscoveredUiElement &el : res.elements) {
+            if (el.sourceLayer == QLatin1String("menu")) ++hmenuCount;
+            if (!el.navigationChain.isEmpty() && el.navigationChain.first().role == QLatin1String("hotkey_trigger")) ++hotkeyCount;
+            if (el.depth >= 2) {
+                if (el.role == QLatin1String("menu_item") || el.parentPath.contains(QStringLiteral("弹出菜单"))) ++popupCount;
+                else ++ribbonCount;
+            }
+        }
+        if (hotkeyCount > 0) session.detectedUiArchetype = QStringLiteral("borderless_alt_menu");
+        else if (hmenuCount >= 3) session.detectedUiArchetype = QStringLiteral("native_hmenu");
+        else if (ribbonCount >= 3 && ribbonCount > popupCount * 2) session.detectedUiArchetype = QStringLiteral("persistent_ribbon");
+        else session.detectedUiArchetype = QStringLiteral("custom_top_bar");
+        recorder.recordEvent(QStringLiteral("deep_crawl"), {}, {}, QStringLiteral("UI_ARCHETYPE_DETECTED"), {},
+                             QStringLiteral("archetype=%1 window_resizable=%2 controls=%3")
+                                 .arg(session.detectedUiArchetype,
+                                      session.windowResizable ? QStringLiteral("true") : QStringLiteral("false"))
+                                 .arg(res.elements.size()));
+    }
+
     // 3. Author comprehensive hierarchical test cases from all discovered controls & nested sub-items
     notify(70, QStringLiteral("正在为已发现的 %1 个界面控件与子项自动编写全量测试用例...").arg(res.elements.size()));
 
@@ -1602,6 +1745,7 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
         reservedIds.insert(it.key());
     }
 
+    const bool emitResizeVariants = !session.windowResizableProbed || session.windowResizable;
     res.authoredCases = authorCasesFromElements(
         res.elements,
         session.targetPlatform,
@@ -1609,7 +1753,8 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
         reservedIds,
         opts.maxAuthoredCases,
         opts.includeMultiDimensionVariants,
-        &res.authoredByModule);
+        &res.authoredByModule,
+        emitResizeVariants);
 
     // Optional AI semantic workflow augmentation using the redacted discovered UI tree
     if (opts.useAiComboAugment
@@ -1883,6 +2028,12 @@ DeepCrawlResult DeepUiCrawler::crawlAndAuthor(RunSession &session,
                 if (!closedExt.isEmpty() && opts.postClickSettleMs > 0) {
                     QThread::msleep(220);
                     (void)display->activateWindow(session.mainWindow.windowId);
+        // Park pointer in neutral bottom-right corner so hover highlights never pollute OCR/pixel patches
+        if (session.mainWindow.geometry.isValid() && session.mainWindow.geometry.height() >= 120) {
+            (void)display->movePointer(
+                std::max(session.mainWindow.geometry.left() + 4, session.mainWindow.geometry.right() - 8),
+                std::max(session.mainWindow.geometry.top() + 80, session.mainWindow.geometry.bottom() - 8));
+        }
                     recorder.recordEvent(QStringLiteral("lifecycle"), tc.caseId, {},
                                          QStringLiteral("EXTERNAL_HELPER_WINDOW_CLOSED"), {},
                                          QStringLiteral("Closed app-spawned external helper window(s) [%1] during dynamic sampling")

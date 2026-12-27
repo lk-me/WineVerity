@@ -107,7 +107,8 @@ public:
                                                        const QSet<QString> &reservedIds,
                                                        int maxCases,
                                                        bool includeMultiDimensionVariants,
-                                                       QMap<QString, int> *byModuleOut = nullptr);
+                                                       QMap<QString, int> *byModuleOut = nullptr,
+                                                       bool includeResizeVariants = true);
 
     static bool exportDiscoveredTreeJson(const DeepCrawlResult &result,
                                          const QString &outputPath,

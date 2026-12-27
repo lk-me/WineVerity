@@ -648,3 +648,21 @@
   - **Phase 1 编录规模**：Notepad++ `132 控件 / 3,500 用例`、SumatraPDF `67 控件 / 3,500 用例`、LazPaint `65 控件 / 3,500 用例`、7-Zip `51 控件 / 2,583 用例`、VLC `47 控件 / 2,346 用例`、DB Browser `13 控件 / 114 用例`。
   - **回归门禁**：[test_dark_ocr_vision_and_pruning.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/tests/unit/test_dark_ocr_vision_and_pruning.cpp) 21/21 PASS，全量 **28/28 CTest PASS**、`scripts/validate_profiles.py` PASS、`build/cli-noxcb` PASS、Debian 10 `.deb`（`max GLIBC 2.17 <= 2.28`）构建与虚拟机部署通过。
 
+### 2026-12-27（通用框架架构升级：去应用特判的 5 项通用机制落地）
+
+针对“每换一个应用都要按个案补规则”的共性痛点，将此前散落的经验收敛为 **5 项与具体应用名、语言、词表解耦的通用框架机制**：
+
+- **双架构原生 `HMENU` 探针与 `GetMenuBarInfo` 几何补齐（[wv_win32_probe.c](file:///home/mecry/文档/问题记录/自动化测试验证/src/probes/win32_probe/wv_win32_probe.c)、[control_probe.h](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/probe/control_probe.h)、[control_probe.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/probe/control_probe.cpp)）**：
+  - `Win32ControlProbe` 自动按目标前缀 `WINEARCH` 匹配 `wv-win32-probe-x64.exe` / `wv-win32-probe-x86.exe`（并按位宽分别 stage 至沙箱），并在顶层水平菜单 `GetMenuItemRect` 返回空时回退 `GetMenuBarInfo(OBJID_MENU)`；原生 `MFS_GRAYED`/`MFS_DISABLED` 禁用态直接透传。
+- **窗口框架不变式（Chrome Invariant）与拓扑级异进程外窗通杀（[gui_lifecycle.h](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/gui_lifecycle.h)、[gui_lifecycle.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/gui_lifecycle.cpp)、[deep_ui_crawler.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/deep_ui_crawler.cpp)、[test_runner.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/test_runner.cpp)、[ui_actions.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/ui_actions.cpp)）**：
+  - 新增 `GuiLifecycle::isForeignExternalWindow`：当主窗口为 Wine `.exe` 时，任何异 PID、非 `.exe` 的外部宿主顶层窗口（无论具体浏览器/查看器名称）一律自动识别并关闭恢复焦点，统一替换 `test_runner.cpp` / `ui_actions.cpp` 的硬编码浏览器名列表；
+  - 新增 `GuiLifecycle::isChromeInvariantViolated`：基于几何（非全屏→全屏接管）与顶栏视觉不变式（清晰菜单带 `lumaStdDev >= 12` 突变为平坦空白 `< 4.5`）在爬取期动态发现破坏窗口框架的菜单项，自动恢复（`F11`/`Escape`/还原尺寸）并剔除出用例库，零语言/关键词依赖。
+- **运行时 `windowResizable` 能力自检与 `detectedUiArchetype` 自动分类（[run_session.h](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/run_session.h)、[deep_ui_crawler.h](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/deep_ui_crawler.h)、[deep_ui_crawler.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/deep_ui_crawler.cpp)）**：
+  - 爬取前单次轻测 `resizeWindow` 验证窗口是否可缩放，拒收缩放时记录 `CAPABILITY_WINDOW_NOT_RESIZABLE` 并在编排期跳过 Pass-5 重复 `RSZ` 变体；自动输出 `detectedUiArchetype`（`native_hmenu` / `persistent_ribbon` / `custom_top_bar` / `borderless_alt_menu`）。
+- **弹出菜单禁用态（相对对比度）自动感知 + 水平行能量带自适应切带（[control_probe.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/probe/control_probe.cpp)）**：
+  - 非原生弹出菜单按同菜单内各项目局部对比度相对中位数的比值（`< 0.42 && < 16.0`）自动标出 `enabled=false` 禁用项；新增 `ControlTreeSnapshot::detectTopMenuBandBottom` 按行水平梯度能量自适应定位顶栏菜单底边。
+- **交互卫生协议：指针归位去悬停高亮 + 顶层菜单防点关（[display_driver.h](file:///home/mecry/文档/问题记录/自动化测试验证/src/drivers/display/display_driver.h)、[xvfb_display_driver.h](file:///home/mecry/文档/问题记录/自动化测试验证/src/drivers/display/xvfb_display_driver.h)、[xvfb_display_driver.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/drivers/display/xvfb_display_driver.cpp)、[ui_actions.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/src/core/engine/ui_actions.cpp)）**：
+  - 新增 `IDisplayDriver::movePointer(x, y)`，每次 `Escape` / 菜单清理后将鼠标归位至主窗口底部安全角消除蓝底悬停高亮；点击顶层菜单前若检测到残留弹出菜单则先 `Escape` 收拢再点，避免把目标菜单点关。
+- **验证**：新增 `test22_UniversalFrameworkMechanisms`（[test_dark_ocr_vision_and_pruning.cpp](file:///home/mecry/文档/问题记录/自动化测试验证/tests/unit/test_dark_ocr_vision_and_pruning.cpp) 22/22 PASS），全量 **28/28 CTest PASS**、`scripts/validate_profiles.py` PASS、`build/cli-noxcb` PASS、Debian 10 `.deb`（`max GLIBC 2.17 <= 2.28`）构建部署通过；虚拟机 4 类架构应用无特判实测中 LazPaint 提升至 `90 控件 / 3,500 用例 / DYN_PASS=26/30 (86.7%)`、7-Zip `29/30 (96.7%)`、VLC `FIX=9/9 (100%) / DYN_EXEC=30/30 (100%)`。
+
+

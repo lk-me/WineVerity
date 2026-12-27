@@ -61,6 +61,9 @@ struct ControlTreeSnapshot {
 
     static ControlTreeSnapshot parseJson(const QByteArray &rawJson, QString *errorOut = nullptr);
     static QImage preprocessImageForOcr(const QImage &src, bool *invertedOut = nullptr);
+    // Adaptive row-energy segmentation: locates the bottom Y of the top horizontal menu bar strip
+    // without hardcoding fixed pixel heights across different DPIs / window chrome / GUI toolkits.
+    static int detectTopMenuBandBottom(const QImage &frame);
     static QString stripMenuMnemonic(const QString &raw);
     static bool isLikelyPopupMenuWindow(const PopupWindowInfo &pw, const QRect &mainWinGeom);
     static QList<ControlNode> parseTesseractTsv(const QByteArray &tsvBytes,
@@ -79,7 +82,8 @@ public:
     virtual ControlTreeSnapshot probe(const RunSession &session, int timeoutMs = 8000) = 0;
 };
 
-// Launches compiled wv-win32-probe-x86.exe inside the exact same L1 sandbox & Wine prefix.
+// Launches compiled wv-win32-probe-x64.exe / wv-win32-probe-x86.exe (matched to target Wine arch)
+// inside the exact same L1 sandbox & Wine prefix.
 class Win32ControlProbe : public IControlProbe {
 public:
     explicit Win32ControlProbe(QString probeExePath = QString());
@@ -89,9 +93,12 @@ public:
     ControlTreeSnapshot probe(const RunSession &session, int timeoutMs = 8000) override;
 
     static QString resolveDefaultProbeExe();
+    static QString resolveProbeExeForArch(bool prefer64Bit);
 
 private:
     QString m_probeExePath;
+    QString m_probeExePathX64;
+    bool m_explicitProbeOverride = false;
     quint64 m_ocrFastPathWindowId = 0;
     int m_lowYieldWin32Count = 0;
 };

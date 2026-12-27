@@ -1896,6 +1896,80 @@ private slots:
         QVERIFY(!mDrift.ok && mDrift.destructive);
         QCOMPARE(mDrift.reasonCode, QStringLiteral("CLICK_TARGET_DESTRUCTIVE"));
     }
+
+    void test22_UniversalFrameworkMechanisms() {
+        // 1) Dual-arch Win32 probe resolution finds both x64 and x86 probes cleanly
+        const QString p64 = wv::Win32ControlProbe::resolveProbeExeForArch(true);
+        const QString p86 = wv::Win32ControlProbe::resolveProbeExeForArch(false);
+        QVERIFY2(!p64.isEmpty() && QFileInfo(p64).isFile(), "x64 probe missing");
+        QVERIFY2(!p86.isEmpty() && QFileInfo(p86).isFile(), "x86 probe missing");
+        QVERIFY2(p64.contains(QLatin1String("x64")), qPrintable(p64));
+        QVERIFY2(p86.contains(QLatin1String("x86")), qPrintable(p86));
+
+        // 2) Universal topology-based foreign window detector catches ANY non-.exe Linux app
+        //    (e.g. arbitrary "custom-pdf-reader") without needing its name in a browser list!
+        wv::WindowInfo wineMain;
+        wineMain.windowId = 0x100;
+        wineMain.pid = 5000;
+        wineMain.wmClass = QStringLiteral("someapp.exe");
+        wineMain.title = QStringLiteral("SomeApp");
+
+        wv::WindowInfo foreignViewer;
+        foreignViewer.windowId = 0x200;
+        foreignViewer.pid = 6100;
+        foreignViewer.wmClass = QStringLiteral("my-unlisted-help-viewer");
+        foreignViewer.title = QStringLiteral("Documentation");
+        QVERIFY(wv::GuiLifecycle::isForeignExternalWindow(foreignViewer, wineMain, {5000}, false));
+        // Must NEVER close when testing a browser app itself or same-app child PID
+        QVERIFY(!wv::GuiLifecycle::isForeignExternalWindow(foreignViewer, wineMain, {5000}, true));
+        QVERIFY(!wv::GuiLifecycle::isForeignExternalWindow(foreignViewer, wineMain, {5000, 6100}, false));
+
+        // 3) Window Chrome Invariant detects fullscreen takeover & top-bar disappearance with zero keywords!
+        QImage baseTop(800, 64, QImage::Format_RGB32);
+        baseTop.fill(qRgb(245, 245, 245));
+        for (int y = 26; y < 44; ++y) {
+            for (int x = 10; x < 400; ++x) {
+                baseTop.setPixel(x, y, ((x + y) % 3 == 0) ? qRgb(20, 20, 20) : qRgb(245, 245, 245));
+            }
+        }
+        QImage blankTop(800, 64, QImage::Format_RGB32);
+        blankTop.fill(qRgb(255, 255, 255));
+        QString reason;
+        QVERIFY(wv::GuiLifecycle::isChromeInvariantViolated(
+            QRect(60, 40, 1024, 700), QRect(0, 0, 1280, 800), QSize(1280, 800), baseTop, blankTop, &reason));
+        QVERIFY2(reason.contains(QLatin1String("fullscreen")), qPrintable(reason));
+        QVERIFY(wv::GuiLifecycle::isChromeInvariantViolated(
+            QRect(0, 0, 1280, 800), QRect(0, 0, 1280, 800), QSize(1280, 800), baseTop, blankTop, &reason));
+        QVERIFY2(reason.contains(QLatin1String("vanished")), qPrintable(reason));
+        QVERIFY(!wv::GuiLifecycle::isChromeInvariantViolated(
+            QRect(60, 40, 1024, 700), QRect(60, 40, 1024, 700), QSize(1280, 800), baseTop, baseTop, &reason));
+
+        // 4) Runtime non-resizable window suppresses Pass-5 RSZ variants cleanly
+        wv::ActionRegistry reg;
+        QString regErr;
+        QVERIFY2(reg.loadFromFile(QStringLiteral(WV_SOURCE_DIR "/profiles/action_registry.json"), &regErr),
+                 qPrintable(regErr));
+        wv::DiscoveredUiElement el;
+        el.signature = QStringLiteral("w||menu_item|open");
+        el.name = QStringLiteral("Open");
+        el.role = QStringLiteral("menu_item");
+        el.fullPath = QStringLiteral("File > Open");
+        el.rect = QRect(40, 60, 100, 20);
+        el.depth = 2;
+        const QList<wv::TestCaseSpec> withRsz = wv::DeepUiCrawler::authorCasesFromElements(
+            {el}, QStringLiteral("WINE"), reg, {}, 50, true, nullptr, true);
+        const QList<wv::TestCaseSpec> noRsz = wv::DeepUiCrawler::authorCasesFromElements(
+            {el}, QStringLiteral("WINE"), reg, {}, 50, true, nullptr, false);
+        bool sawRszWith = false, sawRszWithout = false;
+        for (const auto &c : withRsz) if (c.caseId.startsWith(QLatin1String("TC-UI-RSZ-"))) sawRszWith = true;
+        for (const auto &c : noRsz) if (c.caseId.startsWith(QLatin1String("TC-UI-RSZ-"))) sawRszWithout = true;
+        QVERIFY(sawRszWith);
+        QVERIFY(!sawRszWithout);
+
+        // 5) Adaptive row-energy top menu band detector finds menu bottom without hardcoded 58px
+        const int bandBottom = wv::ControlTreeSnapshot::detectTopMenuBandBottom(baseTop);
+        QVERIFY2(bandBottom >= 42 && bandBottom <= 60, qPrintable(QString::number(bandBottom)));
+    }
 };
 
 QTEST_MAIN(TestDarkOcrVisionAndPruning)

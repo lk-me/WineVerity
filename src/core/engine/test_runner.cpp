@@ -983,28 +983,15 @@ RunOutcome TestRunner::run(const RunOptions &opts) {
             //    (different class & pid, never the target app, never Wine crash dialogs, never when testing a browser).
             if (!upcomingCaseId.startsWith(QLatin1String("BASE-"))
                 && res.plan.appProfile != QLatin1String("PROFILE_BROWSER_NET")) {
-                auto isExternalHelperWindow = [&](const WindowInfo &w) -> bool {
-                    if (w.windowId == 0 || w.windowId == session.mainWindow.windowId) return false;
-                    if (StateKeeper::isWineCrashDialogWindow(w)) return false;
-                    const bool sameClass = !session.mainWindow.wmClass.isEmpty()
-                        && w.wmClass.compare(session.mainWindow.wmClass, Qt::CaseInsensitive) == 0;
-                    const bool samePid = (session.mainWindow.pid > 0 && w.pid > 0 && w.pid == session.mainWindow.pid);
-                    if (sameClass || samePid) return false;
-                    const QString hay = (w.wmClass + QLatin1Char(' ') + w.title).toLower();
-                    static const QStringList kExternalHelpers = {
-                        QStringLiteral("firefox"), QStringLiteral("mozilla"), QStringLiteral("navigator"),
-                        QStringLiteral("chromium"), QStringLiteral("google-chrome"), QStringLiteral("chrome"),
-                        QStringLiteral("winebrowser"), QStringLiteral("iexplore"), QStringLiteral("msedge"),
-                        QStringLiteral("epiphany"), QStringLiteral("evince"), QStringLiteral("okular"),
-                    };
-                    for (const QString &tok : kExternalHelpers) {
-                        if (hay.contains(tok)) return true;
+                QSet<qint64> appPids;
+                if (!session.options().disableProcessTelemetry) {
+                    for (const auto &p : session.telemetry().scanTaskProcesses()) {
+                        if (p.role == ProcessRole::Business && p.state != 'Z') appPids.insert(p.pid);
                     }
-                    return false;
-                };
+                }
                 QStringList closedHelpers;
                 for (const WindowInfo &w : session.display()->listWindows()) {
-                    if (isExternalHelperWindow(w)) {
+                    if (GuiLifecycle::isForeignExternalWindow(w, session.mainWindow, appPids, false)) {
                         closedHelpers.append(QStringLiteral("'%1'[%2](0x%3)")
                                                  .arg(w.title, w.wmClass)
                                                  .arg(w.windowId, 0, 16));

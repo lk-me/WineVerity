@@ -158,6 +158,10 @@ public:
     // A3/A4/F9/F13: Runtime capability snapshot, xattr restore report & active-operation telemetry samples
     CapabilityReport runtimeCapabilities;
     XattrRestoreReport xattrReport;
+    // Runtime UI archetype & window capability self-check (app-agnostic, zero per-app hardcoding)
+    bool windowResizableProbed = false;
+    bool windowResizable = true;
+    QString detectedUiArchetype; // "native_hmenu" | "persistent_ribbon" | "custom_top_bar" | "borderless_alt_menu"
     QList<TelemetrySample> activeOperationSamples;
 
 private:

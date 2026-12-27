@@ -523,6 +523,16 @@ static void enum_menu_recursive(HWND top_hwnd,
                 }
             } else {
                 (void)GetMenuItemRect(top_hwnd, hmenu, (UINT)i, &rc);
+                if (rc.right <= rc.left || rc.bottom <= rc.top) {
+                    MENUBARINFO mbi;
+                    memset(&mbi, 0, sizeof(mbi));
+                    mbi.cbSize = sizeof(mbi);
+                    if (GetMenuBarInfo(top_hwnd, OBJID_MENU, (LONG)(i + 1), &mbi)
+                        && mbi.rcBar.right > mbi.rcBar.left
+                        && mbi.rcBar.bottom > mbi.rcBar.top) {
+                        rc = mbi.rcBar;
+                    }
+                }
             }
         }
 

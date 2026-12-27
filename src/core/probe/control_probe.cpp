@@ -566,6 +566,38 @@ QImage ControlTreeSnapshot::preprocessImageForOcr(const QImage &src, bool *inver
     return out;
 }
 
+int ControlTreeSnapshot::detectTopMenuBandBottom(const QImage &frame) {
+    if (frame.isNull() || frame.width() < 64 || frame.height() < 40) {
+        return std::min(frame.height(), 58);
+    }
+    const int scanH = std::min(frame.height(), 96);
+    const QImage gray = frame.copy(0, 0, frame.width(), scanH).convertToFormat(QImage::Format_Grayscale8);
+    QVector<double> rowEnergy(scanH, 0.0);
+    const int xLim = std::min(gray.width() - 1, 760);
+    for (int y = 0; y < scanH; ++y) {
+        const uchar *row = gray.constScanLine(y);
+        qint64 gradSum = 0;
+        for (int x = 2; x < xLim; x += 2) {
+            gradSum += std::abs(static_cast<int>(row[x + 1]) - static_cast<int>(row[x - 1]));
+        }
+        rowEnergy[y] = static_cast<double>(gradSum) / static_cast<double>(std::max(1, xLim / 2));
+    }
+    bool sawMenuText = false;
+    int quietRun = 0;
+    for (int y = 18; y < scanH; ++y) {
+        if (rowEnergy[y] >= 6.0) {
+            sawMenuText = true;
+            quietRun = 0;
+        } else if (sawMenuText && y >= 32) {
+            ++quietRun;
+            if (quietRun >= 4) {
+                return std::clamp(y + 10, 54, std::min(frame.height(), 82));
+            }
+        }
+    }
+    return std::min(frame.height(), 60);
+}
+
 QString ControlTreeSnapshot::stripMenuMnemonic(const QString &raw) {
     QString s = raw.trimmed();
     if (s.isEmpty()) return s;
@@ -849,29 +881,54 @@ QList<ControlNode> ControlTreeSnapshot::parseTesseractTsv(const QByteArray &tsvB
 }
 
 Win32ControlProbe::Win32ControlProbe(QString probeExePath)
-    : m_probeExePath(probeExePath.isEmpty() ? resolveDefaultProbeExe() : std::move(probeExePath)) {}
+    : m_explicitProbeOverride(!probeExePath.isEmpty()) {
+    if (m_explicitProbeOverride) {
+        m_probeExePath = std::move(probeExePath);
+    } else {
+        m_probeExePath = resolveProbeExeForArch(false);
+        m_probeExePathX64 = resolveProbeExeForArch(true);
+        if (m_probeExePath.isEmpty()) {
+            m_probeExePath = m_probeExePathX64;
+        }
+    }
+}
+
+QString Win32ControlProbe::resolveProbeExeForArch(bool prefer64Bit) {
+    const QString primaryName = prefer64Bit
+        ? QStringLiteral("wv-win32-probe-x64.exe")
+        : QStringLiteral("wv-win32-probe-x86.exe");
+    const QString fallbackName = prefer64Bit
+        ? QStringLiteral("wv-win32-probe-x86.exe")
+        : QStringLiteral("wv-win32-probe-x64.exe");
+    auto searchByName = [](const QString &fname) -> QString {
+        QStringList candidates;
+        if (QCoreApplication::instance()) {
+            const QString exeDir = QCoreApplication::applicationDirPath();
+            candidates << (exeDir + QStringLiteral("/../share/wineverity/probes/") + fname)
+                       << (exeDir + QStringLiteral("/../../fixtures/") + fname)
+                       << (exeDir + QStringLiteral("/../../../fixtures/") + fname);
+        }
+        candidates << (QDir::currentPath() + QStringLiteral("/build/fixtures/") + fname);
+#ifdef WV_DEFAULT_PROFILES_DIR
+        candidates << (QDir(QStringLiteral(WV_DEFAULT_PROFILES_DIR)).filePath(QStringLiteral("../build/fixtures/") + fname));
+#endif
+        for (const QString &p : candidates) {
+            const QFileInfo fi(p);
+            if (fi.isFile()) return fi.canonicalFilePath();
+        }
+        return {};
+    };
+    const QString hit = searchByName(primaryName);
+    return !hit.isEmpty() ? hit : searchByName(fallbackName);
+}
 
 QString Win32ControlProbe::resolveDefaultProbeExe() {
-    QStringList candidates;
-    if (QCoreApplication::instance()) {
-        const QString exeDir = QCoreApplication::applicationDirPath();
-        candidates << (exeDir + QStringLiteral("/../share/wineverity/probes/wv-win32-probe-x86.exe"))
-                   << (exeDir + QStringLiteral("/../../fixtures/wv-win32-probe-x86.exe"))
-                   << (exeDir + QStringLiteral("/../../../fixtures/wv-win32-probe-x86.exe"));
-    }
-    candidates << (QDir::currentPath() + QStringLiteral("/build/fixtures/wv-win32-probe-x86.exe"));
-#ifdef WV_DEFAULT_PROFILES_DIR
-    candidates << (QDir(QStringLiteral(WV_DEFAULT_PROFILES_DIR)).filePath(QStringLiteral("../build/fixtures/wv-win32-probe-x86.exe")));
-#endif
-    for (const QString &p : candidates) {
-        const QFileInfo fi(p);
-        if (fi.isFile()) return fi.canonicalFilePath();
-    }
-    return {};
+    return resolveProbeExeForArch(false);
 }
 
 bool Win32ControlProbe::isAvailable() const {
-    return !m_probeExePath.isEmpty() && QFileInfo(m_probeExePath).isFile();
+    return (!m_probeExePath.isEmpty() && QFileInfo(m_probeExePath).isFile())
+        || (!m_probeExePathX64.isEmpty() && QFileInfo(m_probeExePathX64).isFile());
 }
 
 ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int timeoutMs) {
@@ -909,11 +966,23 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
                                   && session.mainWindow.windowId != 0
                                   && m_ocrFastPathWindowId == session.mainWindow.windowId);
     if (!skipWin32Helper) {
+        // Select bitness-matched probe (x64 for win64 prefixes so 64-bit apps expose full HMENU/HWND
+        // without WoW64 cross-bitness loss; x86 for explicit win32 prefixes).
+        const QString wineArchEnv = session.launchCmd.environment.value(QStringLiteral("WINEARCH")).trimmed().toLower();
+        const bool isWin32Prefix = (wineArchEnv == QLatin1String("win32"));
+        QString selectedProbeExe = m_probeExePath;
+        bool usingX64 = false;
+        if (!m_explicitProbeOverride && !isWin32Prefix
+            && !m_probeExePathX64.isEmpty() && QFileInfo(m_probeExePathX64).isFile()) {
+            selectedProbeExe = m_probeExePathX64;
+            usingX64 = true;
+        }
         // Stage the read-only probe executable inside the task's bind-mounted sandbox dir
         // because L1Sandbox intentionally hides host /home inside bwrap.
-        const QString stagedProbe = session.sandbox().paths().taskFilesDir + QStringLiteral("/.wv-win32-probe.exe");
+        const QString stagedProbe = session.sandbox().paths().taskFilesDir
+            + (usingX64 ? QStringLiteral("/.wv-win32-probe-x64.exe") : QStringLiteral("/.wv-win32-probe-x86.exe"));
         if (!QFileInfo(stagedProbe).isFile()) {
-            if (!QFile::copy(m_probeExePath, stagedProbe)) {
+            if (!QFile::copy(selectedProbeExe, stagedProbe)) {
                 snap.error = QStringLiteral("Failed to stage Win32 probe executable into sandbox: %1").arg(stagedProbe);
                 return snap;
             }
@@ -1127,11 +1196,34 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
                                                            Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
                         QList<ControlNode> popNodes = runOcrOnImage(popCrop, 2.0, QPoint(0, 0),
                                                                     QStringLiteral("6"), pr.topLeft());
-                        for (ControlNode &pn : popNodes) {
+                        // Universal relative-contrast disabled/grayed item detector for non-native popups
+                        // (e.g. Qt5/Lazarus menus when no document/media is loaded): items whose local glyph
+                        // contrast is < 42% of the popup's median enabled contrast are marked enabled=false!
+                        QVector<double> itemStds;
+                        itemStds.reserve(popNodes.size());
+                        for (const ControlNode &pn : popNodes) {
+                            const QRect nr = pn.rect.intersected(rootFrame.rect());
+                            const double sd = (nr.width() >= 6 && nr.height() >= 6)
+                                ? IDisplayDriver::analyzeBlankness(rootFrame.copy(nr)).lumaStdDev
+                                : 0.0;
+                            itemStds.append(sd);
+                        }
+                        double medianStd = 0.0;
+                        if (itemStds.size() >= 4) {
+                            QVector<double> sorted = itemStds;
+                            std::sort(sorted.begin(), sorted.end());
+                            medianStd = sorted[sorted.size() / 2];
+                        }
+                        for (int pi = 0; pi < popNodes.size(); ++pi) {
+                            ControlNode &pn = popNodes[pi];
                             pn.controlId = QStringLiteral("ocr_pop_%1").arg(ocrNodes.size() + 1);
                             pn.role = QStringLiteral("menu_item");
                             pn.parentPath = QStringLiteral("弹出菜单");
                             pn.depth = 2;
+                            if (medianStd >= 24.0 && itemStds[pi] > 0.0
+                                && itemStds[pi] < medianStd * 0.42 && itemStds[pi] < 16.0) {
+                                pn.enabled = false;
+                            }
                             ocrNodes.append(pn);
                         }
                     }
@@ -1199,10 +1291,10 @@ ControlTreeSnapshot Win32ControlProbe::probe(const RunSession &session, int time
                                                       .scaled(frame.width() * 2, ribbonH * 2,
                                                               Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
                         ribbonNodes = runOcrOnImage(ribbonCrop, 2.0, QPoint(0, 0));
-                        // Supplemental --psm 6 pass on the classic top menu bar strip (y=0..58):
+                        // Supplemental --psm 6 pass on the adaptively detected top menu bar strip:
                         // --psm 11 sparse OCR frequently misses later horizontal CJK/mnemonic menu items
                         // (e.g. 7-Zip "查看(V) 书签(A) 工具(T) 帮助(H)" or DB Browser "文件 编辑 查看 工具 帮助").
-                        const int topStripH = std::min(frame.height(), 58);
+                        const int topStripH = ControlTreeSnapshot::detectTopMenuBandBottom(frame);
                         if (frame.height() >= 80 && topStripH >= 28) {
                             const QImage topStrip = frame.copy(0, 0, frame.width(), topStripH)
                                                         .scaled(frame.width() * 2, topStripH * 2,

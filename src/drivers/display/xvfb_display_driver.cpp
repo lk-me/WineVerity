@@ -1324,6 +1324,14 @@ bool XvfbDisplayDriver::sendClick(int x, int y, int button) {
     return true;
 }
 
+bool XvfbDisplayDriver::movePointer(int x, int y) {
+    if (!m_conn) return false;
+    xcb_test_fake_input(m_conn, XCB_MOTION_NOTIFY, 0, XCB_CURRENT_TIME, m_rootWin,
+                        static_cast<int16_t>(x), static_cast<int16_t>(y), 0);
+    xcb_flush(m_conn);
+    return true;
+}
+
 void XvfbDisplayDriver::releaseAllKeys() {
     if (!m_conn) {
         m_pressedKeycodes.clear();
@@ -1381,6 +1389,7 @@ bool XvfbDisplayDriver::supportsClipboard() const { return false; }
 bool XvfbDisplayDriver::setClipboardText(const QString &) { return false; }
 QString XvfbDisplayDriver::getClipboardText() { return {}; }
 bool XvfbDisplayDriver::sendClick(int, int, int) { return false; }
+bool XvfbDisplayDriver::movePointer(int, int) { return false; }
 void XvfbDisplayDriver::releaseAllKeys() { m_pressedKeycodes.clear(); }
 QList<PopupWindowInfo> XvfbDisplayDriver::listOverrideRedirectPopups() { return {}; }
 bool XvfbDisplayDriver::prepareXauthAndPipe(int[2], QString *errorOut) {
